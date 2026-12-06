@@ -1,0 +1,4 @@
+[Unit]
+Description=Boot the actual Ubuntu multi-user target, then validate and power off
+Requires=multi-user.target chrix-g1-accept.service
+After=multi-user.target chrix-g1-accept.service

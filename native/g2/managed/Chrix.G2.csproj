@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><PlatformTarget>x64</PlatformTarget>
+    <UseAppHost>true</UseAppHost><CETCompat>true</CETCompat><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks><Optimize>true</Optimize>
+    <SemanticSource>$(MSBuildThisFileDirectory)../generated/Semantics.g.cs</SemanticSource>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="$(SemanticSource)" Link="Generated/Semantics.g.cs" /></ItemGroup>
+  <Target Name="NeedSemantics" BeforeTargets="CoreCompile" Condition="!Exists('$(SemanticSource)')"><Error Text="Run tools/g2-semantics.sh to generate the managed ISA methods first." /></Target>
+</Project>

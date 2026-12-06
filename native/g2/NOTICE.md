@@ -1,0 +1,5 @@
+# G2 managed AArch64 semantics
+
+`generated/Semantics.g.cs` is derived, not a clean-room implementation. It and the adapting sources are GPL-2.0-or-later. The A64 decode, floating-point, AdvSIMD, atomics and crypto semantics come from `src/a64` and `src/cpu` of [pithings/unkernel at a406e9d](https://github.com/pithings/unkernel/tree/a406e9d3a6c491bafad70b48596d3ee6f66aee0e/src), copyright © 2026 Pooya Parsa and the respective upstream contributors. See the [upstream license](https://github.com/pithings/unkernel/blob/a406e9d3a6c491bafad70b48596d3ee6f66aee0e/LICENSE).
+
+`gen/` supplies the build-time memory boundary and scalar-IR-to-C# source lowering. No native kwemu library, WebAssembly VM, intermediate module, code compiler, or QEMU is shipped as part of the guest instruction engine. C# compilation uses the included generated source. Regeneration and differential tests intentionally use the pinned upstream source/toolchain; Source provenance is distinct from a runtime dependency. Preserve the source, notices and generation recipe when preparing a distribution; no distribution is performed by these tools.

@@ -1,0 +1,10 @@
+# Scripts and source hashes must survive Windows/Linux checkouts unchanged.
+* text=auto eol=lf
+
+/tools/g01-build.sh text eol=lf
+/tools/g0-linux.sh text eol=lf
+/native/g1/** text eol=lf
+/tools/g1-prepare.sh text eol=lf
+/native/g2/** text eol=lf
+/tools/g2*.sh text eol=lf
+/probes/g2-steps/** text eol=lf

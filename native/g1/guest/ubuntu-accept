@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+exec >/dev/console 2>&1
+test "$(id -u)" = 0
+. /etc/os-release
+test "$ID" = ubuntu && test "$VERSION_ID" = 26.04
+test "$(dpkg --print-architecture)" = arm64
+exe=$(readlink /proc/1/exe); test "$exe" = /usr/lib/systemd/systemd
+test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+for unit in multi-user.target systemd-journald.service dbus.service; do systemctl is-active --quiet "$unit"; done
+echo "G1-UBUNTU id=$ID version=$VERSION_ID arch=arm64 pid1=$exe cgroup=v2 multi-user=active journald=active dbus=active"
+failed=$(systemctl --failed --plain --no-legend --no-pager); if test -n "$failed"; then printf 'G1-FAILED-UNITS\n%s\n' "$failed"; exit 1; fi
+test "$(stat -fc %T /)" = overlayfs
+f=/var/lib/chrix-g1/boots; mkdir -p /var/lib/chrix-g1
+prev=0; if test -f "$f"; then read -r prev < "$f"; fi
+next=$((prev+1)); printf '%s\n' "$next" > "$f.new"; mv "$f.new" "$f"; sync
+echo "G1-UBUNTU PASS boots=$next failed=0 root=overlay"
+systemctl --no-block poweroff

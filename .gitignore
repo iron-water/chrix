@@ -1,0 +1,21 @@
+/.work/
+/unkernel/
+/docs/
+/AGENTS.md
+
+# Local caches, build outputs and installed dependencies (not acceptance records).
+__pycache__/
+*.py[cod]
+bin/
+obj/
+node_modules/
+.vs/
+
+# Machine-local configuration, dumps and guest disks must not be published.
+.env
+.env.local
+*.dmp
+*.pfx
+*.vhdx
+*.ext4
+*.squashfs

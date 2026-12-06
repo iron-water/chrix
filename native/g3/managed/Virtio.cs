@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+namespace Chrix.Devices;
+
+internal sealed class Dma
+{
+    readonly nint origin;readonly byte[]? test;readonly ulong first,end;
+    internal Dma(nint origin,ulong first,ulong end){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>1536UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;}
+    internal Dma(byte[] bytes){test=bytes;end=(ulong)bytes.Length;}
+    internal void Range(ulong p,ulong len){if(p<first||p>end||len>end-p)throw new InvalidDataException("DMA outside guest RAM");}
+    internal ushort U16(ulong p){Range(p,2);return test!=null?BinaryPrimitives.ReadUInt16LittleEndian(test.AsSpan((int)p)):(ushort)Marshal.ReadInt16(origin,(int)p);}
+    internal uint U32(ulong p){Range(p,4);return test!=null?BinaryPrimitives.ReadUInt32LittleEndian(test.AsSpan((int)p)):(uint)Marshal.ReadInt32(origin,(int)p);}
+    internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(origin,(int)p);}
+    internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(origin,(int)p,(short)v);}
+    internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(origin,(int)p,(int)v);}
+    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);}
+}
+internal readonly record struct Segment(ulong Address,int Size,bool Write);
+internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
+{
+    internal readonly List<Segment> Parts=segments;internal readonly ushort Head=head;
+    internal int Count(bool write)=>Parts.Where(s=>s.Write==write).Sum(s=>s.Size);
+    internal byte[] Read(){var b=new byte[Count(false)];int off=0;foreach(var s in Parts){if(!s.Write){ram.Copy(s.Address,b,off,s.Size,false);off+=s.Size;}}return b;}
+    internal void Write(byte[] b){if(b.Length>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<b.Length){int n=Math.Min(s.Size,b.Length-off);ram.Copy(s.Address,b,off,n,true);off+=n;}}
+    internal void LastByte(byte v){var s=Parts[^1];if(!s.Write||s.Size!=1)throw new InvalidDataException("no status byte");ram.Copy(s.Address,[v],0,1,true);}
+}
+internal sealed class VQueue
+{
+    internal ushort Next,Used;internal uint N;internal ulong Desc,Avail,Done;internal bool Ready;
+    internal (ulong p,ulong size)[] Tables()=>[(Desc,N*16),(Avail,6+N*2),(Done,6+N*8)];
+    internal static bool Overlap(ulong a,ulong n,ulong b,ulong m)=>n!=0&&m!=0&&a<b+m&&b<a+n;
+    internal void Enable(Dma mem){if(N==0||N>128||(N&(N-1))!=0||Desc%16!=0||Avail%2!=0||Done%4!=0)throw new InvalidDataException("queue geometry");var tables=Tables();foreach(var s in tables)mem.Range(s.p,s.size);for(int i=0;i<3;i++)for(int j=0;j<i;j++)if(Overlap(tables[i].p,tables[i].size,tables[j].p,tables[j].size))throw new InvalidDataException("overlapping rings");Ready=true;}
+    internal Chain? Peek(Dma mem,List<(ulong p,ulong size)> protectedRings){
+        if(!Ready)return null;int pending=unchecked((ushort)(mem.U16(Avail+2)-Next));if(pending==0)return null;if(pending>N)throw new InvalidDataException("avail overflow");
+        ushort head=mem.U16(Avail+4+2UL*(Next%N)),id=head;var seen=new HashSet<ushort>();var parts=new List<Segment>();int total=0;bool writable=false;
+        for(;;){if(id>=N||!seen.Add(id))throw new InvalidDataException("descriptor index/cycle");ulong d=Desc+16UL*id,p=mem.U64(d);uint n=mem.U32(d+8);ushort f=mem.U16(d+12);
+            if(n>2*1024*1024-total||(f&~3)!=0||writable&&(f&2)==0)throw new InvalidDataException("invalid segment length, direction or flags");
+            mem.Range(p,n);if(protectedRings.Any(s=>Overlap(p,n,s.p,s.size)))throw new InvalidDataException("payload touches a ring");
+            writable=(f&2)!=0;parts.Add(new(p,(int)n,writable));total+=(int)n;if((f&1)==0)return new(mem,parts,head);id=mem.U16(d+14);
+        }
+    }
+    internal void Complete(Dma mem,Chain c,int len){if(len<0||len>c.Count(true))throw new InvalidDataException("used length");ulong p=Done+4+8UL*(Used%N);mem.W32(p,c.Head);mem.W32(p+4,(uint)len);Used++;Next++;mem.W16(Done+2,Used);}
+}
+internal abstract class Virtio(uint deviceId,int queues,uint optionalFeatures)
+{
+    internal readonly uint Id=deviceId;protected VQueue[] Q=Enumerable.Range(0,queues).Select(_=>new VQueue()).ToArray();
+    internal uint Status,Irq;uint fs,ds,sel,low,high;internal long Completions,Rejects,Resets;internal bool Configured=> (Status&15)==15 && (Status&0xc0)==0;
+    internal IEnumerable<(ulong p,ulong size)> ActiveRings=>Q.Where(q=>q.Ready).SelectMany(q=>q.Tables());
+    protected virtual uint Config(uint off,int size)=>0;internal virtual uint Generation=>0;internal virtual void ResetDevice(){}
+    internal uint Register(Dma mem,uint off,int width,bool wr,uint v){
+        if(off>=0x100){if(width is not (1 or 2 or 4)||(off%(uint)width)!=0)throw new InvalidDataException("config alignment");return wr?0:Config(off-0x100,width);}
+        if(width!=4||off%4!=0)throw new InvalidDataException("register alignment");VQueue? q=sel<Q.Length?Q[sel]:null;
+        if(!wr)return off switch{0=>0x74726976,4=>2,8=>Id,12=>0x58524843,16=>fs==0?optionalFeatures:fs==1?1U:0U,52=>q==null?0U:128U,68=>q?.Ready==true?1U:0U,96=>Irq,112=>Status,252=>Generation,172 or 176=>uint.MaxValue,_=>0};
+        if(off==112){if(v==0){Q=Enumerable.Range(0,queues).Select(_=>new VQueue()).ToArray();fs=ds=sel=low=high=Status=Irq=0;Resets++;ResetDevice();return 0;}
+            if((Status&v)!=Status||(v&~0x8f)!=0||(v&2)!=0&&(v&1)==0||(v&4)!=0&&(v&8)==0){Fail();return 0;}
+            if((v&8)!=0&&(high!=1||(low&~optionalFeatures)!=0)){Status=v&~8U;return 0;}Status=v;return 0;}
+        if(off==100){Irq&=~v;return 0;}if((Status&0xc0)!=0)return 0;
+        switch(off){case 20:fs=v;break;case 36:ds=v;break;case 32:if((Status&8)!=0){Fail();break;}if(ds==0)low=v;else if(ds==1)high=v;break;case 48:sel=v;break;
+        case 80:if(v>=Q.Length)throw new InvalidDataException("unknown queue notify");break;
+        case 56:case 68:case 128:case 132:case 144:case 148:case 160:case 164:
+            if(q==null)throw new InvalidDataException("unknown queue");if(off==68&&v==0){Q[sel]=new();break;}if(q.Ready)throw new InvalidDataException("live queue modification");
+            switch(off){case 56:q.N=v;break;case 68:if(v!=1)throw new InvalidDataException("invalid ready");q.Enable(mem);break;
+            case 128:q.Desc=(q.Desc&0xffffffff00000000UL)|v;break;case 132:q.Desc=(q.Desc&uint.MaxValue)|((ulong)v<<32);break;
+            case 144:q.Avail=(q.Avail&0xffffffff00000000UL)|v;break;case 148:q.Avail=(q.Avail&uint.MaxValue)|((ulong)v<<32);break;
+            case 160:q.Done=(q.Done&0xffffffff00000000UL)|v;break;case 164:q.Done=(q.Done&uint.MaxValue)|((ulong)v<<32);break;}break;}
+        return 0;
+    }
+    internal void Fail(){Rejects++;Status|=64;Irq|=2;}
+    protected abstract int? Handle(int index,Chain chain);
+    internal void Pump(Dma mem,List<(ulong p,ulong size)> rings){if(!Configured)return;for(int i=0;i<Q.Length;i++){var q=Q[i];for(int batch=0;batch<128;batch++){var c=q.Peek(mem,rings);if(c==null)break;var n=Handle(i,c);if(n==null)break;q.Complete(mem,c,n.Value);Completions++;if((mem.U16(q.Avail)&1)==0)Irq|=1;}}}
+}

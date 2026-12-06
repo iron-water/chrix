@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+set -eu
+BB=/bin/busybox
+$BB mount -t devtmpfs -o mode=0755 devtmpfs /dev
+exec </dev/hvc0 >/dev/hvc0 2>&1
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+$BB mount -t squashfs -o ro /dev/wda /lower
+$BB mount -t ext4 /dev/wdb /persist
+$BB mkdir -p /persist/upper /persist/work
+$BB mount -t overlay overlay -o lowerdir=/lower,upperdir=/persist/upper,workdir=/persist/work /newroot
+for fs in dev proc sys; do $BB mount --move /$fs /newroot/$fs; done
+echo G1-UBUNTU-ROOT overlay lower=ro upper=ext4
+exec $BB switch_root /newroot /sbin/init

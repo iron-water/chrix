@@ -1,0 +1,11 @@
+[Unit]
+Description=Chrix G1 acceptance after Ubuntu multi-user startup
+After=multi-user.target dbus.service systemd-journald.service
+Requires=dbus.service systemd-journald.service
+
+[Service]
+Type=oneshot
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/local/lib/chrix/accept
+TimeoutStartSec=180
