@@ -42,6 +42,24 @@ int arch_setup_additional_pages(struct linux_binprm *bprm,int uses_interp){retur
 calls={0:'read',1:'write',3:'close',8:'lseek',9:'mmap',10:'mprotect',11:'munmap',12:'brk',24:'sched_yield',32:'dup',39:'getpid',56:'clone',59:'execve',60:'exit',61:'wait4',62:'kill',74:'fsync',79:'getcwd',80:'chdir',102:'getuid',104:'getgid',107:'geteuid',108:'getegid',110:'getppid',158:'chrix_arch_prctl',169:'reboot',186:'gettid',219:'restart_syscall',231:'exit_group'}
 calls.update({13:'rt_sigaction',14:'rt_sigprocmask',15:'rt_sigreturn',131:'sigaltstack'})
 calls.update({5:'chrix_fstat',17:'pread64',20:'writev',21:'access',218:'set_tid_address',257:'chrix_openat',262:'chrix_fstatat',273:'set_robust_list'})
+calls.update({22:'chrix_pipe',293:'chrix_pipe2'})
+# do_pipe2 stays private to fs/pipe.c. Preserve Linux FD allocation, copy_to_user,
+# rollback and packet semantics; never translate an unknown guest bit into a known flag.
+f='fs/pipe.c';anchor='SYSCALL_DEFINE2(pipe2, int __user *, fildes, int, flags)';s=orig(f)
+if s.count(anchor)!=1:raise ValueError('unexpected Linux pipe implementation')
+put(f,s.replace(anchor,'''SYSCALL_DEFINE1(chrix_pipe, int __user *, fildes)
+{
+ return do_pipe2(fildes, 0);
+}
+SYSCALL_DEFINE2(chrix_pipe2, int __user *, fildes, int, flags)
+{
+ /* x86 O_DIRECT is bit 14, not the AArch64 bit 16. Notification pipe uses O_EXCL. */
+ if (flags & ~(02000000 | 04000 | 040000 | 0200)) return -EINVAL;
+ return do_pipe2(fildes, (flags & 02000000 ? O_CLOEXEC : 0) |
+                 (flags & 04000 ? O_NONBLOCK : 0) | (flags & 040000 ? O_DIRECT : 0) |
+                 (flags & 0200 ? O_NOTIFICATION_PIPE : 0));
+}
+'''+anchor))
 f='arch/wasm/kernel/syscall_table.c';put(f,'// SPDX-License-Identifier: GPL-2.0-only\n#include <linux/syscalls.h>\n#include <asm/syscall.h>\n'+''.join('asmlinkage long __wasm_sys_'+n+'(const struct pt_regs *);\n' for n in calls.values())+'void * const sys_call_table[__NR_syscalls] = {\n [0 ... __NR_syscalls - 1] = __wasm_sys_ni_syscall,\n'+''.join(f' [{i}]=__wasm_sys_{n},\n' for i,n in calls.items())+'};\n')
 f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <linux/uaccess.h>

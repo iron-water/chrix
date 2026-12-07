@@ -29,6 +29,7 @@ Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网
 - [本地 Python SDK](sdk/python/) 可以创建离线实例、执行和取消命令、复制二进制文件，关机后再次启动仍能读回已保存的数据。
 - [ARM64 容器测试](tests/oci/) 运行客体自己的 `runc`、`containerd` 和 Docker Engine 29.1.3。离线镜像中的进程确实是 PID 1，在 daemon 重启前后都返回 37。另已实测 `overlay2` 和命名卷持久化；可选容器内核能限制进程数、CPU 和内存。Windows 的显式回环端口经 Docker 抵达容器，撤权后拒绝新连接。此结果不涵盖 Docker Desktop、公网 NAT 或 VPN。
 - 单核内核可以暂停所有任务、刷写可写块盘，并让原进程继续运行；**不能据此在新进程中热恢复**。[amd64 加载器测试](tests/x64/XMM.md)已覆盖信号状态、对齐异常和映射发行版 libc，固定的动态程序仍未运行成功。
+- [双基线对照](tests/parity/)分别在 Chrix 与 WSL2 上运行同一份 amd64 ELF，在 Chrix 与固定 unkernel 上运行同一份 ARM64 ELF。进程、管道、写时复制和计算结果都一致才给耗时，不把这几项称为整体追平。Android 是后续方向，不是 Windows 运行时的依赖。
 
 ## 编译命令行工具
 
