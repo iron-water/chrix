@@ -24,6 +24,12 @@ Chrix 在普通 Windows x64 进程中运行 Linux 内核。内核编译为 x64 �
 
 Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网卡，也不会共享宿主目录。`snapshot` 只保存**已停机的磁盘**，不恢复运行中的进程。文件复制、端口转发和本地 MCP 的用法见 `chrix.exe --help`。
 
+## 开发版已能做什么
+
+- [本地 Python SDK](sdk/python/) 可以创建离线实例、执行和取消命令、复制二进制文件，关机后再次启动仍能读回已保存的数据。
+- [ARM64 容器测试](tests/oci/) 运行客体自己的 `runc`、`containerd` 和 Docker Engine 29.1.3。离线镜像中的进程确实是 PID 1，在 daemon 重启前后都返回 37。另已实测 `overlay2` 和命名卷持久化；可选容器内核能限制进程数、CPU 和内存。Windows 的显式回环端口经 Docker 抵达容器，撤权后拒绝新连接。此结果不涵盖 Docker Desktop、公网 NAT 或 VPN。
+- 单核内核可以暂停所有任务、刷写可写块盘，并让原进程继续运行；**不能据此在新进程中热恢复**。[amd64 加载器测试](tests/x64/XMM.md)已覆盖信号状态、对齐异常和映射发行版 libc，固定的动态程序仍未运行成功。
+
 ## 编译命令行工具
 
 在 Windows x64 上安装 .NET 10 SDK 后，从源码根目录运行：

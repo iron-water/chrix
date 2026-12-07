@@ -1,12 +1,17 @@
-param([string]$Out,[string]$RuntimeVersion='10.0.13')
-$ErrorActionPreference='Stop'
-$r=(Resolve-Path "$PSScriptRoot/..").Path
-if(!$Out){$Out=Join-Path $r '.work/chrix-internal'}
-if(Test-Path -LiteralPath $Out){throw 'Choose a NEW package directory; this build does not replace packages.'}
-$dir=[IO.Directory]::CreateDirectory($Out).FullName
-foreach($item in @(@('product/Chrix.csproj',$dir,'cli'),@('native/g3/managed/Chrix.Worker.csproj',"$dir/worker",'worker'))){
-    & dotnet publish "$r/$($item[0])" -c Release -r win-x64 --self-contained true "-p:RuntimeFrameworkVersion=$RuntimeVersion" -p:PublishSingleFile=true -p:DebugType=None --artifacts-path "$r/.work/product/obj/bundle-$($item[2])" -o $item[1] --nologo
-    if($LASTEXITCODE){throw 'self-contained publish failed'}
-}
-& python "$PSScriptRoot/chrix-bundle.py" assemble $dir $RuntimeVersion
-if($LASTEXITCODE){throw 'incomplete development package'}
+<#
+.SYNOPSIS
+Assemble an internal-only Windows package offline, without replacing an existing directory.
+.DESCRIPTION
+InputDir contains prepared native binaries, guest assets and upstream notices (tests/public-build/inputs.md).
+NugetPackages and GoCache are populated local package/module caches. No private docs checkout is used.
+#>
+param([string]$Out, [string]$InputDir, [string]$NugetPackages, [string]$GoCache,
+      [string]$RuntimeVersion = '10.0.13')
+$ErrorActionPreference = 'Stop'
+if (!$Out) { $Out = Join-Path $PSScriptRoot '../.work/chrix-internal' }
+$options = @('assemble', $Out, '--runtime-version', $RuntimeVersion)
+if ($InputDir) { $options += @('--inputs', $InputDir) }
+if ($NugetPackages) { $options += @('--nuget-packages', $NugetPackages) }
+if ($GoCache) { $options += @('--go-cache', $GoCache) }
+& python (Join-Path $PSScriptRoot 'chrix-bundle.py') @options
+exit $LASTEXITCODE

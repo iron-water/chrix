@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+namespace Chrix.Product;
+
+// Start the guardian *before* joining its job or creating any network helper/worker.
+// Each broker handles a single boot. No on-disk authority, cleanup-by-name or PID lookup.
+internal sealed class RuntimeOwner(Process child, Guid id,nuint jobHandle):IDisposable
+{
+    internal Guid Id {get;}=id;
+    internal SafeProcessHandle Guardian=>child.SafeHandle;
+    internal nuint RemoteJob=>jobHandle;
+    [DllImport("chrix-job",ExactSpelling=true)]static extern nuint chrix_join_owner(SafeProcessHandle guardian,nuint remoteJob);
+    [DllImport("chrix-job",CharSet=CharSet.Unicode,ExactSpelling=true)]static extern int chrix_runtime_owner(string runtime,string initrd,uint machine);
+    internal static int Serve(string[] a)=>a.Length==4&&Console.IsInputRedirected&&Console.IsOutputRedirected&&uint.TryParse(a[3],out uint m)
+        ?chrix_runtime_owner(a[1],a[2],m):2;
+    static string Read(Process p,int seconds)=>p.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds)).GetAwaiter().GetResult()??throw new IOException("runtime owner disconnected");
+    internal static RuntimeOwner Start(string runtime,string initrd,uint machine,string? instance){
+        var exe=Environment.ProcessPath??throw new IOException("missing broker executable path");
+        var si=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
+            StandardInputEncoding=System.Text.Encoding.ASCII,StandardOutputEncoding=System.Text.Encoding.ASCII};
+        if(Path.GetFileName(exe).Equals("dotnet.exe",StringComparison.OrdinalIgnoreCase))si.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory,"chrix.dll"));
+        foreach(var arg in new[]{"--internal-runtime-owner",runtime,initrd,machine.ToString(CultureInfo.InvariantCulture)})si.ArgumentList.Add(arg);
+        var p=Process.Start(si)??throw new IOException("runtime owner did not start");
+        try{
+            nuint job=nuint.Parse(Read(p,30),CultureInfo.InvariantCulture),parent=chrix_join_owner(p.SafeHandle,job);
+            if(parent==0)throw new IOException("broker lifetime Job assignment refused");
+            p.StandardInput.WriteLine(parent.ToString(CultureInfo.InvariantCulture));p.StandardInput.Flush();
+            if(!Guid.TryParseExact(Read(p,90),"D",out var session))throw new IOException("runtime owner could not prepare stage/profile");
+            Console.Error.WriteLine("[runtime-owner] "+JsonSerializer.Serialize(new{session,instance,broker=Environment.ProcessId,guardian=p.Id}));
+            return new(p,session,job);
+        }catch{p.StandardInput.Close();p.Dispose();throw;}
+    }
+    public void Dispose(){
+        try{child.StandardInput.WriteLine("retire");child.StandardInput.Flush();
+            if(Read(child,25)!="retired")throw new IOException("runtime retirement not confirmed; no unverified cleanup");}
+        finally{child.StandardInput.Close();child.Dispose();} // guardian waits on our kernel process object, not this pipe/PID
+    }
+}

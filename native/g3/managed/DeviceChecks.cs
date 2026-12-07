@@ -17,6 +17,13 @@ internal static class DeviceChecks
         var f=new Sink();var m=new Dma(new byte[4096]);f.Register(m,112,4,true,3);f.Register(m,32,4,true,uint.MaxValue);f.Register(m,112,4,true,11);if((f.Status&8)!=0)throw new Exception("unsupported features accepted");
         var c=new ConsoleDevice(Stream.Null,Stream.Null);c.Resize(132,43);if(c.Register(m,256,2,false,0)!=132||c.Register(m,258,2,false,0)!=43||c.Register(m,252,4,false,0)!=1||c.Irq!=2)throw new Exception("resize/config IRQ");
         using var block=new TestBlock();var bd=new BlockDevice(block);uint features=bd.Register(m,16,4,false,0),segment=bd.Register(m,264,4,false,0),count=bd.Register(m,268,4,false,0);if((features&6)!=6||segment==0||count==0||(ulong)segment*count+17>2*1024*1024)throw new Exception("guest advertised geometry exceeds transport");
-        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ");return 0;}
-    sealed class TestBlock:IBlock {public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b)=>throw new NotSupportedException();public void Flush(){}public void Dispose(){}}
+        var bus=new DeviceBus([bd]);uint Fence()=>bus.Access(m,0xfffffffe,0,0,false,0).val;
+        if(Fence()!=0x43484210||block.Flushed!=0)throw new Exception("unconfigured block falsely settled");
+        void Set(uint off,uint v)=>bd.Register(m,off,4,true,v);
+        Set(112,1);Set(112,3);Set(36,1);Set(32,1);Set(112,11);Set(48,0);Set(56,4);Set(128,128);Set(144,256);Set(160,384);Set(68,1);Set(112,15);
+        m.W16(258,1);if(Fence()!=0x43484210||block.Flushed!=0)throw new Exception("pending request crossed the fence");
+        m.W16(258,0);if(Fence()!=0x43484200||block.Flushed!=1)throw new Exception("missing durable flush");
+        block.Fail=true;if(Fence()!=0x43484205||block.Flushed!=1)throw new Exception("flush failure lost");
+        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ; UP disk fence: pending/busy, success and I/O error");return 0;}
+    sealed class TestBlock:IBlock {internal bool Fail;internal int Flushed;public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b)=>throw new NotSupportedException();public void Flush(){if(Fail)throw new IOException("test writeback");Flushed++;}public void Dispose(){}}
 }

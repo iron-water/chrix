@@ -1,0 +1,24 @@
+#!/bin/sh
+# PATH tap for the frozen smoke. Do not build anything extra or change the test selection.
+set -u
+d=/run/chrix-go
+stage=$1
+event() { read -r up rest </proc/uptime; printf '%s %s %s\n' "$up" "$stage" "$1" >>"$d/events"; }
+event start
+case $stage in
+    version)
+        # smoke.sh has set HOME by now; a probe in the RPC shell would see the wrong cache.
+        date '+%Z %z' >"$d/timezone"
+        stat -c '%u:%g %a' /root >"$d/root-mode"
+        "$CHRIX_REAL_GO" env -json GOVERSION GOOS GOARCH GOARM64 GOROOT GOTOOLDIR GOCACHE CGO_ENABLED GOFLAGS >"$d/env.json" || exit $?
+        cache=$("$CHRIX_REAL_GO" env GOCACHE) || exit $?
+        if [ -d "$cache" ]; then find "$cache" -type f -name '*-a' -print -quit >"$d/initial-cache-entry"; else : >"$d/initial-cache-entry"; fi
+        "$CHRIX_REAL_GO" "$@"; rc=$?;;
+    build|test)
+        shift
+        "$CHRIX_REAL_GO" "$stage" -x -debug-trace="$d/$stage.trace" "$@" 2>"$d/$stage.x"; rc=$?
+        if [ "$rc" != 0 ]; then tail -c 2048 "$d/$stage.x" >&2; fi;;
+    *) exec "$CHRIX_REAL_GO" "$@";;
+esac
+event "exit=$rc"
+exit "$rc"

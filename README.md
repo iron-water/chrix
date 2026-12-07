@@ -24,6 +24,12 @@ Leave that terminal open. In a second PowerShell in the same directory:
 
 On the Ubuntu image the first command returns `/usr/lib/systemd/systemd`. The restricted profile starts without a network adapter or host-directory grant. `snapshot` works on a **stopped disk**: it preserves files, not running processes. Use `chrix.exe --help` for file transfers, port forwarding and the local MCP interface.
 
+## What works in the development build
+
+- The [local Python SDK](sdk/python/) can create an offline instance, execute or cancel a command, transfer binary files and read committed data after restarting the guest.
+- [ARM64 container tests](tests/oci/) run the guest's own `runc`, `containerd` and Docker Engine 29.1.3. An offline image runs as PID 1 and exits 37 before and after a daemon restart. Separate guest runs confirmed `overlay2` and named-volume persistence; the optional container kernel enforced process, CPU and memory limits. An explicit Windows loopback port reached a container through Docker and stopped accepting connections after revocation. This is not a Docker Desktop, Internet NAT or VPN compatibility claim.
+- The single-vCPU kernel can park tasks, flush its writable block backend and continue the same processes. This is **not** a cross-process hot restore. The [amd64 loader tests](tests/x64/XMM.md) cover signal state, alignment and mapping the distribution's libc; the pinned dynamic program still cannot run to completion.
+
 ## Build from source
 
 To compile and run the CLI help on Windows x64, install the .NET 10 SDK and run these commands from the repository root. No guest image is needed for this step:
@@ -41,6 +47,7 @@ Building the CLI alone does **not** build a bootable Linux environment. The nati
 | [`native/g2/`](native/g2/) | Managed ARM64 interpreter, optional IL JIT and code generation |
 | [`native/g3/`](native/g3/) | Kernel and worker build, isolation, virtio devices and guest agent |
 | [`native/x64/`](native/x64/) | Experimental x86-64 guest execution and Linux user ABI |
+| [`sdk/python/`](sdk/python/) | Instance-scoped Windows Python client |
 | [`tools/`](tools/) and [`tests/`](tests/) | Build scripts, probes and test fixtures |
 
 Chrix builds on [unkernel](https://github.com/pithings/unkernel) and Linux. Keep the per-file license identifiers and [upstream attribution](native/g2/NOTICE.md). The [GPLv2 text](COPYING) applies to the components that identify it; it does not replace the terms of third-party dependencies.

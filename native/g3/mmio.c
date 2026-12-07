@@ -22,6 +22,14 @@ u32 chrix_mmio_access(unsigned long addr,u32 width,u32 wr,u32 value)
     return invoke((addr-BASE)>>12,addr&4095,width,wr,value);
 }
 void chrix_device_poll(void){if(chrix_mmio_hook)invoke(0xffffffff,0,0,0,0);}
+/* This is not a guest MMIO address; only the settled native UP idle loop calls it.
+ * Old workers return zero on unknown slots, which must never mean fence success. */
+int chrix_park_block_barrier(void)
+{
+    u32 v=chrix_mmio_hook?invoke(0xfffffffeU,0,0,0,0):0;
+    if ((v & ~0xffU) != 0x43484200U) return -EOPNOTSUPP;
+    switch (v & 0xffU) {case 0:return 0;case EBUSY:return -EBUSY;default:return -EIO;}
+}
 static int __init chrix_virtio_register(void)
 {
     int i;for(i=0;i<SLOTS;i++){

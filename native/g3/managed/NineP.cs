@@ -9,66 +9,252 @@ internal sealed class NinePDevice(Func<byte[],byte[]> serve):Virtio(9,1,1)
 {
     static readonly byte[] Tag=[4,0,(byte)'h',(byte)'o',(byte)'s',(byte)'t'];internal long Requests;
     protected override uint Config(uint off,int width){uint v=0;for(int i=0;i<width&&off+i<Tag.Length;i++)v|=(uint)Tag[off+i]<<(8*i);return v;}
-    protected override int? Handle(int index,Chain c){if(c.Count(false)<7||c.Count(false)>65536||c.Count(true)<7)throw new InvalidDataException("9P framing");var r=serve(c.Read());if(r.Length>c.Count(true))throw new InvalidDataException("short 9P reply buffer");c.Write(r);Requests++;return r.Length;}
+    // Don't dispatch a mutation when its success reply cannot fit the already validated receive chain.
+    static int CommitReplySize(ReadOnlySpan<byte> p)=>p[4] switch{
+        12 or 14=>24,72 or 104=>20,118=>11,
+        100=>p.Length==21&&p[13..].SequenceEqual("9P2000.L"u8)?21:20,
+        110 when p.Length>=17=>9+13*Math.Min((int)BinaryPrimitives.ReadUInt16LittleEndian(p[15..]),16),_=>7};
+    protected override int? Handle(int index,Chain c){int capacity=c.Count(true);if(c.Count(false) is <7 or >65536||capacity<7)throw new InvalidDataException("9P framing");
+        var p=c.Read();byte[] r;if(capacity<CommitReplySize(p)){if(capacity<11)throw new InvalidDataException("short 9P reply buffer");
+            r=[11,0,0,0,7,p[5],p[6],90,0,0,0];}else r=serve(p);
+        if(r.Length>capacity)throw new InvalidDataException("short 9P reply buffer");c.Write(r);Requests++;return r.Length;}
 }
 
-// Deliberately small 9P2000.L host sharing profile. Only existing, regular, single-component files
-// or directories. No symlink following, metadata mutation or host-side special file creation.
-internal sealed class NinePShare(string directory,bool writable):IDisposable
+// Deliberately small 9P2000.L host sharing profile: regular files and directories, one component
+// at a time. No symlink following, Unix metadata mutation or host-side special file creation.
+internal sealed class NinePShare:IDisposable
 {
-    sealed class Fid(string name){internal string Name=name;internal FileStream? File;}
-    readonly Dictionary<uint,Fid> fids=[];readonly Dictionary<string,ulong> ids=new(StringComparer.Ordinal);ulong nextId=1;
-    readonly string root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));readonly UTF8Encoding utf=new(false,true);uint msize=65536;
-    readonly Dictionary<string,SafeFileHandle> pins=new(StringComparer.OrdinalIgnoreCase);
-    [DllImport("kernel32",EntryPoint="CreateFileW",SetLastError=true,CharSet=CharSet.Unicode)]static extern SafeFileHandle OpenDir(string name,uint access,uint share,nint sa,uint creation,uint flags,nint template);
+    sealed class Fid(string name,DirectoryId bound){internal string Name=name;internal DirectoryId Bound=bound;internal bool Stale;internal SafeFileHandle? File;internal FileAccess Access;}
+    readonly Dictionary<uint,Fid> fids=[];readonly Dictionary<string,ulong> ids=new(StringComparer.Ordinal),pendingIds=new(StringComparer.Ordinal);
+    ulong nextQid=1; // removing a path after rename must never recycle a still-observable QID
+    readonly string root;readonly bool writable;readonly UTF8Encoding utf=new(false,true);uint msize=65536;
+    readonly object gate=new();readonly SafeFileHandle? rootAnchor;readonly DirectoryId grantedId;readonly int bindError;bool disposed;
+    readonly Dictionary<string,SafeFileHandle> pins=new(StringComparer.Ordinal);
+    [DllImport("kernel32",EntryPoint="CreateFileW",SetLastError=true,CharSet=CharSet.Unicode)]static extern SafeFileHandle OpenPath(string name,uint access,FileShare share,nint sa,uint creation,uint flags,nint template);
+    [DllImport("kernel32",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]static extern bool CreateDirectoryW(string path,nint security);
+    [DllImport("kernel32",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder path,uint size,uint flags);
     [StructLayout(LayoutKind.Sequential)]struct FileInfoWin{internal uint Attr;internal System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written;internal uint Volume,High,Low,Links,IdH,IdL;}
     [DllImport("kernel32",SetLastError=true)]static extern bool GetFileInformationByHandle(SafeFileHandle f,out FileInfoWin info);
-    void Guard(string path,bool directory){if(pins.ContainsKey(path))return;var h=OpenDir(path,128,directory?1u:3u,0,3,0x02200000,0);if(h.IsInvalid){var e=Marshal.GetLastWin32Error();h.Dispose();throw new P9Exception(e is 2 or 3?2:13);}if(!GetFileInformationByHandle(h,out var inf)||(inf.Attr&1024)!=0||!directory&&inf.Links!=1){h.Dispose();throw new P9Exception(13);}pins.Add(path,h);}
+    [StructLayout(LayoutKind.Sequential)]readonly record struct DirectoryId(ulong Volume,ulong Low,ulong High);
+    [DllImport("kernel32",SetLastError=true)]static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int infoClass,out DirectoryId id,uint size);
+    [DllImport("kernel32",EntryPoint="SetFileInformationByHandle",SetLastError=true)]static extern bool SetEndOfFileInfo(SafeFileHandle h,int infoClass,in long length,uint size);
+    static DirectoryId Identity(SafeFileHandle h){const int FileIdInfo=18;
+        Need(GetFileInformationByHandleEx(h,FileIdInfo,out var id,(uint)Marshal.SizeOf<DirectoryId>())&&id.Volume!=0&&(id.Low|id.High)!=0,13);
+        return id;}
+    static P9Exception FileError(int e)=>new(e switch{
+        2 or 3=>2,5 or 32 or 33=>13,19=>30,39 or 112=>28,80 or 183=>17,123 or 161=>22,206=>36,223=>27,267=>20,1224=>16,1295=>122,_=>5});
+    static SafeFileHandle OpenChecked(string path,bool directory,FileShare sharing,uint access=128,bool create=false){
+        // A metadata-only open need not participate in the Windows share-access check. Request
+        // FILE_TRAVERSE for directory pins so their deny-write/delete sharing pins the namespace.
+        var h=OpenPath(path,directory?access|0x20u:access,sharing,0,create?1u:3u,directory?0x02200000u:0x00200000u,0); // OPEN_REPARSE_POINT
+        if(h.IsInvalid){var e=Marshal.GetLastWin32Error();h.Dispose();throw access==128?new P9Exception(e is 2 or 3?2:13):FileError(e);}
+        if(!GetFileInformationByHandle(h,out var inf)||(inf.Attr&1024)!=0||((inf.Attr&16)!=0)!=directory||!directory&&inf.Links!=1){h.Dispose();throw new P9Exception(13);}
+        return h;}
+    SafeFileHandle Guard(string path,bool directory)=>pins.TryGetValue(path,out var h)?h:pins[path]=OpenChecked(path,directory,directory?FileShare.Read:FileShare.ReadWrite);
+    void PinParents(){var parents=new Stack<string>();for(var d=Directory.GetParent(root);d!=null;d=d.Parent)parents.Push(d.FullName);
+        while(parents.Count>0)Guard(parents.Pop(),true);}
+    void ReleasePins(){foreach(var h in pins.Values)h.Dispose();pins.Clear();}
+    internal NinePShare(string directory,bool writable){
+        root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));this.writable=writable;
+        try{
+            PinParents();
+            // Keep the granted object alive (its file ID cannot be recycled), but allow host renames
+            // between requests. Never adopt a later occupant, not even on the first attach or Tversion.
+            rootAnchor=OpenChecked(root,true,FileShare.ReadWrite|FileShare.Delete);
+            grantedId=Identity(rootAnchor);
+        }catch(P9Exception ex){rootAnchor?.Dispose();bindError=ex.Err;} // An unbindable root stays denied.
+        finally{ReleasePins();}}
+    void PinGrantedRoot(){Need(bindError==0,bindError);PinParents();
+        // This is the ordinary no-write/no-delete pin. Keep it and the parents until all I/O is done.
+        Need(Identity(Guard(root,true))==grantedId,116); /* ESTALE */ }
     static void Need(bool ok,int error){if(!ok)throw new P9Exception(error);}sealed class P9Exception(int error):Exception{internal int Err=error;}
     string Safe(string path){string rel=Path.GetRelativePath(root,path);Need(!Path.IsPathRooted(rel)&&rel!=".."&&!rel.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal),13);
-        // Pin directories without write/delete sharing throughout this request. A renamed/reparsed
-        // intermediate path cannot redirect the subsequent open/create. Regular-file aliases are rejected.
-        var parents=new Stack<string>();for(var d=new DirectoryInfo(root);d!=null;d=d.Parent)parents.Push(d.FullName);while(parents.Count>0)Guard(parents.Pop(),true);
+        // Serve already pinned the verified root and its parents. Pin every remaining component.
         string p=root;if(rel!=".")foreach(var s in rel.Split(Path.DirectorySeparatorChar)){p=Path.Combine(p,s);Guard(p,Directory.Exists(p));}return path;}
     string Leaf(string parent,string name){if(name==".")return Safe(parent);if(name=="..")return Safe(parent==root?root:Path.GetDirectoryName(parent)!);
         Need(name.Length is >0 and <256&&!name.EndsWith('.')&&!name.EndsWith(' ')&&name.IndexOfAny(Path.GetInvalidFileNameChars())<0&&!name.Contains('/')&&!name.Contains('\\'),22);
-        var stem=name.Split('.')[0].ToUpperInvariant();Need(stem is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$")&&!(stem.Length==4&&(stem.StartsWith("COM")||stem.StartsWith("LPT"))&&char.IsDigit(stem[3])),13);
+        var stem=name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();Need(stem is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$")&&!(stem.Length==4&&(stem.StartsWith("COM",StringComparison.Ordinal)||stem.StartsWith("LPT",StringComparison.Ordinal))&&(char.IsDigit(stem[3])||stem[3] is '¹' or '²' or '³')),13);
         return Path.Combine(Safe(parent),name);}
-    ulong Id(string name){if(!ids.TryGetValue(name,out var i)){Need(ids.Count<65536,28);ids.Add(name,i=nextId++);}return i;}
-    void Qid(BinaryWriter w,string path){w.Write((byte)(Directory.Exists(path)?128:0));w.Write(0u);w.Write(Id(path));}
-    Fid Get(uint id){Need(fids.TryGetValue(id,out _),9);return fids[id];}
-    void Add(uint id,string p){Need(fids.Count<1024&&!fids.ContainsKey(id),16);fids.Add(id,new(p));}
+    ulong Id(string name){if(ids.TryGetValue(name,out var id)||pendingIds.TryGetValue(name,out id))return id;
+        Need(ids.Count+pendingIds.Count<65536,28);return pendingIds[name]=nextQid+(ulong)pendingIds.Count;}
+    // QID keys only, never paths used to open anything. Windows decides case sensitivity; use its
+    // normalized spelling so aliases agree with readdir, without folding distinct host entries.
+    static string QidKey(SafeFileHandle h){const uint volumeNameNone=4;var b=new StringBuilder(260);
+        uint n=GetFinalPathNameByHandleW(h,b,(uint)b.Capacity,volumeNameNone);
+        if(n>=b.Capacity){b.EnsureCapacity(checked((int)n));n=GetFinalPathNameByHandleW(h,b,(uint)b.Capacity,volumeNameNone);}
+        Need(n>0&&n<b.Capacity,5);return b.ToString();}
+    void Qid(BinaryWriter w,bool dir,string key){w.Write((byte)(dir?128:0));w.Write(0u);w.Write(Id(key));}
+    void Qid(BinaryWriter w,string path){bool dir=Directory.Exists(path);Qid(w,dir,QidKey(Guard(path,dir)));}
+    string PrepareChild(BinaryWriter w,Fid parent,string name,uint mode,bool dir){
+        Need(name is not ("." or ".."),22);uint kind=mode&~0xfffu;Need(kind==0||kind==(dir?0x4000u:0x8000u),22);
+        string path=Leaf(parent.Name,name);Need(Directory.Exists(parent.Name),20);Need(!Path.Exists(path),17);
+        // Reserve the reply QID before creation; the actual host create must still be exclusive.
+        Qid(w,dir,Path.Join(QidKey(Guard(parent.Name,true)),name));return path;}
+    Fid Get(uint id,bool forAccess=true){Need(fids.TryGetValue(id,out _),9);var f=fids[id];
+        if(forAccess){Need(!f.Stale,116);if(f.Name!=root){string path=Safe(f.Name);Need(Identity(Guard(path,Directory.Exists(path)))==f.Bound,116);}}
+        return f;}
+    void CheckNewFid(uint id){Need(id!=uint.MaxValue,22);Need(fids.Count<1024&&!fids.ContainsKey(id),16);}
     string Str(BinaryReader r){int n=r.ReadUInt16();var b=r.ReadBytes(n);Need(b.Length==n,22);return utf.GetString(b);}
     void Str(BinaryWriter w,string s){var b=utf.GetBytes(s);Need(b.Length<=65535,22);w.Write((ushort)b.Length);w.Write(b);}
     byte[] Packet(byte type,ushort tag,Action<BinaryWriter> fill){using var ms=new MemoryStream();using var w=new BinaryWriter(ms);w.Write(0u);w.Write(type);w.Write(tag);fill(w);var b=ms.ToArray();Need(b.Length<=msize,90);BinaryPrimitives.WriteUInt32LittleEndian(b,(uint)b.Length);return b;}
-    public void Dispose(){foreach(var f in fids.Values)f.File?.Dispose();fids.Clear();}
-    void Open(Fid f,uint flags,bool create){int mode=(int)(flags&3);Need(mode<=2,22);bool modify=create||mode!=0||(flags&(512|64))!=0;Need(!modify||writable,30);
-        if(Directory.Exists(f.Name)){Need(mode==0,21);Safe(f.Name);return;}if(!create)Safe(f.Name);
-        f.File?.Dispose();f.File=new FileStream(f.Name,create?FileMode.CreateNew:FileMode.Open,mode==0?FileAccess.Read:mode==1?FileAccess.Write:FileAccess.ReadWrite,FileShare.ReadWrite);if(!GetFileInformationByHandle(f.File.SafeFileHandle,out var record)||record.Links!=1||(record.Attr&1024)!=0){f.File.Dispose();f.File=null;throw new P9Exception(13);}
-        if((flags&512)!=0)f.File.SetLength(0);}
-    public byte[] Serve(byte[] p){ushort tag=p.Length>=7?BinaryPrimitives.ReadUInt16LittleEndian(p.AsSpan(5)):(ushort)0xffff;
-        try{Need(p.Length>=7&&p.Length<=msize&&BinaryPrimitives.ReadUInt32LittleEndian(p)==p.Length,22);using var input=new MemoryStream(p,7,p.Length-7,false);using var r=new BinaryReader(input);byte type=p[4];
-            return Packet((byte)(type+1),tag,w=>{switch(type){
-            case 100:{uint req=r.ReadUInt32();string version=Str(r);Need(req>=256,22);Dispose();msize=Math.Min(req,65536);w.Write(msize);Str(w,version=="9P2000.L"?version:"unknown");break;}
-            case 104:{uint fid=r.ReadUInt32();Need(r.ReadUInt32()==uint.MaxValue,13);Str(r);Str(r);r.ReadUInt32();Add(fid,Safe(root));Qid(w,root);break;}
-            case 108:r.ReadUInt16();break;
-            case 110:{uint id=r.ReadUInt32(),nid=r.ReadUInt32();int n=r.ReadUInt16();Need(n<=16,22);var f=Get(id);string path=Safe(f.Name);List<string> walked=[];
-                for(int i=0;i<n;i++){string leaf=Str(r);if(walked.Count!=i)continue;string v=Leaf(path,leaf);if(!Path.Exists(v)){Need(i>0,2);continue;}path=Safe(v);walked.Add(path);}if(n==walked.Count){if(id!=nid)Add(nid,path);else{Need(f.File==null,16);f.Name=path;}}w.Write((ushort)walked.Count);foreach(string s in walked)Qid(w,s);break;}
-            case 24:{var path=Safe(Get(r.ReadUInt32()).Name);r.ReadUInt64();bool dir=Directory.Exists(path);var info=dir?(FileSystemInfo)new DirectoryInfo(path):new FileInfo(path);ulong size=dir?0:(ulong)((FileInfo)info).Length;
+    void ResetFids(){foreach(var f in fids.Values)f.File?.Dispose();fids.Clear();}
+    public void Dispose(){lock(gate){if(disposed)return;disposed=true;try{ResetFids();}finally{rootAnchor?.Dispose();}}}
+    const uint Create=0x40,Exclusive=0x80,Truncate=0x200,DirectoryOnly=0x10000;
+    FileAccess OpenAccess(uint flags,bool create){
+        uint mode=flags&3;Need(mode!=3,22);bool modify=create||mode!=0||(flags&(Truncate|Create))!=0;Need(!modify||writable,30);
+        // NOCTTY, NONBLOCK, LARGEFILE, NOFOLLOW and CLOEXEC need no additional server action here.
+        const uint supported=3|Create|Exclusive|Truncate|DirectoryOnly|0x100|0x800|0x8000|0x20000|0x80000;
+        Need((flags&~supported)==0,95);Need((flags&Truncate)==0||mode!=0,22);
+        Need(!create||(flags&DirectoryOnly)==0,22);Need(create||(flags&Exclusive)==0||(flags&Create)!=0,22);
+        return mode==0?FileAccess.Read:mode==1?FileAccess.Write:FileAccess.ReadWrite;}
+    static void InstallFile(Fid f,string path,FileAccess access,bool create,bool truncate){
+        uint nativeAccess=access==FileAccess.Read?0x80000000u:access==FileAccess.Write?0x40000000u:0xc0000000u;
+        var next=OpenChecked(path,false,FileShare.ReadWrite,nativeAccess,create);
+        // A failed open/check/truncate must not dispose the previous usable fid handle.
+        DirectoryId bound;try{bound=Identity(next);Need(create||bound==f.Bound,116);if(truncate&&!create)RandomAccess.SetLength(next,0);}catch{next.Dispose();throw;}
+        f.File?.Dispose();f.File=next;f.Access=access;f.Name=path;f.Bound=bound;}
+    Action PrepareLength(uint fid,uint valid,ulong size){
+        const uint length=8,mtime=32,ctime=64;
+        Need(writable,30);Need((valid&length)!=0&&(valid&~(length|mtime|ctime))==0,95);Need(size<=long.MaxValue,27);
+        var f=Get(fid);string path=Safe(f.Name);Need(!Directory.Exists(path),21);
+        Need(f.File==null||(f.Access&FileAccess.Write)!=0,9);
+        // Don't replace the fid handle or trust its old access as authority to reopen. Check the
+        // current ACL and the pinned, existing single-link file; only set EOF, never create it.
+        return ()=>{using var h=OpenChecked(path,false,FileShare.ReadWrite,0x82);long eof=(long)size;
+            Need(Identity(h)==f.Bound,116);
+            if(!SetEndOfFileInfo(h,6,in eof,sizeof(long)))throw FileError(Marshal.GetLastWin32Error());};}
+
+    // Windows has no compare-and-replace-by-target-ID rename. Use a local filesystem transaction:
+    // remove only the checked target by HANDLE inside its private view, then rename without any
+    // overwrite/copy flag. A conflict cannot destroy the old entry. No non-transactional fallback.
+    [DllImport("ktmw32",SetLastError=true)]static extern SafeFileHandle CreateTransaction(nint sa,nint uow,uint options,uint level,uint isolation,uint timeout,nint description);
+    [DllImport("ktmw32",SetLastError=true)]static extern bool CommitTransaction(SafeFileHandle tx);
+    [DllImport("kernel32",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]static extern SafeFileHandle CreateFileTransactedW(string p,uint access,FileShare sharing,nint sa,uint creation,uint flags,nint template,SafeFileHandle tx,nint mini,nint extended);
+    [StructLayout(LayoutKind.Sequential)]struct IoStatus{internal nint Status;internal nuint Information;}
+    [DllImport("ntdll",ExactSpelling=true)]static extern int NtSetInformationFile(SafeFileHandle h,out IoStatus io,[In] byte[] info,uint length,int infoClass);
+    [DllImport("ntdll",ExactSpelling=true)]static extern int RtlNtStatusToDosError(int status);
+    [DllImport("kernel32",EntryPoint="SetFileInformationByHandle",SetLastError=true)]static extern bool SetDisposition(SafeFileHandle h,int infoClass,in byte delete,uint size);
+    [DllImport("kernel32",EntryPoint="GetFileInformationByHandleEx",SetLastError=true)]static extern bool GetStreams(SafeFileHandle h,int infoClass,[Out] byte[] bytes,uint size);
+    [DllImport("advapi32",SetLastError=true)]static extern bool GetKernelObjectSecurity(SafeFileHandle h,uint parts,[Out] byte[]? sd,uint size,out uint needed);
+    static P9Exception RenameError(int e)=>e switch{1 or 50 or 6725 or 6801 or 6805 or 6834 or 6853=>new(95),17=>new(18),
+        32 or 33 or 6800=>new(16),6807=>new(116),_=>FileError(e)};
+    static SafeFileHandle? RenameEntry(string path,SafeFileHandle tx,bool optional=false){
+        // Ask Windows for DELETE, READ_CONTROL, FILE_READ_ATTRIBUTES and FILE_WRITE_DATA. In
+        // particular, delete-child rights on the parent do not substitute for a writable target.
+        var h=CreateFileTransactedW(path,0x30082,FileShare.ReadWrite|FileShare.Delete,0,3,0x02200000,0,tx,0,0);
+        if(h.IsInvalid){int e=Marshal.GetLastWin32Error();h.Dispose();if(optional&&e==2)return null;throw RenameError(e);}
+        try{if(!GetFileInformationByHandle(h,out var info))throw RenameError(Marshal.GetLastWin32Error());
+            var attr=(FileAttributes)info.Attr;Need((attr&(FileAttributes.ReparsePoint|FileAttributes.ReadOnly))==0,13);
+            Need((attr&FileAttributes.Directory)==0,21);Need(info.Links==1,13);
+            Need((attr&~(FileAttributes.Normal|FileAttributes.Archive|FileAttributes.Temporary|FileAttributes.NotContentIndexed))==0,95);
+            // Don't silently discard named streams (e.g. a Windows security zone marker).
+            var stream=new byte[64];if(!GetStreams(h,7,stream,(uint)stream.Length)){int e=Marshal.GetLastWin32Error();if(e==38)return h;throw e is 234 or 122?new P9Exception(95):RenameError(e);}
+            Need(BinaryPrimitives.ReadUInt32LittleEndian(stream)==0&&BinaryPrimitives.ReadUInt32LittleEndian(stream.AsSpan(4))==14&&Encoding.Unicode.GetString(stream,24,14)=="::$DATA",95);
+            return h;
+        }catch{h.Dispose();throw;}}
+    static byte[] AccessPolicy(SafeFileHandle h){
+        // Owner, group, DACL (including inheritance controls), integrity label, resource
+        // attributes, central policy, trust label and access filters. Never rewrite an ACL.
+        const uint parts=0x1f7;GetKernelObjectSecurity(h,parts,null,0,out uint n);Need(n>0&&n<=256*1024,13);
+        var sd=new byte[n];Need(GetKernelObjectSecurity(h,parts,sd,n,out uint used)&&used==n,13);return sd;}
+    static void RenameLeaf(SafeFileHandle source,SafeFileHandle? parent,string name){
+        // Native FILE_RENAME_INFORMATION, no overwrite. With NULL + a single leaf NTFS uses the
+        // source directory (unlike Win32, which can resolve a relative string against broker CWD).
+        int rootOffset=IntPtr.Size,lengthOffset=2*IntPtr.Size,nameOffset=lengthOffset+4;
+        byte[] info=new byte[nameOffset+2*name.Length+IntPtr.Size];nint handle=parent?.DangerousGetHandle()??0;
+        MemoryMarshal.Write(info.AsSpan(rootOffset),in handle);int n=Encoding.Unicode.GetBytes(name,info.AsSpan(nameOffset));
+        BinaryPrimitives.WriteInt32LittleEndian(info.AsSpan(lengthOffset),n);
+        int status=NtSetInformationFile(source,out _,info,(uint)info.Length,10);GC.KeepAlive(parent);
+        if(status!=0)throw RenameError(RtlNtStatusToDosError(status));}
+    void StageMove(SafeFileHandle tx,SafeFileHandle source,Fid from,Fid to,string leaf){
+        if(from.Bound==to.Bound){RenameLeaf(source,null,leaf);return;}
+        // NT checks FILE_ADD_FILE on a cross-directory target. Bind the transacted directory
+        // while fully pinned; it never shares DELETE. The only operation between strict pins is
+        // one HANDLE-relative leaf rename in the private view. Revalidate before publication.
+        using var parent=CreateFileTransactedW(to.Name,0xa0,FileShare.ReadWrite,0,3,0x02200000,0,tx,0,0);
+        if(parent.IsInvalid)throw RenameError(Marshal.GetLastWin32Error());
+        Need(GetFileInformationByHandle(parent,out var info)&&(info.Attr&(16|1024))==16&&Identity(parent)==to.Bound,116);
+        var strong=pins[to.Name];pins.Remove(to.Name);strong.Dispose();
+        try{RenameLeaf(source,parent,leaf);}finally{Need(Identity(Guard(to.Name,true))==to.Bound,116);}}
+    Action? StageRename(SafeFileHandle tx,Fid oldDir,string from,Fid newDir,string to,string newKey){
+        using var source=RenameEntry(from,tx)!;var moved=Identity(source);string oldKey=QidKey(source);byte[] policy=AccessPolicy(source);
+        DirectoryId? replaced=null;
+        using(var target=RenameEntry(to,tx,true)){
+            if(target!=null){replaced=Identity(target);if(replaced==moved)return null; // same entry, including a case alias: no spelling change
+                Need(policy.AsSpan().SequenceEqual(AccessPolicy(target)),13);newKey=QidKey(target);
+                to=Path.Join(Path.GetDirectoryName(to)!,Path.GetFileName(newKey)); // preserve existing host spelling
+                byte delete=1;if(!SetDisposition(target,4,in delete,1))throw RenameError(Marshal.GetLastWin32Error());}}
+        StageMove(tx,source,oldDir,newDir,Path.GetFileName(to));
+        using var placed=RenameEntry(to,tx)!;Need(Identity(placed)==moved,116);Need(policy.AsSpan().SequenceEqual(AccessPolicy(placed)),13);
+        // Stage has not published anything yet. Only update the session after NTFS commits.
+        return ()=>{ids.Remove(newKey);if(ids.Remove(oldKey,out ulong qid))ids[newKey]=qid;
+            foreach(var f in fids.Values){if(f.Bound==moved)f.Name=to;else if(f.Bound==replaced)f.Stale=true;}};}
+    void Rename(Fid oldDir,string from,Fid newDir,string to,string newKey){
+        using var tx=CreateTransaction(0,0,0,0,0,0,0);if(tx.IsInvalid)throw RenameError(Marshal.GetLastWin32Error());
+        var publish=StageRename(tx,oldDir,from,newDir,to,newKey);if(publish==null)return;
+        if(!CommitTransaction(tx))throw RenameError(Marshal.GetLastWin32Error());publish();} // closing the last uncommitted transaction handle rolls back
+    public byte[] Serve(byte[] p){lock(gate)return ServeLocked(p);}
+    byte[] ServeLocked(byte[] p){ushort tag=p.Length>=7?BinaryPrimitives.ReadUInt16LittleEndian(p.AsSpan(5)):(ushort)0xffff;
+        try{Need(!disposed,13);Need(p.Length>=7&&p.Length<=msize&&BinaryPrimitives.ReadUInt32LittleEndian(p)==p.Length,22);using var input=new MemoryStream(p,7,p.Length-7,false);using var r=new BinaryReader(input);byte type=p[4];
+            // No handler touches host data or live fids while decoding. Build and bound the entire
+            // success reply (including QID reservations) before invoking its one state change.
+            byte[] Reply(Func<BinaryWriter,Action?> prepare){
+                Need(input.Position==input.Length,22);
+                if(type is not (100 or 108 or 120))PinGrantedRoot();
+                Action? apply=null;var reply=Packet((byte)(type+1),tag,w=>apply=prepare(w));
+                apply?.Invoke();foreach(var pair in pendingIds)ids.Add(pair.Key,pair.Value);nextQid+=(ulong)pendingIds.Count;return reply;}
+            switch(type){
+            case 100:{uint req=r.ReadUInt32();string version=Str(r);
+                return Reply(w=>{Need(req>=256,22);uint size=Math.Min(req,65536);w.Write(size);Str(w,version=="9P2000.L"?version:"unknown");
+                    return ()=>{ResetFids();msize=size;};});}
+            case 104:{uint fid=r.ReadUInt32(),afid=r.ReadUInt32();Str(r);Str(r);r.ReadUInt32();
+                return Reply(w=>{Need(afid==uint.MaxValue,13);CheckNewFid(fid);Qid(w,root);return ()=>fids.Add(fid,new(root,grantedId));});}
+            case 108:r.ReadUInt16();return Reply(_=>null);
+            case 110:{uint id=r.ReadUInt32(),nid=r.ReadUInt32();int n=r.ReadUInt16();Need(n<=16,22);
+                var names=new string[n];for(int i=0;i<n;i++)names[i]=Str(r);
+                return Reply(w=>{var f=Get(id);string path=Safe(f.Name);List<string> walked=[];
+                    foreach(var name in names){string v=Leaf(path,name);if(!Path.Exists(v)){Need(walked.Count>0,2);break;}path=Safe(v);walked.Add(path);}
+                    bool full=n==walked.Count;if(full){if(id!=nid)CheckNewFid(nid);else Need(f.File==null,16);}
+                    w.Write((ushort)walked.Count);foreach(string s in walked)Qid(w,s);
+                    if(!full)return null;var bound=Identity(Guard(path,Directory.Exists(path)));return id==nid?()=>{f.Name=path;f.Bound=bound;}:()=>fids.Add(nid,new(path,bound));});}
+            case 24:{uint fid=r.ReadUInt32();r.ReadUInt64();return Reply(w=>{
+                var path=Safe(Get(fid).Name);bool dir=Directory.Exists(path);var info=dir?(FileSystemInfo)new DirectoryInfo(path):new FileInfo(path);ulong size=dir?0:(ulong)((FileInfo)info).Length;
                 w.Write(0x7ffUL);Qid(w,path);w.Write((uint)((dir?0x4000:0x8000)|(dir?0x1ed:writable?0x1a4:0x124)));w.Write(0u);w.Write(0u);w.Write(1UL);w.Write(0UL);w.Write(size);w.Write(4096UL);w.Write((size+511)/512);
-                foreach(var t in new[]{info.LastAccessTimeUtc,info.LastWriteTimeUtc,info.LastWriteTimeUtc,info.CreationTimeUtc}){w.Write((ulong)Math.Max(0,new DateTimeOffset(t).ToUnixTimeSeconds()));w.Write(0UL);}w.Write(0UL);w.Write(0UL);break;}
-            case 12:{var f=Get(r.ReadUInt32());Open(f,r.ReadUInt32(),false);Qid(w,f.Name);w.Write(msize-24);break;}
-            case 14:{Need(writable,30);var f=Get(r.ReadUInt32());string file=Leaf(f.Name,Str(r));uint flags=r.ReadUInt32();r.ReadUInt32();r.ReadUInt32();Need(!Path.Exists(file),17);var tmp=new Fid(file);Open(tmp,flags,true);f.File?.Dispose();f.File=tmp.File;f.Name=file;Qid(w,file);w.Write(msize-24);break;}
-            case 116:case 118:{var f=Get(r.ReadUInt32());ulong off=r.ReadUInt64();uint n=r.ReadUInt32();Need(n<=msize-24&&off<=(ulong)long.MaxValue-n,22);Need(f.File!=null,9);if(type==116){var data=new byte[n];int got=RandomAccess.Read(f.File!.SafeFileHandle,data,(long)off);w.Write((uint)got);w.Write(data,0,got);}else{Need(writable,30);var data=r.ReadBytes((int)n);Need(data.Length==n,22);RandomAccess.Write(f.File!.SafeFileHandle,data,(long)off);w.Write(n);}break;}
-            case 40:{var dir=Safe(Get(r.ReadUInt32()).Name);ulong off=r.ReadUInt64();uint lim=Math.Min(r.ReadUInt32(),msize-24);Need(Directory.Exists(dir),20);using var ms=new MemoryStream();using var records=new BinaryWriter(ms);ulong index=0;
-                foreach(string file in Directory.EnumerateFileSystemEntries(dir).Take(65537)){Need(index<65536,28);if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)continue;if(index++<off)continue;long last=ms.Length;Qid(records,file);records.Write(index);records.Write((byte)(Directory.Exists(file)?4:8));Str(records,Path.GetFileName(file));if(ms.Length>lim){ms.SetLength(last);break;}}w.Write((uint)ms.Length);w.Write(ms.ToArray());break;}
-            case 8:{Safe(Get(r.ReadUInt32()).Name);var disk=new DriveInfo(Path.GetPathRoot(root)!);w.Write(0x1021997u);w.Write(4096u);w.Write((ulong)disk.TotalSize/4096);w.Write((ulong)disk.AvailableFreeSpace/4096);w.Write((ulong)disk.AvailableFreeSpace/4096);w.Write(0UL);w.Write(0UL);w.Write(0UL);w.Write(255u);break;}
-            case 50:{var f=Get(r.ReadUInt32());r.ReadUInt32();f.File?.Flush(true);break;}
-            case 120:{uint id=r.ReadUInt32();Get(id).File?.Dispose();fids.Remove(id);break;}
+                foreach(var t in new[]{info.LastAccessTimeUtc,info.LastWriteTimeUtc,info.LastWriteTimeUtc,info.CreationTimeUtc}){w.Write((ulong)Math.Max(0,new DateTimeOffset(t).ToUnixTimeSeconds()));w.Write(0UL);}w.Write(0UL);w.Write(0UL);return null;});}
+            case 26:{uint fid=r.ReadUInt32(),valid=r.ReadUInt32();r.ReadUInt32();r.ReadUInt32();r.ReadUInt32(); // mode, uid, gid
+                ulong size=r.ReadUInt64();r.ReadUInt64();r.ReadUInt64();r.ReadUInt64();r.ReadUInt64(); // atime and mtime (sec, nsec)
+                return Reply(_=>PrepareLength(fid,valid,size));}
+            case 12:{uint fid=r.ReadUInt32(),flags=r.ReadUInt32();return Reply(w=>{
+                var f=Get(fid);var access=OpenAccess(flags,false);var path=Safe(f.Name);bool dir=Directory.Exists(path);
+                Need((flags&(Create|Exclusive))!=(Create|Exclusive),17);Need(dir||(flags&DirectoryOnly)==0,20);Need(!dir||access==FileAccess.Read,21);
+                Qid(w,path);w.Write(msize-24);return dir?null:()=>InstallFile(f,path,access,false,(flags&Truncate)!=0);});}
+            case 14:{uint fid=r.ReadUInt32();string name=Str(r);uint flags=r.ReadUInt32(),mode=r.ReadUInt32();r.ReadUInt32();
+                return Reply(w=>{var access=OpenAccess(flags,true);var f=Get(fid);string path=PrepareChild(w,f,name,mode,false);
+                    w.Write(msize-24);return ()=>InstallFile(f,path,access,true,false);});}
+            case 116:case 118:{uint fid=r.ReadUInt32();ulong off=r.ReadUInt64();uint n=r.ReadUInt32();Need(n<=msize-24&&off<=(ulong)long.MaxValue-n,22);
+                byte[]? data=type==118?r.ReadBytes((int)n):null;Need(data==null||data.Length==n,22);
+                return Reply(w=>{var f=Get(fid);var file=f.File;Need(type!=118||writable,30);Need(file!=null&&(f.Access&(type==118?FileAccess.Write:FileAccess.Read))!=0,9);
+                    if(data!=null){w.Write(n);return ()=>RandomAccess.Write(file!,data,(long)off);}
+                    var bytes=new byte[n];int got=RandomAccess.Read(file!,bytes,(long)off);w.Write((uint)got);w.Write(bytes,0,got);return null;});}
+            case 40:{uint fid=r.ReadUInt32();ulong off=r.ReadUInt64();uint lim=Math.Min(r.ReadUInt32(),msize-24);return Reply(w=>{
+                var dir=Safe(Get(fid).Name);Need(Directory.Exists(dir),20);string key=QidKey(Guard(dir,true));using var ms=new MemoryStream();using var records=new BinaryWriter(ms);ulong index=0;
+                foreach(string file in Directory.EnumerateFileSystemEntries(dir).Take(65537)){Need(index<65536,28);var attr=File.GetAttributes(file);if((attr&FileAttributes.ReparsePoint)!=0)continue;if(index++<off)continue;bool isDir=(attr&FileAttributes.Directory)!=0;string name=Path.GetFileName(file);if(ms.Length+24+utf.GetByteCount(name)>lim)break;Qid(records,isDir,Path.Join(key,name));records.Write(index);records.Write((byte)(isDir?4:8));Str(records,name);}w.Write((uint)ms.Length);w.Write(ms.ToArray());return null;});}
+            case 8:{uint fid=r.ReadUInt32();return Reply(w=>{Safe(Get(fid).Name);var disk=new DriveInfo(Path.GetPathRoot(root)!);w.Write(0x1021997u);w.Write(4096u);w.Write((ulong)disk.TotalSize/4096);w.Write((ulong)disk.AvailableFreeSpace/4096);w.Write((ulong)disk.AvailableFreeSpace/4096);w.Write(0UL);w.Write(0UL);w.Write(0UL);w.Write(255u);return null;});}
+            case 50:{uint fid=r.ReadUInt32(),dataOnly=r.ReadUInt32();return Reply(_=>{Need(dataOnly<=1,22);var f=Get(fid);
+                if(f.File==null){Need(Directory.Exists(Safe(f.Name)),9);return null;}
+                return (f.Access&FileAccess.Write)==0?null:()=>RandomAccess.FlushToDisk(f.File);});}
+            case 72:{uint fid=r.ReadUInt32();string name=Str(r);uint mode=r.ReadUInt32();r.ReadUInt32(); // inherited ACL; gid is not applied
+                return Reply(w=>{Need(writable,30);string path=PrepareChild(w,Get(fid),name,mode,true);
+                    return ()=>{if(!CreateDirectoryW(path,0))throw FileError(Marshal.GetLastWin32Error());};});}
+            case 74:{uint oldDir=r.ReadUInt32();string oldName=Str(r);uint newDir=r.ReadUInt32();string newName=Str(r);
+                return Reply(_=>{Need(writable,30);Need(oldName is not ("." or "..")&&newName is not ("." or ".."),22);
+                    var a=Get(oldDir);var b=Get(newDir);Need(Directory.Exists(a.Name)&&Directory.Exists(b.Name),20);
+                    string from=Leaf(a.Name,oldName),to=Leaf(b.Name,newName);Need(a.Bound.Volume==b.Bound.Volume,18);
+                    string key=Path.Join(QidKey(Guard(b.Name,true)),newName);return ()=>Rename(a,from,b,to,key);});}
+            case 120:{uint id=r.ReadUInt32();return Reply(_=>{var f=Get(id,false);return ()=>{f.File?.Dispose();fids.Remove(id);};});}
             default:throw new P9Exception(95);}
-            Need(input.Position==input.Length,22);});
         }catch(Exception ex)when(ex is P9Exception or IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException){
-            int errno=ex switch{P9Exception x=>x.Err,FileNotFoundException or DirectoryNotFoundException=>2,UnauthorizedAccessException=>13,EndOfStreamException=>22,NotSupportedException=>95,_=>5};return Packet(7,tag,w=>w.Write((uint)errno));}
-        finally{foreach(var h in pins.Values)h.Dispose();pins.Clear();}
+            int errno=ex switch{P9Exception x=>x.Err,FileNotFoundException or DirectoryNotFoundException=>2,UnauthorizedAccessException=>13,EndOfStreamException or DecoderFallbackException=>22,NotSupportedException=>95,_=>5};return Packet(7,tag,w=>w.Write((uint)errno));}
+        finally{pendingIds.Clear();ReleasePins();}
     }
 }

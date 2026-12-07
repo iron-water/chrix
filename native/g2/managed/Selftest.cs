@@ -8,6 +8,16 @@ internal static class Selftest
     static void Need(bool yes,string message){if(!yes)throw new InvalidDataException(message);}
     static void Pte(byte[] ram,int page,int index,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(page*4096+index*8),value);
     static void Wort(byte[] ram,int p,int n,uint value)=>BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(p*4096+n*4),value);
+    static void CheckDefaultPromotion(){
+        var ram=new byte[7*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
+        Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);
+        Wort(ram,5,0,0x14000004);Wort(ram,5,4,0x91000400);Wort(ram,5,5,0x17ffffff); // b loop; loop: add x0,x0,#1; b loop
+        var e=new Engine(new Physical(ram),true);e.M.Context(4096,1);e.S.Pc=0x4000;
+        Need(e.Run(1,0,false)==Kind.Budget&&e.Methods==1&&e.CompiledSteps==1,"first IL block");
+        ulong cold=(uint)e.Hot-1;Need(e.Run(cold*2,1,false)==Kind.Budget&&e.Methods==1&&e.CompiledSteps==1&&e.R(0)==cold,"premature promotion");
+        Need(e.Run(2,e.Count,false)==Kind.Budget&&e.Methods==2&&e.CompiledSteps==3&&e.S.Pc==0x4010&&e.R(0)==cold+1,"hot loop not promoted");
+        e.M.Write(0x6010,4,0x91000c00);Need(e.Run(2,e.Count,false)==Kind.Budget&&e.R(0)==cold+4&&e.Left==0,"stale promoted code");
+    }
     internal static void Run(string oracle,bool jit){
         byte[] ram=new byte[12*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
         Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);Pte(ram,4,7,(7UL<<10)|0xd7);
@@ -43,6 +53,7 @@ internal static class Selftest
         Pte(ram,4,7,(7UL<<10)|0xd7);e.M.Context(4096,87);Need(e.Run(1,45,false)==Kind.Budget&&e.Count==46&&e.M.Read(0x6ffd,8)==0x123456789abcdef0UL,"fault retry");
         Need(e.Run(7,46,false,0)==Kind.Interrupt&&e.Count==46&&e.Left==7,"due timer retired instructions");
         Need(jit?e.Methods>0&&e.CompiledSteps>0:e.Methods==0&&e.CompiledSteps==0,"mode proof");
+        if(jit)CheckDefaultPromotion();
         Console.WriteLine(JsonSerializer.Serialize(new{mode=jit?"jit":"interp",oracle=rows.Length,retired=e.Steps,methods=e.Methods,compiled=e.CompiledSteps,alias=true,precise=true,inBlockRewrite=true,pgdSwitch=true,retry=true,deadline=true}));
     }
 }

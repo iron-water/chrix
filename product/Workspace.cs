@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -13,6 +15,8 @@ internal sealed record Instance(int Version,string Name,string Id,string Archite
 internal sealed record Snapshot(int Version,string Kind,string Architecture,string RootSha,string UpperSha,long Bytes);
 internal static class Workspace
 {
+    const int MaxRecordBytes=16*1024;
+    const long MaxDiskBytes=4L<<30, MaxArchiveBytes=MaxDiskBytes+(8L<<20), SpaceReserve=16L<<20;
     internal static readonly JsonSerializerOptions Json=new(){WriteIndented=true};
     static string Home=>Path.GetFullPath(Environment.GetEnvironmentVariable("CHRIX_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Chrix","environments"));
     static string AssetsPath=>Path.GetFullPath(Environment.GetEnvironmentVariable("CHRIX_ASSETS")??Path.Combine(AppContext.BaseDirectory,"assets","manifest.json"));
@@ -20,11 +24,14 @@ internal static class Workspace
     static string Dir(string n)=>Path.Combine(Home,Name(n));
     static string Asset(Assets a,string f)=>Path.GetFullPath(f,Path.GetDirectoryName(AssetsPath)!);
     internal static Assets ReadAssets(){var a=Read<Assets>(AssetsPath);if(a.Version!=1)throw new InvalidDataException("unknown assets format");return a;}
-    static T Read<T>(string f){if(new FileInfo(f).Length>16384)throw new InvalidDataException("metadata too long");return JsonSerializer.Deserialize<T>(File.ReadAllBytes(f))??throw new InvalidDataException("metadata empty");}
+    static T ReadRecord<T>(Stream input,long bytes){if(bytes is <=0 or >MaxRecordBytes)throw new InvalidDataException("invalid metadata size");byte[] b=new byte[(int)bytes];input.ReadExactly(b);if(input.ReadByte()!=-1)throw new InvalidDataException("extra metadata bytes");return JsonSerializer.Deserialize<T>(b)??throw new InvalidDataException("metadata empty");}
+    static T Read<T>(string f){using var input=File.OpenRead(f);return ReadRecord<T>(input,input.Length);}
     static void Write(string f,object v){byte[] b=JsonSerializer.SerializeToUtf8Bytes(v,Json);using var o=new FileStream(f,FileMode.CreateNew,FileAccess.Write,FileShare.None);o.Write(b);o.Flush(true);}
-    internal static Instance Get(string n){string d=Dir(n);if(File.GetAttributes(d).HasFlag(FileAttributes.ReparsePoint))throw new IOException("environment is a link");var x=Read<Instance>(Path.Combine(d,"environment.json"));if(x.Version!=1||x.Name!=n||x.Architecture!="arm64"||!Guid.TryParseExact(x.Id,"N",out _)||x.Profile is not ("trusted" or "restricted"))throw new InvalidDataException("incompatible environment");return x;}
+    static string ExistingDir(string n){string d=Dir(n);if(File.GetAttributes(d).HasFlag(FileAttributes.ReparsePoint))throw new IOException("environment is a link");return d;}
+    internal static Instance Get(string n,string? expectedId=null){var x=Read<Instance>(Path.Combine(ExistingDir(n),"environment.json"));if(x.Version!=1||x.Name!=n||x.Architecture!="arm64"||!Guid.TryParseExact(x.Id,"N",out _)||x.Profile is not ("trusted" or "restricted"))throw new InvalidDataException("incompatible environment");
+        if(expectedId!=null&&x.Id!=expectedId)throw new UnauthorizedAccessException("granted environment instance has changed");return x;}
     internal static string Pipe(Instance x)=>"chrix-"+x.Id;
-    static FileStream Lock(string name){try{return new FileStream(Path.Combine(Dir(name),"lease"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}catch(IOException){throw new IOException("environment busy or locked");}}
+    static FileStream Lock(string name){var d=ExistingDir(name);try{return new FileStream(Path.Combine(d,"lease"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}catch(IOException){throw new IOException("environment busy or locked");}}
     internal static List<object> List(){List<object> result=[];if(!Directory.Exists(Home))return result;foreach(string d in Directory.EnumerateDirectories(Home)){var n=Path.GetFileName(d);if(n.StartsWith('.'))continue;try{var x=Get(n);bool idle=true;try{using var l=Lock(n);}catch(IOException){idle=false;}result.Add(new{x.Name,x.Architecture,x.Profile,x.Network,state=idle?"stopped":"running-or-locked"});}catch(Exception e)when(e is IOException or ArgumentException or JsonException){}}return result;}
     static string Stage(string final){Directory.CreateDirectory(Path.GetDirectoryName(final)!);if(Directory.Exists(final)||File.Exists(final))throw new IOException("destination already exists");string d=Path.Combine(Path.GetDirectoryName(final)!,".creating-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(d);return d;}
     static void RemoveStage(string d){foreach(string n in new[]{"overlay.ext4","environment.json","snapshot.json"}){string p=Path.Combine(d,n);if(File.Exists(p))File.Delete(p);}Directory.Delete(d,false);} // owned new staging files only
@@ -35,23 +42,105 @@ internal static class Workspace
     internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline){using var lease=Lock(n);var old=Get(n);var meta=Offline(New(n,old.RootSha,profile,share,write,forwards),offline) with{Id=old.Id};var f=Path.Combine(Dir(n),"environment.json");string tmp=f+"."+Guid.NewGuid().ToString("N")+".part";try{Write(tmp,meta);File.Move(tmp,f,true);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{name=n,replacedGrants=true,meta.Profile,meta.Network};}
     internal static object Fork(string source,string n){var x=Get(source);using var lease=Lock(source);var meta=New(n,x.RootSha,"restricted",null,false,[]);string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(Path.Combine(Dir(source),"overlay.ext4"),d));return new{name=n,from=source,backend,grantsRebound=false};}
     internal static string GrantArgs(Instance x){var result=x.Network?" chrix.net=ipv4":"";if(x.Share!=null){string? volume=Path.GetPathRoot(x.Share);string slot=volume?.Length==3&&char.IsAsciiLetter(volume[0])?char.ToLowerInvariant(volume[0]).ToString():"host";result+=$" chrix.share={(x.ShareWrite?"rw":"ro")}:{slot}";}return result;}
-    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false){var x=Get(n);var a=ReadAssets();if(x.RootSha!=a.RootSha)throw new IOException("base image mismatch");using var lease=Lock(n);using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
-        try{return Broker.Run(new(Program.Runtime,Asset(a,a.Initrd),a.InitrdSha,"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no"+(!Console.IsInputRedirected?" chrix.tty=1":"")+GrantArgs(x),ram,mode,Asset(a,a.Root),a.RootSha,Path.Combine(Dir(n),"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Observe:observe),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);}finally{Console.CancelKeyPress-=end;}}
-    internal static Outcome Call(string n,Operation req,CancellationToken cancel=default){var x=Get(n);using var c=CancellationTokenSource.CreateLinkedTokenSource(cancel);c.CancelAfter(TimeSpan.FromSeconds(req.Timeout+12));return Control.Request(Pipe(x),req,c.Token).GetAwaiter().GetResult();}
+    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false){
+        // Configure replaces grants under the same lease. Read once after acquiring it and keep it through shutdown.
+        using var lease=Lock(n);var x=Get(n);var a=ReadAssets();if(x.RootSha!=a.RootSha)throw new IOException("base image mismatch");using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
+        try{return Broker.Run(new(Program.Runtime,Asset(a,a.Initrd),a.InitrdSha,"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no"+(!Console.IsInputRedirected?" chrix.tty=1":"")+GrantArgs(x),ram,mode,Asset(a,a.Root),a.RootSha,Path.Combine(Dir(n),"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Observe:observe,InstanceId:x.Id),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);}finally{Console.CancelKeyPress-=end;}}
+    internal static Outcome Call(string n,Operation req,CancellationToken cancel=default,string? expectedId=null){var x=Get(n,expectedId);using var c=CancellationTokenSource.CreateLinkedTokenSource(cancel);c.CancelAfter(TimeSpan.FromSeconds(req.Timeout+12));return Control.Request(Pipe(x),req,c.Token).GetAwaiter().GetResult();}
     internal static int Stop(string n){_=Get(n);bool Idle(){try{using var l=Lock(n);return true;}catch(IOException){return false;}}if(Idle())return 0;var reply=Call(n,new("shutdown","poweroff"));if(reply.Exit!=0)return reply.Exit;long end=Environment.TickCount64+180000;while(!Idle()){if(Environment.TickCount64>=end)throw new TimeoutException("guest accepted poweroff but has not stopped");Thread.Sleep(200);}return 0;}
     static string SnapDir(string n,string label)=>Path.Combine(Dir(n),"snapshots",Name(label));
-    internal static object Checkpoint(string n,string label){var x=Get(n);using var lease=Lock(n);string final=SnapDir(n,label),s=Stage(final);string backend;try{string upper=Path.Combine(s,"overlay.ext4");backend=DiskCopy.Copy(Path.Combine(Dir(n),"overlay.ext4"),upper);Write(Path.Combine(s,"snapshot.json"),new Snapshot(1,"cold-disk",x.Architecture,x.RootSha,Program.Hash(upper),new FileInfo(upper).Length));Directory.Move(s,final);}catch{RemoveStage(s);throw;}return new{environment=n,label,kind="cold-disk",backend};}
-    static void Validate(Snapshot s,string root){if(s.Version!=1||s.Kind!="cold-disk"||s.Architecture!="arm64"||s.RootSha!=root||s.Bytes<=0||s.Bytes>(4L<<30)||s.Bytes%512!=0||!Regex.IsMatch(s.UpperSha,"^[0-9a-f]{64}$"))throw new InvalidDataException("incompatible snapshot");}
-    internal static object Restore(string source,string label,string n){var a=ReadAssets();var d=SnapDir(source,label);var s=Read<Snapshot>(Path.Combine(d,"snapshot.json"));Validate(s,a.RootSha);string src=Path.Combine(d,"overlay.ext4");if(new FileInfo(src).Length!=s.Bytes||Program.Hash(src)!=s.UpperSha)throw new IOException("snapshot digest mismatch");Populate(n,New(n,s.RootSha,"restricted",null,false,[]),dst=>DiskCopy.Copy(src,dst));return new{name=n,restored=label,newEnvironment=true};}
+    internal static object Checkpoint(string n,string label,string? expectedId=null){using var lease=Lock(n);var x=Get(n,expectedId);string final=SnapDir(n,label),s=Stage(final);string backend;try{string upper=Path.Combine(s,"overlay.ext4");backend=DiskCopy.Copy(Path.Combine(Dir(n),"overlay.ext4"),upper);Write(Path.Combine(s,"snapshot.json"),new Snapshot(1,"cold-disk",x.Architecture,x.RootSha,Program.Hash(upper),new FileInfo(upper).Length));Directory.Move(s,final);}catch{RemoveStage(s);throw;}return new{environment=n,label,kind="cold-disk",backend};}
+    static void Validate(Snapshot s,string root){if(s.Version!=1||s.Kind!="cold-disk"||s.Architecture!="arm64"||s.RootSha!=root||s.Bytes<=0||s.Bytes>MaxDiskBytes||s.Bytes%512!=0||s.UpperSha?.Length!=64||!Regex.IsMatch(s.UpperSha,"^[0-9a-f]{64}$"))throw new InvalidDataException("incompatible snapshot");}
+    static long Ceiling(string key,long limit){var text=Environment.GetEnvironmentVariable(key);if(text==null)return limit;
+        if(!long.TryParse(text,NumberStyles.None,CultureInfo.InvariantCulture,out var bytes))throw new InvalidDataException("invalid byte budget: "+key);
+        return Math.Min(limit,bytes); // A caller may tighten, never increase, a limit.
+    }
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool GetDiskFreeSpaceExW(string directory,out ulong available,nint total,nint free);
+    static void CheckSpace(string stage,long bytes){
+        // Query the actual destination directory (mount points and the current user's quota matter).
+        if(!GetDiskFreeSpaceExW(stage+Path.DirectorySeparatorChar,out var free,0,0))throw new IOException("cannot query cold-disk space",new Win32Exception(Marshal.GetLastWin32Error()));
+        long available=Ceiling("CHRIX_COLD_SPACE_BUDGET_BYTES",(long)Math.Min((ulong)long.MaxValue,free));
+        if(available<bytes+SpaceReserve)throw new IOException($"insufficient cold-disk space: need {bytes+SpaceReserve} bytes including reserve, available {available}");
+    }
+    static void PublishColdDisk(string n,Snapshot s,bool preallocate,Action<FileStream> fill){
+        string final=Dir(n),stage=Stage(final);
+        try{
+            CheckSpace(stage,s.Bytes);
+            using(var disk=new FileStream(Path.Combine(stage,"overlay.ext4"),new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.ReadWrite,Share=FileShare.None,PreallocationSize=preallocate?s.Bytes:0})){
+                fill(disk);disk.Flush(true);
+                if(disk.Length!=s.Bytes)throw new InvalidDataException("staged disk length mismatch");
+                disk.Position=0;
+                if(Convert.ToHexStringLower(SHA256.HashData(disk))!=s.UpperSha)throw new InvalidDataException("staged disk digest mismatch");
+                // Keep the minimal upper-disk contract enforced by Broker.Run; this is not fsck.
+                disk.Position=1024;Span<byte> sb=stackalloc byte[136];disk.ReadExactly(sb);
+                if(sb[56]!=0x53||sb[57]!=0xef||!sb.Slice(120,12).SequenceEqual("chrix-g1-rw\0"u8))throw new InvalidDataException("not a Chrix ext4 upper");
+                Write(Path.Combine(stage,"environment.json"),New(n,s.RootSha,"restricted",null,false,[]));
+            }
+            // Windows requires closing child handles for the rename. No second disk copy or overwrite.
+            Directory.Move(stage,final);
+        }catch{RemoveStage(stage);throw;}
+    }
+    internal static object Restore(string source,string label,string n){var a=ReadAssets();var d=SnapDir(source,label);var s=Read<Snapshot>(Path.Combine(d,"snapshot.json"));Validate(s,a.RootSha);
+        using var src=File.OpenRead(Path.Combine(d,"overlay.ext4"));if(src.Length!=s.Bytes)throw new InvalidDataException("snapshot disk length mismatch");
+        PublishColdDisk(n,s,false,dst=>DiskCopy.Copy(src,dst));return new{name=n,restored=label,newEnvironment=true};}
     internal static object Export(string n,string label,string output){var a=ReadAssets();string d=SnapDir(n,label),src=Path.Combine(d,"overlay.ext4");var s=Read<Snapshot>(Path.Combine(d,"snapshot.json"));Validate(s,a.RootSha);if(Program.Hash(src)!=s.UpperSha)throw new IOException("snapshot changed");string file=Path.GetFullPath(output),tmp=file+"."+Guid.NewGuid().ToString("N")+".part";try{using(var z=ZipFile.Open(tmp,ZipArchiveMode.Create)){z.CreateEntryFromFile(src,"overlay.ext4",CompressionLevel.Fastest);z.CreateEntryFromFile(Path.Combine(d,"snapshot.json"),"snapshot.json");}File.Move(tmp,file,false);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{path=file,kind=s.Kind,includesHostGrants=false};}
-    internal static object Import(string input,string n){var a=ReadAssets();using var z=ZipFile.OpenRead(input);if(z.Entries.Count!=2||z.Entries.Select(i=>i.FullName).Distinct().Count()!=2)throw new InvalidDataException("unexpected archive entries");var h=z.GetEntry("snapshot.json")??throw new InvalidDataException("no manifest");if(h.Length>16384)throw new InvalidDataException("manifest size");Snapshot s;using(var stream=h.Open())s=JsonSerializer.Deserialize<Snapshot>(stream)??throw new InvalidDataException("manifest");Validate(s,a.RootSha);var disk=z.GetEntry("overlay.ext4")??throw new InvalidDataException("no disk");if(disk.Length!=s.Bytes)throw new InvalidDataException("disk size");
-        Populate(n,New(n,s.RootSha,"restricted",null,false,[]),dst=>{using(var i=disk.Open())using(var o=new FileStream(dst,FileMode.CreateNew,FileAccess.Write,FileShare.None)){byte[] b=new byte[65536];long left=s.Bytes;while(left>0){int got=i.Read(b,0,(int)Math.Min(b.Length,left));if(got==0)throw new EndOfStreamException();o.Write(b,0,got);left-=got;}if(i.ReadByte()!=-1)throw new InvalidDataException("extra bytes");o.Flush(true);}if(Program.Hash(dst)!=s.UpperSha)throw new InvalidDataException("archive digest mismatch");});return new{name=n,imported=true,hostGrants="none"};}
+    internal static object Import(string input,string n){
+        var a=ReadAssets();using var archive=File.OpenRead(input);
+        if(archive.Length>Ceiling("CHRIX_IMPORT_MAX_ARCHIVE_BYTES",MaxArchiveBytes))throw new InvalidDataException("archive size limit");
+        ColdZip.CheckDirectory(archive); // before ZipArchive materializes entry objects
+        using var z=new ZipArchive(archive,ZipArchiveMode.Read);
+        if(z.Entries.Count!=2)throw new InvalidDataException("unexpected archive entries");
+        var h=z.GetEntry("snapshot.json")??throw new InvalidDataException("no manifest");
+        var disk=z.GetEntry("overlay.ext4")??throw new InvalidDataException("no disk");
+        if(h.IsEncrypted||disk.IsEncrypted)throw new InvalidDataException("encrypted cold-disk entry");
+        if(h.Length is <=0 or >MaxRecordBytes||h.CompressedLength is <=0 or >2*MaxRecordBytes)throw new InvalidDataException("manifest size");
+        if(disk.Length is <=0 or >MaxDiskBytes||disk.CompressedLength<=0||disk.CompressedLength>archive.Length-h.CompressedLength)throw new InvalidDataException("disk entry size");
+        Snapshot s;using(var manifest=h.Open())s=ReadRecord<Snapshot>(manifest,h.Length);Validate(s,a.RootSha);
+        if(disk.Length!=s.Bytes)throw new InvalidDataException("disk entry and manifest length mismatch");
+        using var src=disk.Open(); // validate the entry/decoder before reserving space for the output
+        PublishColdDisk(n,s,true,dst=>{byte[] buf=new byte[65536];long left=s.Bytes;
+            while(left>0){int count=(int)Math.Min(left,buf.Length);src.ReadExactly(buf.AsSpan(0,count));dst.Write(buf,0,count);left-=count;}
+            if(src.ReadByte()!=-1)throw new InvalidDataException("extra disk bytes");});
+        return new{name=n,imported=true,hostGrants="none"};}
+}
+
+// Bound both the number and the physical span of directory entries *before* feeding the
+// archive to ZipArchive. Its Entries property eagerly parses the entire central directory.
+internal static class ColdZip
+{
+    static ushort U16(ReadOnlySpan<byte> s,int at)=>BinaryPrimitives.ReadUInt16LittleEndian(s[at..]);
+    static uint U32(ReadOnlySpan<byte> s,int at)=>BinaryPrimitives.ReadUInt32LittleEndian(s[at..]);
+    static ulong U64(ReadOnlySpan<byte> s,int at)=>BinaryPrimitives.ReadUInt64LittleEndian(s[at..]);
+    internal static void CheckDirectory(FileStream file){
+        const int footer=22;long length=file.Length;
+        if(length<footer)throw new InvalidDataException("missing ZIP directory");
+        byte[] tail=new byte[(int)Math.Min(length,footer+ushort.MaxValue)];file.Position=length-tail.Length;file.ReadExactly(tail);
+        int p=tail.AsSpan(0,tail.Length-footer+4).LastIndexOf("PK\x05\x06"u8);
+        if(p<0||p+footer+U16(tail,p+20)!=tail.Length)throw new InvalidDataException("invalid ZIP directory footer");
+        var e=tail.AsSpan(p);long end=length-tail.Length+p;
+        if(U32(e,4)!=0)throw new InvalidDataException("multi-volume archive not supported");
+        var count=U16(e,10);if(U16(e,8)!=count||count is not (2 or ushort.MaxValue))throw new InvalidDataException("unexpected archive entries");
+        ulong size=U32(e,12),start=U32(e,16);
+        if(count==ushort.MaxValue||size==uint.MaxValue||start==uint.MaxValue||start+size!=(ulong)end){
+            // Standard single-disk ZIP64 end record and locator used for large v1 exports.
+            const int ext=56+20;if(end<ext)throw new InvalidDataException("invalid ZIP64 directory");
+            Span<byte> z=stackalloc byte[ext];end-=ext;file.Position=end;file.ReadExactly(z);
+            if(U32(z,0)!=0x06064b50||U64(z,4)!=44||U64(z,16)!=0||U64(z,24)!=2||U64(z,32)!=2||
+               U32(z,56)!=0x07064b50||U32(z,60)!=0||U64(z,64)!=(ulong)end||U32(z,72)!=1||
+               (size!=uint.MaxValue&&size!=U64(z,40))||(start!=uint.MaxValue&&start!=U64(z,48)))throw new InvalidDataException("invalid ZIP64 directory");
+            size=U64(z,40);start=U64(z,48);
+        }
+        if(size is <92 or >65536||size>(ulong)end||start!=(ulong)end-size)throw new InvalidDataException("ZIP directory size limit");
+        file.Position=0;
+    }
 }
 internal static class DiskCopy
 {
     [StructLayout(LayoutKind.Sequential)]struct Extents{internal nint Source;internal long From,To,Bytes;}
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref Extents data,int len,nint output,int outSize,out int got,nint overlapped);
-    internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);bool cloned=false;
+    internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);var result=Copy(s,d);d.Flush(true);return result;}
+    internal static string Copy(FileStream s,FileStream d){bool cloned=false;
         if(OperatingSystem.IsWindows()&&s.Length>0&&s.Length%65536==0){d.SetLength(s.Length);cloned=true;for(long off=0;off<s.Length;){long n=Math.Min(1L<<30,s.Length-off);var info=new Extents{Source=s.SafeFileHandle.DangerousGetHandle(),From=off,To=off,Bytes=n};if(!DeviceIoControl(d.SafeFileHandle,0x00098344,ref info,Marshal.SizeOf<Extents>(),0,0,out _,0)){cloned=false;break;}off+=n;}}
-        if(!cloned){d.SetLength(0);d.Position=0;s.Position=0;s.CopyTo(d);}d.Flush(true);return cloned?"block-clone":"copy";}
+        if(!cloned){d.SetLength(0);d.Position=0;s.Position=0;s.CopyTo(d);}return cloned?"block-clone":"copy";}
 }

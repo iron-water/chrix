@@ -18,7 +18,7 @@ def consume(k,p):
     finally:k.GlobalFree(p)
 def url(s):
     u=urllib.parse.urlsplit(s)
-    if len(s)>2048 or u.scheme not in ('http','https') or not u.hostname or u.username is not None or u.password is not None or any(ord(c)<33 or c=='\\' for c in s):raise ValueError('require a credential-free HTTP(S) URL')
+    if len(s)>2048 or u.scheme not in ('http','https') or not u.hostname or u.port==0 or u.username is not None or u.password is not None or any(ord(c)<33 or ord(c)==127 or c=='\\' for c in s):raise ValueError('require a credential-free HTTP(S) URL')
     return u
 def endpoint(spec,scheme):
     chosen=None;default=None
@@ -58,16 +58,43 @@ def resolve(target,explicit=None):
         return endpoint(proxy,targetUrl.scheme)
     finally:h.WinHttpCloseHandle(session)
 GUEST="""import http.client,sys,urllib.parse
-target,proxy=sys.argv[1:];u=urllib.parse.urlsplit(target)
-assert u.scheme=='http';p=u if proxy=='DIRECT' else urllib.parse.urlsplit(proxy);conn=http.client.HTTPConnection(p.hostname,p.port or 80,timeout=10);path=urllib.parse.urlunsplit(('', '',u.path or '/',u.query,'')) if proxy=='DIRECT' else target;conn.request('GET',path,headers={'Host':u.netloc});res=conn.getresponse();data=res.read(65537);assert len(data)<=65536 and 200<=res.status<300,res.status;res.close();conn.close();sys.stdout.buffer.write(data)
+target,proxy,cafile=sys.argv[1:]
+u=urllib.parse.urlsplit(target)
+direct=proxy=='DIRECT'
+p=u if direct else urllib.parse.urlsplit(proxy)
+path=urllib.parse.urlunsplit(('', '', u.path or '/', u.query, ''))
+if u.scheme=='https':
+    import ssl
+    ctx=ssl.create_default_context(cafile=cafile or None)
+    conn=http.client.HTTPSConnection(p.hostname,p.port or (443 if direct else 80),timeout=10,context=ctx)
+    if not direct:
+        conn.set_tunnel(u.hostname,u.port or 443)
+else:
+    conn=http.client.HTTPConnection(p.hostname,p.port or 80,timeout=10)
+    if not direct:
+        path=urllib.parse.urlunsplit((u.scheme,u.netloc,u.path or '/',u.query,''))
+try:
+    conn.request('GET',path,headers={'Host':u.netloc})
+    with conn.getresponse() as res:
+        if not 200<=res.status<300:sys.exit('GET refused: HTTP '+str(res.status))
+        data=res.read(65537)
+        if len(data)>65536:sys.exit('response exceeds 64 KiB')
+finally:
+    conn.close()
+sys.stdout.buffer.write(data)
 """
 def main():
-    a=argparse.ArgumentParser(description=__doc__);a.add_argument('action',choices=['resolve','get']);a.add_argument('url');a.add_argument('--pac');a.add_argument('--environment');a.add_argument('--bin',type=Path,default=R/'.work/chrix-v1-dev');p=a.parse_args();proxy=resolve(p.url,p.pac)
+    a=argparse.ArgumentParser(description=__doc__);a.add_argument('action',choices=['resolve','get']);a.add_argument('url');a.add_argument('--pac');a.add_argument('--environment');a.add_argument('--bin',type=Path,default=R/'.work/chrix-v1-dev')
+    a.add_argument('--guest-ca-file',help='trust this absolute guest PEM CA file for this HTTPS GET only (default: guest trust store)')
+    p=a.parse_args();u=url(p.url)
+    if p.action=='get' and not p.environment:a.error('get requires --environment NAME')
+    if p.guest_ca_file is not None and (p.action!='get' or u.scheme!='https' or not p.guest_ca_file.startswith('/')):a.error('--guest-ca-file requires an HTTPS GET and an absolute guest path')
+    proxy=resolve(p.url,p.pac)
     if p.action=='resolve':print(proxy);return 0
-    if not p.environment:a.error('get requires --environment NAME')
-    # Resolve redirects separately: a URL-specific grant must not silently authorize another host.
-    if url(p.url).scheme!='http':raise ValueError('guest get currently supports plain HTTP only; use resolve for an HTTPS policy decision')
-    cmd='exec python3 -I -S -c '+shlex.quote(GUEST)+' '+shlex.quote(p.url)+' '+shlex.quote(proxy);return subprocess.run([p.bin.resolve()/'chrix.exe','exec',p.environment,cmd,'--timeout','120']).returncode
+    # Exactly one route/request. HTTPSConnection authenticates the tunnel target, not the proxy.
+    cmd='exec '+shlex.join(['python3','-I','-S','-c',GUEST,p.url,proxy,p.guest_ca_file or ''])
+    if len(cmd.encode('utf-8'))>4096:raise ValueError('request exceeds guest command length limit')
+    return subprocess.run([p.bin.resolve()/'chrix.exe','exec',p.environment,cmd,'--timeout','120']).returncode
 if __name__=='__main__':
     try:sys.exit(main())
     except (ValueError,OSError) as e:sys.exit('chrix proxy: '+str(e))

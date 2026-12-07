@@ -6,28 +6,63 @@ namespace Chrix.Devices;
 // Packet counters use modulo-2^32 credit arithmetic; queues and frames are bounded.
 internal sealed class VsockDevice(Func<byte[],byte[]> service):Virtio(19,3,0)
 {
-    const uint Port=4040,Window=256*1024;const int Chunk=4096;
-    sealed class Flow { internal uint Forward,Sent,PeerForward,PeerWindow;internal MemoryStream Rx=new();internal Queue<byte[]> Pending=[];internal bool Reading=true; }
-    readonly Dictionary<uint,Flow> flows=[];readonly Queue<byte[]> rx=[]; internal long Frames,Denials,Messages;
+    const uint Port=4040,Window=256*1024;const int Header=44,Chunk=4096;
+    sealed class Flow(uint peer) {
+        internal readonly uint Peer=peer;internal uint Forward,Sent,PeerForward,PeerWindow;
+        internal readonly MemoryStream Rx=new();internal readonly Queue<byte[]> Pending=[];
+        internal int Offset,QueuedBytes;internal bool Reading=true,Writing=true; // from/to guest, respectively
+    }
+    readonly Dictionary<uint,Flow> flows=[];readonly Queue<byte[]> control=[];
+    readonly LinkedList<Flow> sending=[]; // one entry per flow with pending stream bytes
+    internal long Frames,Denials,Messages;
     protected override uint Config(uint off,int size)=>off==0?3U:0;
-    internal override void ResetDevice(){flows.Clear();rx.Clear();}
-    byte[] Packet(uint peer,ushort op,Flow? f,ReadOnlySpan<byte> data=default,uint flags=0,uint source=Port){var b=new byte[44+data.Length];BinaryPrimitives.WriteUInt64LittleEndian(b,2);BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8),3);W(b,16,source);W(b,20,peer);W(b,24,(uint)data.Length);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(28),1);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(30),op);W(b,32,flags);W(b,36,Window);W(b,40,f?.Forward??0);data.CopyTo(b.AsSpan(44));return b;}
+    internal override void ResetDevice(){flows.Clear();control.Clear();sending.Clear();}
+    byte[] Packet(uint peer,ushort op,Flow? f,ReadOnlySpan<byte> data=default,uint source=Port){var b=new byte[Header+data.Length];BinaryPrimitives.WriteUInt64LittleEndian(b,2);BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8),3);W(b,16,source);W(b,20,peer);W(b,24,(uint)data.Length);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(28),1);BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(30),op);W(b,36,Window);W(b,40,f?.Forward??0);data.CopyTo(b.AsSpan(Header));return b;}
     static uint U(byte[] b,int i)=>BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(i));static void W(byte[] b,int i,uint v)=>BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(i),v);
-    void Send(byte[] b){if(rx.Count>=256)throw new InvalidDataException("vsock receive queue full");rx.Enqueue(b);}
-    void Drain(uint peer,Flow f){while(f.Pending.TryPeek(out var data)){uint pending=unchecked(f.Sent-f.PeerForward);if(pending>f.PeerWindow||f.PeerWindow-pending<data.Length)break;Send(Packet(peer,5,f,data));f.Sent+= (uint)data.Length;f.Pending.Dequeue();}}
+    void DiscardControl(uint peer){for(int i=control.Count;i>0;i--){var p=control.Dequeue();if(U(p,16)!=Port||U(p,20)!=peer)control.Enqueue(p);}}
+    void DiscardData(Flow f){sending.Remove(f);f.Pending.Clear();f.Offset=f.QueuedBytes=0;}
+    void Close(Flow f,bool reset){DiscardData(f);DiscardControl(f.Peer);flows.Remove(f.Peer);if(reset)control.Enqueue(Packet(f.Peer,3,f));}
+    int? Receive(Chain c){
+        int room=c.Count(true)-Header;if(c.Count(false)!=0||room<0)throw new InvalidDataException("vsock RX");
+        if(control.TryPeek(out var h)){c.Write(h);control.Dequeue();return Header;}
+        for(int i=sending.Count;i>0;i--){var node=sending.First!;var f=node.Value;
+            uint outstanding=unchecked(f.Sent-f.PeerForward);
+            if(outstanding>=f.PeerWindow){sending.RemoveFirst();sending.AddLast(node);continue;}
+            // A header-only buffer can carry a credit update but must not consume a stream byte.
+            if(room==0){c.Write(Packet(f.Peer,6,f));return Header;}
+            var frame=f.Pending.Peek();int n=(int)Math.Min(f.PeerWindow-outstanding,(uint)Math.Min(Math.Min(room,Chunk),frame.Length-f.Offset));
+            // Each posted chain gets its own vsock header; the service length prefix stays in the stream.
+            c.Write(Packet(f.Peer,5,f,frame.AsSpan(f.Offset,n)));
+            f.Sent=unchecked(f.Sent+(uint)n);f.Offset+=n;f.QueuedBytes-=n;
+            if(f.Offset==frame.Length){f.Pending.Dequeue();f.Offset=0;}
+            sending.RemoveFirst();if(f.Pending.Count!=0)sending.AddLast(node);return Header+n;
+        }
+        return null;
+    }
     protected override int? Handle(int index,Chain c){
         if(index==2)return null; // no transport reset event since DEVICE_NEEDS_RESET is not negotiated
-        if(index==0){if(c.Count(false)!=0||c.Count(true)<44)throw new InvalidDataException("vsock RX");if(!rx.TryPeek(out var packet))return null;if(packet.Length>c.Count(true))throw new InvalidDataException("vsock short RX");c.Write(packet);rx.Dequeue();return packet.Length;}
-        if(c.Count(true)!=0)throw new InvalidDataException("vsock TX");var b=c.Read();if(b.Length<44||U(b,24)!=b.Length-44||b.Length>Window+44)throw new InvalidDataException("vsock framing");Frames++;
+        if(index==0)return Receive(c);
+        if(control.Count>=256)return null; // backpressure until a guest RX chain takes a control packet
+        if(c.Count(true)!=0)throw new InvalidDataException("vsock TX");var b=c.Read();if(b.Length<Header||U(b,24)!=b.Length-Header||b.Length>Window+Header)throw new InvalidDataException("vsock framing");Frames++;
         uint peer=U(b,16),dst=U(b,20);ushort op=BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(30));flows.TryGetValue(peer,out var f);
-        if(BinaryPrimitives.ReadUInt64LittleEndian(b)!=3||BinaryPrimitives.ReadUInt64LittleEndian(b.AsSpan(8))!=2||BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(28))!=1||dst!=Port){Denials++;if(op!=3)Send(Packet(peer,3,null,source:dst));return 0;}
-        if(op==1){if(f!=null||flows.Count>=16){Send(Packet(peer,3,null));return 0;}flows[peer]=f=new();f.PeerWindow=U(b,36);Send(Packet(peer,2,f));return 0;}
-        if(f==null){if(op!=3)Send(Packet(peer,3,null));return 0;}f.PeerForward=U(b,40);f.PeerWindow=U(b,36);
-        if(op==3){flows.Remove(peer);return 0;}if(op==4){uint flags=U(b,32);if((flags&2)!=0)f.Reading=false;if((flags&3)==3){Send(Packet(peer,3,f));flows.Remove(peer);}return 0;}
-        if(op==7){Send(Packet(peer,6,f));Drain(peer,f);return 0;}if(op==6){Drain(peer,f);return 0;}
-        if(op!=5||!f.Reading||f.Rx.Length+b.Length-44>Window){Send(Packet(peer,3,f));flows.Remove(peer);return 0;}
-        f.Rx.Write(b,44,b.Length-44);f.Forward+=(uint)(b.Length-44);var joined=f.Rx.ToArray();int at=0;
-        while(joined.Length-at>=4){uint size=U(joined,at);if(size==0||size>Window-4){Send(Packet(peer,3,f));flows.Remove(peer);return 0;}if(joined.Length-at-4<size)break;var reply=service(joined.AsSpan(at+4,(int)size).ToArray());if(reply.Length>Window-4||f.Pending.Count>64)throw new InvalidDataException("vsock service bounds");var frame=new byte[reply.Length+4];W(frame,0,(uint)reply.Length);reply.CopyTo(frame,4);for(int j=0;j<frame.Length;j+=Chunk)f.Pending.Enqueue(frame.AsSpan(j,Math.Min(Chunk,frame.Length-j)).ToArray());at+=4+(int)size;Messages++;}
-        f.Rx.SetLength(0);f.Rx.Write(joined,at,joined.Length-at);Drain(peer,f);return 0;
+        if(BinaryPrimitives.ReadUInt64LittleEndian(b)!=3||BinaryPrimitives.ReadUInt64LittleEndian(b.AsSpan(8))!=2||BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(28))!=1||dst!=Port){Denials++;if(op!=3)control.Enqueue(Packet(peer,3,null,source:dst));return 0;}
+        if(op==1){if(f!=null){Close(f,true);return 0;}DiscardControl(peer);if(flows.Count>=16){control.Enqueue(Packet(peer,3,null));return 0;}flows[peer]=f=new(peer);f.PeerWindow=U(b,36);control.Enqueue(Packet(peer,2,f));return 0;}
+        if(f==null){if(op!=3)control.Enqueue(Packet(peer,3,null));return 0;}f.PeerForward=U(b,40);f.PeerWindow=U(b,36);
+        if(op==3){Close(f,false);return 0;}if(op==4){uint flags=U(b,32);if((flags&2)!=0)f.Reading=false;if((flags&1)!=0){f.Writing=false;DiscardData(f);}if(!f.Reading&&!f.Writing)Close(f,true);return 0;}
+        if(op==7){control.Enqueue(Packet(peer,6,f));return 0;}if(op==6)return 0;
+        if(op!=5||!f.Reading||f.Rx.Length+b.Length-Header>Window){Close(f,true);return 0;}
+        f.Forward=unchecked(f.Forward+(uint)(b.Length-Header));
+        f.Rx.Write(b,Header,b.Length-Header);var joined=f.Rx.ToArray();int at=0;
+        while(joined.Length-at>=4){uint size=U(joined,at);if(size==0||size>Window-4){Close(f,true);return 0;}if(joined.Length-at-4<size)break;
+            byte[] reply;try{reply=service(joined.AsSpan(at+4,(int)size).ToArray());}catch(IOException){Close(f,true);return 0;}
+            if(reply.Length>Window-4){Close(f,true);return 0;}
+            if(f.Writing){ // peer SHUT_RD discards replies, not its still-valid incoming stream
+                if(f.QueuedBytes+4L+reply.Length>Window||f.Pending.Count>=64){Close(f,true);return 0;}
+                var frame=new byte[4+reply.Length];W(frame,0,(uint)reply.Length);reply.CopyTo(frame,4);
+                if(f.Pending.Count==0)sending.AddLast(f);f.Pending.Enqueue(frame);f.QueuedBytes+=frame.Length;
+            }
+            at+=4+(int)size;Messages++;
+        }
+        f.Rx.SetLength(0);f.Rx.Write(joined,at,joined.Length-at);return 0;
     }
 }

@@ -9,7 +9,9 @@ internal sealed partial class Engine
     sealed class Block { internal ulong Pc,Revision;internal int Hits;internal uint First;internal Mmu.CodePage? Page;internal uint[]? Words;internal Action<Engine>? Code; }
     readonly Block?[] blocks=new Block[65536];readonly Dictionary<string,Action<Engine>> compiled=[];
     internal int Methods=>compiled.Count;internal long Stale;
-    const int Width=16;internal int Hot=2048;ulong blockStamp;
+    // Emitted IL is itself JIT-compiled by the CLR on first execution. Amortize that
+    // cost over more visits before promotion; the first block still probes IL availability.
+    const int Width=16;internal int Hot=8192;ulong blockStamp;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal bool Coherent()=>M.WritesToCode==blockStamp;
     internal void FinishSimple(){S.Pc+=4;Left--;Count++;Steps++;}
     internal void Constant(int rd,ulong v){W(rd,v);FinishSimple();}

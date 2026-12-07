@@ -32,6 +32,7 @@ internal sealed class FileBlock(FileStream f,bool ro):IBlock
 internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<6)|(1u<<9)|(store.ReadOnly?1u<<5:0))
 {
     internal long Reads,Writes,Flushes;internal IBlock Store=>store;
+    internal bool Settled(Dma ram)=>Configured && Q[0].Ready && ram.U16(Q[0].Avail+2)==Q[0].Next;
     // Linux must split valid large I/O BEFORE it reaches our 2 MiB transport limit. Previously
     // SEG_MAX=120 without SIZE_MAX allowed a single legal request larger than the RPC aperture.
     internal const uint MaxSegment=64*1024,MaxSegments=24;
@@ -51,7 +52,13 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
 internal sealed class DeviceBus(Virtio?[] devs)
 {
     readonly List<(ulong p,ulong size)> rings=[];internal long Accesses;
+    uint ParkBlockBoundary(Dma mem){var blocks=devs.OfType<BlockDevice>().ToArray();uint code=0;int durable=0;
+        try{if(blocks.Any(b=>!b.Settled(mem)))code=16;
+            else foreach(var b in blocks)if(!b.Store.ReadOnly){b.Store.Flush();durable++;}}
+        catch(Exception e)when(e is IOException or InvalidDataException or UnauthorizedAccessException){code=5;}
+        Console.Error.WriteLine($"[park-block] drives={blocks.Length} flushed={durable} errno={code}");return 0x43484200U|code;}
     internal (uint val,uint irq) Access(Dma mem,uint slot,uint off,int width,bool wr,uint val){Accesses++;uint result=0,irq=0;
+        if(slot==0xfffffffe && off==0 && width==0 && !wr && val==0)return(ParkBlockBoundary(mem),0);
         if(slot==uint.MaxValue&&devs.Length!=0&&devs[0] is ConsoleDevice console)console.PollSize();
         if(slot!=uint.MaxValue){if(slot>=devs.Length)return default;var d=devs[slot];if(d==null)return default;
             try{result=d.Register(mem,off,width,wr,val);if(wr&&(off==68||off==112)){rings.Clear();foreach(var x in devs)if(x!=null)rings.AddRange(x.ActiveRings);
