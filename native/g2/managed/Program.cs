@@ -3,6 +3,7 @@ namespace Chrix.G2;
 internal static class Program
 {
     static int Main(string[] a){try{
+        if(a.Length==1&&a[0]=="check-alu"){Selftest.CheckHotAlu();return 0;}
         if(a.Length==2&&a[0]=="check"){Selftest.Run(a[1],false);Selftest.Run(a[1],true);return 0;}
         if(a.Length==2&&a[0]=="corpus"){Corpus.Check(a[1],false);Corpus.Check(a[1],true);return 0;}
         return Worker.Run(a);

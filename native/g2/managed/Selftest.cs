@@ -18,6 +18,39 @@ internal static class Selftest
         Need(e.Run(2,e.Count,false)==Kind.Budget&&e.Methods==2&&e.CompiledSteps==3&&e.S.Pc==0x4010&&e.R(0)==cold+1,"hot loop not promoted");
         e.M.Write(0x6010,4,0x91000c00);Need(e.Run(2,e.Count,false)==Kind.Budget&&e.R(0)==cold+4&&e.Left==0,"stale promoted code");
     }
+    internal static void CheckHotAlu(){
+        Engine Create(bool jit){var ram=new byte[7*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
+            Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);Wort(ram,5,1,0x17ffffff);
+            var e=new Engine(new Physical(ram),jit){Hot=1};e.M.Context(4096,1);return e;}
+        int count=0;
+        foreach(uint sf in new uint[]{0,1})foreach(uint dest in new uint[]{0,31})foreach(uint reg in new uint[]{1,31}){
+            var plain=Create(false);var hot=Create(true);
+            var words=new List<uint>();uint fields=(sf<<31)|(reg<<5)|dest,width=sf==0?32u:64u;
+            foreach(uint op in new uint[]{0,1,2,3})foreach(uint ofs in new uint[]{0,1,width-1})foreach(uint kind in new uint[]{0,1,2,3})
+                words.Add(0x0a020000|fields|(op<<29)|(kind<<22)|(ofs<<10)); // includes untouched ASR/ROR/ANDS
+            foreach(uint ofs in new uint[]{0,7,15,width-1})words.Add(0x13000000|fields|(sf<<22)|(ofs<<10));
+            foreach(uint sh in new uint[]{0,1})foreach(uint sub in new uint[]{0,1})words.Add(0x31000000|fields|(sub<<30)|(sh<<22)|(1u<<10));
+            if(sf==0)words.Add(0x0a028000|fields); // reserved shift-32 form: neither path may retire it
+            foreach(uint word in words){
+                foreach(var e in new[]{plain,hot}){e.M.Write(0x6000,4,word);e.S.Pc=0x4000;e.S.Put4(Semantics.Regs+264,0x90000000);
+                    e.W(0,0xd83757eec38b72a4);e.W(1,0xa00000008000a681);e.W(2,0xffffffff80000001);e.W(31,0x8000000000000000,true);}
+                ulong before=hot.CompiledSteps;var expected=plain.Run(2,0,false);var actual=hot.Run(2,0,false);
+                Need(actual==expected && hot.Count==plain.Count && hot.S.Pc==plain.S.Pc && hot.Instruction==plain.Instruction &&
+                     hot.S.U32(Semantics.Regs+264)==plain.S.U32(Semantics.Regs+264),$"hot ALU state {word:x8}");
+                for(int r=0;r<32;r++)Need(hot.R(r,true)==plain.R(r,true),$"hot ALU reg {word:x8} X{r}");
+                if(actual==Kind.Budget)Need(hot.CompiledSteps-before==2,$"uncompiled block {word:x8}");count++;
+            }
+            Need(hot.Specialized==26,"expected distinct specialized ALU loops, not ordinary-block fallback");
+        }
+        foreach(var (branch,rich) in new (uint,bool)[]{(0x17ffffff,true),(0x54ffffe1,true),(0x34ffffe0,true),(0x3707ffe0,true),
+                (0x54000021,false),(0x14000000,false),(0x97ffffff,false),(0xd65f03c0,false)}){
+            var plain=Create(false);var hot=Create(true);
+            foreach(var e in new[]{plain,hot}){e.M.Write(0x6000,4,0x4a020020);e.M.Write(0x6004,4,branch);e.S.Pc=0x4000;e.W(1,1);e.W(2,1);e.W(30,0x4008);}
+            Need(plain.Run(2,0,false)==Kind.Budget && hot.Run(2,0,false)==Kind.Budget && plain.S.Pc==hot.S.Pc &&
+                 plain.R(30)==hot.R(30) && hot.Specialized==(rich?1:0),$"wrong loop eligibility {branch:x8}");
+        }
+        Console.WriteLine($"PASS {count} checked hot ALU blocks and 8 branch shapes: widths, shifts, NZCV, SP/ZR, reserved encodings, retirement and rewritten executable mappings");
+    }
     internal static void Run(string oracle,bool jit){
         byte[] ram=new byte[12*4096];for(int i=1;i<=3;i++)Pte(ram,i,0,(ulong)((i+1)<<10)|1);
         Pte(ram,4,4,(5UL<<10)|0x5b);Pte(ram,4,6,(5UL<<10)|0xd7);Pte(ram,4,7,(7UL<<10)|0xd7);
