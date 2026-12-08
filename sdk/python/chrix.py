@@ -60,7 +60,7 @@ class _Channel:
     def tool(self,name,environment,args,seconds=130,cancel=None):
         result=self.rpc('tools/call',{'name':name,'arguments':{'environment':environment,**args}},seconds,cancel)
         val=json.loads(result['content'][0]['text'])
-        if result.get('isError') and name!='guest_exec':raise ChrixError('guest operation failed: '+str(val.get('Exit','unknown')))
+        if result.get('isError') and name not in ('guest_exec','guest_run'):raise ChrixError('guest operation failed: '+str(val.get('Exit','unknown')))
         return val
 
     def close(self):
@@ -99,13 +99,17 @@ class Runtime:
     def create(self,name):
         self.cli('create',name,'restricted','--offline');return Environment(self,name)
 
+    def connect(self,name):
+        """Attach an instance-bound local channel; leaving its context does not stop the guest."""
+        env=Environment(self,name);env.channel=_Channel(self,name);return env
+
 
 class Environment:
     """Owns the broker it starts. close() shuts down, but preserves the environment/disk."""
     def __init__(self,runtime,name):self.runtime=runtime;self.name=name;self.channel=None;self.broker=None;self.log=None
 
     def start(self,log_path,timeout=330):
-        if self.broker is not None:raise ChrixError('environment already started by this object')
+        if self.broker is not None or self.channel is not None:raise ChrixError('environment already started or attached by this object')
         self.log=Path(log_path).open('xb')
         try:
             self.broker=self.runtime.popen(['start',self.name],stdin=subprocess.DEVNULL,stdout=self.log,stderr=subprocess.STDOUT)
@@ -128,9 +132,21 @@ class Environment:
         if not 0<timeout<=120:raise ValueError('command timeout must be within 120 s')
         r=self.call('guest_exec',{'command':command},timeout,cancel);return r['exit'],r['output']
 
+    def run(self,path,args=(),*,cwd='/',stdin=b'',timeout=120,cancel=None):
+        """No shell. Return (Linux exit code, stdout bytes, stderr bytes) in this instance."""
+        if not isinstance(path,str) or not path.startswith('/') or not isinstance(cwd,str) or not cwd.startswith('/') or isinstance(args,(str,bytes)) or type(timeout) is not int or not 0<timeout<=120:raise ValueError('absolute guest paths, argument vector and timeout 1..120 required')
+        args=list(args)
+        if len(args)>64 or any(not isinstance(s,str) or '\0' in s for s in [path,cwd,*args]) or not isinstance(stdin,bytes) or len(stdin)>49152:raise ValueError('invalid argument vector or binary stdin')
+        r=self.call('guest_run',{'path':path,'args':args,'cwd':cwd,'stdinBase64':base64.b64encode(stdin).decode('ascii'),'timeout':timeout},timeout+5,cancel)
+        return r['exit'],base64.b64decode(r['stdoutBase64'],validate=True),base64.b64decode(r['stderrBase64'],validate=True)
+
     def create_file(self,path,data):
         if not path.startswith('/') or len(data)>65536:raise ValueError('absolute guest path and at most 64 KiB required')
         self.call('guest_create_file',{'path':path,'base64':base64.b64encode(data).decode('ascii')})
+
+    def terminal(self,columns=80,rows=24):
+        """Open a fresh Linux PTY; closing it does not stop a shared guest."""
+        return Terminal(self,columns,rows)
 
     def read_file(self,path):
         if not path.startswith('/'):raise ValueError('absolute guest path required')
@@ -146,6 +162,25 @@ class Environment:
             if self.broker and self.broker.poll() is None:self.broker.terminate();self.broker.wait(20)
             if self.log:self.log.close()
             self.channel=None;self.broker=None;self.log=None
+
+    def __enter__(self):return self
+    def __exit__(self,*exc):self.close()
+
+
+class Terminal:
+    def __init__(self,env,columns,rows):
+        self.env=env;self.handle=env.call('guest_terminal',{'action':'open','columns':columns,'rows':rows})['handle']
+
+    def exchange(self,data=b''):
+        """Return (accepted input bytes, available output bytes, shell exit code or None)."""
+        if not self.handle or not isinstance(data,bytes) or len(data)>4096:raise ValueError('closed terminal or oversized input')
+        r=self.env.call('guest_terminal',{'action':'io','handle':self.handle,'inputBase64':base64.b64encode(data).decode('ascii')})
+        return r['accepted'],base64.b64decode(r['outputBase64'],validate=True),r['exit']
+
+    def resize(self,columns,rows):self.env.call('guest_terminal',{'action':'resize','handle':self.handle,'columns':columns,'rows':rows})
+
+    def close(self):
+        if self.handle:self.env.call('guest_terminal',{'action':'close','handle':self.handle});self.handle=None
 
     def __enter__(self):return self
     def __exit__(self,*exc):self.close()

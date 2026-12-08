@@ -1,6 +1,7 @@
 """Extend the frozen G1 cpio; use Linux virtio disk names in the Ubuntu bootstrap only."""
 from pathlib import Path
-import sys
+import argparse
+import hashlib
 def append(base,items):
     data=bytearray(); entries=[*items,('TRAILER!!!',0,b'')]
     for ino,(name,mode,payload) in enumerate(entries,1):
@@ -8,7 +9,12 @@ def append(base,items):
         data+=b'070701'+b''.join(f'{v:08x}'.encode() for v in fields)+n;data+=bytes(-len(data)%4)+payload;data+=bytes(-len(data)%4)
     data+=bytes(-len(data)%512);return base+data
 if __name__=='__main__':
-    root=Path(__file__).resolve().parents[1];probe,agent,net,out=map(Path,sys.argv[1:]);init=(root/'native/g1/guest/ubuntu-init').read_bytes().replace(b'/dev/wda',b'/dev/vda').replace(b'/dev/wdb',b'/dev/vdb')
+    root=Path(__file__).resolve().parents[1];p=argparse.ArgumentParser(description=__doc__)
+    for name in ('probe','agent','net','out'):p.add_argument(name,type=Path)
+    p.add_argument('--base',type=Path,default=root/'.work/g1/g1.cpio');a=p.parse_args();probe,agent,net,out=a.probe,a.agent,a.net,a.out
+    base=a.base.read_bytes()
+    if hashlib.sha256(base).hexdigest()!='7389e9b2f875cb982578573e0f59f07e4f7ad5d58c76d66899b7c489e0466d1d':p.error('unexpected frozen G1 initramfs')
+    init=(root/'native/g1/guest/ubuntu-init').read_bytes().replace(b'/dev/wda',b'/dev/vda').replace(b'/dev/wdb',b'/dev/vdb')
     setup=b'''$BB mkdir -p /newroot/usr/local/lib/chrix /newroot/etc/systemd/system/multi-user.target.wants
 $BB cp /chrix-agent /newroot/usr/local/lib/chrix/agent
 $BB cp /chrix-agent.service /newroot/etc/systemd/system/chrix-agent.service
@@ -36,4 +42,4 @@ fi
 ''';init=init.replace(b'for fs in dev proc sys;',setup+b'for fs in dev proc sys;')
     service=b'[Unit]\nDescription=Local Chrix vsock guest agent\nAfter=local-fs.target\n[Service]\nExecStart=/usr/local/lib/chrix/agent\nRestart=on-failure\nTimeoutStopSec=5s\n[Install]\nWantedBy=multi-user.target\n'
     tty=b'[Unit]\nDescription=Chrix local owner console\nAfter=local-fs.target\nConditionKernelCommandLine=chrix.tty=1\nConflicts=serial-getty@hvc0.service\n[Service]\nExecStart=-/bin/bash -l\nEnvironment=TERM=xterm-256color\nStandardInput=tty-force\nStandardOutput=tty\nStandardError=tty\nTTYPath=/dev/hvc0\nTTYReset=yes\nSendSIGHUP=yes\nTimeoutStopSec=3s\nRestart=on-failure\nRestartSec=2\n[Install]\nWantedBy=multi-user.target\n'
-    out.write_bytes(append((root/'.work/g1/g1.cpio').read_bytes(),[('init',0o100755,init),('device-probe',0o100755,probe.read_bytes()),('net-probe',0o100755,net.read_bytes()),('chrix-agent',0o100755,agent.read_bytes()),('chrix-agent.service',0o100644,service),('chrix-tty.service',0o100644,tty)]))
+    out.write_bytes(append(base,[('init',0o100755,init),('device-probe',0o100755,probe.read_bytes()),('net-probe',0o100755,net.read_bytes()),('chrix-agent',0o100755,agent.read_bytes()),('chrix-agent.service',0o100644,service),('chrix-tty.service',0o100644,tty)]))

@@ -93,12 +93,13 @@ class Session:
         return self.cli('exec', name, cmd, '--timeout', str(seconds), check=check, timeout=seconds + 18)
 
     @contextlib.contextmanager
-    def boot(self, name):
+    def boot(self, name, mode='interp'):
+        need(mode in ('interp','jit'), 'invalid CPU mode')
         boot = {'name': name, 'ready': False, 'normalShutdown': False}
         self.report['boots'].append(boot)
         log = self.dir / f'{len(self.report["boots"])}-{name}.log'
         with log.open('xb') as out, subprocess.Popen(
-            [self.exe, 'start', name, 'interp'], cwd=self.dir, env=self.env, stdin=subprocess.PIPE,
+            [self.exe, 'start', name, mode], cwd=self.dir, env=self.env, stdin=subprocess.PIPE,
             stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
         ) as proc:
             boot.update(brokerPid=proc.pid, log=log.name)

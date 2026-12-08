@@ -8,8 +8,13 @@ internal static class Program
     internal static string Hash(string file){using var f=File.OpenRead(file);return Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();}
     internal static int Main(string[] a){try{
         if(a.Length>0&&a[0]=="--internal-runtime-owner")return RuntimeOwner.Serve(a);
+        if(a.Length==0||a[0] is "--help" or "help")Console.WriteLine("chrix shell NAME (new guest PTY; Ctrl+] closes only this shell)\nchrix run NAME [--cwd /DIR] [--stdin] [--timeout SECONDS] -- /PROGRAM [ARG ...]\nchrix upload NAME HOST_FILE /GUEST/NEW_FILE | chrix download NAME /GUEST/FILE NEW_HOST_FILE (streamed, up to 1 GiB)");
         if(a.Length<1||a[0] is "--help" or "help"){Console.WriteLine("chrix create|configure NAME [trusted|restricted] [--offline] [--share-ro DIR|--share-rw DIR] [--forward IP:PORT=GUESTPORT]\nchrix list | start NAME [interp|jit] [--observe] | exec NAME COMMAND [--timeout SECONDS] | stop NAME\nchrix revoke NAME share|network|observe | observe NAME | resize NAME COLSxROWS\nchrix put NAME HOST_FILE /GUEST/PATH | get NAME /GUEST/PATH NEW_HOST_FILE\nchrix fork SOURCE NEW | snapshot NAME LABEL | restore SOURCE LABEL NEW\nchrix export NAME LABEL NEW_ARCHIVE | import ARCHIVE NEW | mcp [NAME]\nchrix desktop NAME | open NAME explorer|code\nchrix boot INITRD SHA256 CMDLINE RAM {interp|jit} [--arch arm64|amd64] [--lower FILE SHA256 --upper overlay.ext4] [--share-ro DIR|--share-rw DIR] [--offline] [--forward IP:PORT=GUESTPORT]");return a.Length==0?2:0;}
         int Emit(object o){Console.WriteLine(JsonSerializer.Serialize(o,Workspace.Json));return 0;}
+        if(a[0]=="run")return GuestProgram.Cli(a);
+        if(a[0]=="shell"&&a.Length==2)return GuestTerminal.ConsoleSession(a[1]);
+        if(a[0]=="upload"&&a.Length==4)return FileTransfer.Copy(a[1],a[2],a[3],true);
+        if(a[0]=="download"&&a.Length==4)return FileTransfer.Copy(a[1],a[3],a[2],false);
         if(a[0]=="mcp"&&a.Length is 1 or 2)return Mcp.Run(a.Length==2?a[1]:null);
         if(a[0]=="desktop"&&a.Length==2)return Emit(Desktop.Describe(a[1]));
         if(a[0]=="open"&&a.Length==3)return Desktop.Open(a[1],a[2]);

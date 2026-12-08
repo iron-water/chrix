@@ -59,6 +59,7 @@ def test(s):
             mcp = auth['Session'](proc)
             mcp.send('initialize', {}, id=0)
             gs.need('serverInfo' in mcp.receive(0)['result'], 'MCP initialization')
+            mcp.send('tools/list',{},id=-1);advertised={t['name'] for t in mcp.receive(-1)['result']['tools']}
             with (old_dir / 'lease').open('a+b'), (old_dir / 'environment.json').open('r+b') as meta:
                 msvcrt.locking(meta.fileno(), msvcrt.LK_NBLCK, 1)
                 gs.need(s.cli('desktop', name, check=False).returncode != 0, 'metadata lock control')
@@ -95,6 +96,8 @@ def test(s):
             mount = '/mnt/' + share.drive[0].lower()
             with ready_boot(s,name):
                 auth['denied'](mcp.call('guest_exec', command='true'), stale)
+                if 'guest_run' in advertised:auth['denied'](mcp.call('guest_run', path='/usr/bin/true', args=[]), stale)
+                if 'guest_terminal' in advertised:auth['denied'](mcp.call('guest_terminal', action='open', columns=80, rows=24), stale)
                 gs.need(s.command(name, f'cat {mount}/original').stdout == b'original', 'new session share read')
                 s.command(name, f'mkdir {mount}/child && printf one >{mount}/child/witness')
                 gs.need((share/'child/witness').read_bytes() == b'one', 'expected new child in granted object')
