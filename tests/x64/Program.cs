@@ -15,6 +15,7 @@ Pte(4,5,(6UL<<10)|0x5b);cpu.M.Context(4096,2);ram[6*4096]=5;Check(cpu.Run(1,21,f
 Set(256,0x4000);Set(0,0x12345678);Set(80,0x6ffc);new byte[]{0x48,0x89,0x01}.CopyTo(ram,5*4096);Pte(4,6,(7UL<<10)|0xd7);Pte(4,7,(8UL<<10)|0x53);cpu.M.Context(4096,3);var before=ram.ToArray();Check(cpu.Run(1,8,false,ulong.MaxValue)==Kind.Fault&&cpu.Direction==1&&cpu.Address==0x7000&&Get(256)==0x4000&&cpu.Count==8&&ram.SequenceEqual(before),"partial cross-page store");
 Pte(4,7,(8UL<<10)|0xd7);cpu.M.Context(4096,4);Check(cpu.Run(1,8,false,ulong.MaxValue)==Kind.Budget&&cpu.M.Read(0x6ffc,8)==0x12345678,"cross-page retry");Set(256,0x4000);ram[5*4096]=0xf4;Check(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Illegal&&Get(256)==0x4000&&cpu.Count==0,"unsupported instruction retired");Check(cpu.Run(32,9,false,0)==Kind.Interrupt&&cpu.Count==9&&cpu.Left==32,"preemption before first instruction");Console.WriteLine("PASS 512 native x86-64 vectors (32/64-bit ALU, defined flags), split execute/store faults and retries, unknown instruction and IRQ precision");
 ScalarTestCases.Run(Path.ChangeExtension(args[0],"test.tsv"));
+BitTestCases.Run();
 NopCases.Run(Path.ChangeExtension(args[0],"nop.tsv"));
 XmmCases.Run(Path.ChangeExtension(args[0],"xmm.tsv"));
 LoaderCases.Run(Path.ChangeExtension(args[0],"loader.tsv"));

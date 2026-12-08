@@ -23,7 +23,7 @@ import guest_session as gs
 
 perf=runpy.run_path(str(ROOT/'tools/chrix-arm64-perf.py'))
 MARKS=['PAIR-READY','PAIR-PROCESS=128:COW:PIPE:37','PAIR-CRC32=262144:c133e990']
-PAIRINGS={'unkernel':('chrix-arm64','unkernel-arm64'), 'wsl2':('chrix-amd64','wsl2-amd64'), 'previous':('chrix-arm64','previous-arm64')}
+PAIRINGS={'unkernel':('chrix-arm64','unkernel-arm64'), 'wsl2':('chrix-amd64','wsl2-amd64'), 'previous':('chrix-arm64','previous-arm64'),'previous-amd64':('chrix-amd64','previous-amd64')}
 
 
 def save(path,obj):path.write_text(json.dumps(obj,indent=2)+'\n',encoding='utf8')
@@ -45,7 +45,7 @@ def trial(backend,cmd,env,path):
         thread.join(12);gs.need(not thread.is_alive(),'output pipe did not close')
     raw=path.read_bytes();wsl=backend=='wsl2-amd64';marks=[s for s,_ in stamps]
     ok=not error and code==(37 if wsl else 0) and marks==(MARKS if wsl else MARKS+['PAIR-GUEST-EXIT=37'])
-    if backend.startswith('chrix') or backend=='previous-arm64':
+    if backend.startswith(('chrix','previous-')):
         devices=re.findall(rb'^\[devices\] (.+)$',raw,re.M);v=json.loads(devices[0]) if len(devices)==1 else {}
         arm=backend.endswith('-arm64')
         ok=ok and v.get('rc')==0 and v.get('machine')==(183 if arm else 62) and v.get('mode')==('jit' if arm else 'interp') and (not arm or v.get('compiled',0)>0) and [x['Id'] for x in v.get('devices',[])]==[3,19] and all(x['Rejects']==0 for x in v['devices']) and re.search(rb'^\[broker\] appContainer=true capabilities=0 jobLimit=1 .* exit=0\s*$',raw,re.M) is not None
@@ -102,7 +102,7 @@ def main(a):
             path=capture(*head,'wslpath','-a',str(root/'amd64/probe')).decode().strip()
             gs.need(capture(*head,'sha256sum','--',path).decode().split()[0]==m['targets'][isa]['probe'],'WSL input differs')
             commands[right]=[wsl,*head,path];report['references'][ref]={'version':capture('--version').decode('utf-16-le').splitlines()[0],'kernel':version,'distro':a.distro,'warmDistribution':True}
-        elif ref=='previous':
+        elif ref in ('previous','previous-amd64'):
             gs.need(len(a.reference)==1 and a.previous_bundle and a.previous_pin,'compare prior worker separately with its independently supplied pin')
             old=a.previous_bundle.resolve(strict=True);gs.verify_package(old,a.previous_pin)
             oldinv,newinv=[json.loads((b/'inventory.json').read_bytes()) for b in (old,bundle)]
@@ -125,7 +125,7 @@ def main(a):
     report['completeRounds']=len(report['rows'])//len(commands)
     report['summary']={r:paired(report['rows'],PAIRINGS[r]) if report['completeRounds']==a.pairs+1 else None for r in order}
     gs.verify_package(bundle,a.bundle_pin)
-    if 'previous' in order:gs.verify_package(old,a.previous_pin)
+    if 'previous' in order or 'previous-amd64' in order:gs.verify_package(old,a.previous_pin)
     save(d/'report.json',report)
     return int(not all(report['summary'].values()))
 

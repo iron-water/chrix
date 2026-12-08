@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Chrix.G2;
 namespace Chrix.X64;
 
@@ -18,8 +19,15 @@ internal sealed class Cpu(Physical ram)
     void Put(int i,ulong n)=>BinaryPrimitives.WriteUInt64LittleEndian(Packet.AsSpan(i),n);
     void Load(){for(int i=0;i<16;i++)r[i]=Field(i switch{0=>0,4=>248,_=>(9+i)*8});rip=Field(256);flags=BinaryPrimitives.ReadUInt32LittleEndian(Packet.AsSpan(264));fs=Field(280);gs=Field(27*8);}
     void Store(){for(int i=0;i<16;i++)Put(i switch{0=>0,4=>248,_=>(9+i)*8},r[i]);Put(256,rip);BinaryPrimitives.WriteUInt32LittleEndian(Packet.AsSpan(264),flags);}
-    byte Next(){if(cur-rip>=15)throw new Unsupported();byte b=(byte)ram.DataRead(M.Translate(cur,Access.Exec),1);cur++;return b;}
-    ulong Imm(int n){ulong v=0;for(int i=0;i<n;i++)v|=(ulong)Next()<<(8*i);return v;}
+    // UP instruction bytes use the same checked, coherent executable-page view as
+    // ARM64. Never access the next guest page until the decoder actually needs it.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]byte Next(){if(cur-rip>=15)throw new Unsupported();ulong p=cur;uint word=M.Fetch(p);cur=p+1;return (byte)(word>>(8*(int)(p&3)));}
+    ulong Imm(int n){
+        if((cur&4095)+(uint)n<=4096 && cur-rip+(uint)n<=15){var words=M.Code(cur).Words;int i=(int)(cur>>2)&1023,shift=(int)(cur&3)*8;
+            ulong v=(uint)words[i]>>shift;if(shift+8*n>32)v|=(ulong)(uint)words[i+1]<<(32-shift);
+            if(shift+8*n>64)v|=(ulong)(uint)words[i+2]<<(64-shift);cur+=(uint)n;return v&Mask(n);}
+        ulong slow=0;for(int i=0;i<n;i++)slow|=(ulong)Next()<<(8*i);return slow;
+    }
     static ulong Sign(ulong x,int n)=>n switch{1=>(ulong)(long)(sbyte)x,2=>(ulong)(long)(short)x,4=>(ulong)(long)(int)x,_=>x};
     static ulong Mask(int n)=>n==8?ulong.MaxValue:(1UL<<(n*8))-1;
     readonly record struct Operand(int Reg,ulong Base,bool Rip=false,bool Stack=false);
@@ -305,6 +313,10 @@ internal sealed class Cpu(Physical ram)
             else if(second==0xaf){byte spec=Next();var rm=Mod(spec);var rg=new Operand(Ext(spec),0);Multiply(Get(rg),Get(rm),rg,false,true);}
             else if(second is 0xb0 or 0xb1)CompareExchange(second,false);
             else if(second is 0xbc or 0xbd)ScanBit(second==0xbd);
+            else if(second==0xba){byte spec=Next();if((spec>>3&7)!=4)throw new Unsupported();var src=Mod(spec);int bit=Next()&(width*8-1);
+                // BT r/m16,32,64, imm8: consume the immediate before resolving a RIP-relative EA.
+                // No destination write; update CF only after a successful checked operand read.
+                ulong v=Get(src);flags=(flags&~CF)|(uint)((v>>bit)&1);}
             else if(second is 0xb6 or 0xb7 or 0xbe or 0xbf){byte spec=Next();var rm=Mod(spec);int dst=width;width=(second&1)==0?1:2;ulong val=Get(rm);if((second&8)!=0 && (val&(1UL<<(width*8-1)))!=0)val|=~Mask(width);width=dst;Set(new(Ext(spec),0),val);}
             else if(second is >=0x90 and <=0x9f){byte spec=Next();var rm=Mod(spec);width=1;Set(rm,Test(second&15)?1UL:0);}
             else if(second is >=0x40 and <=0x4f){byte spec=Next();var rm=Mod(spec);ulong val=Get(rm);if(Test(second&15))Set(new(Ext(spec),0),val);else if(width==4)r[Ext(spec)]=(uint)r[Ext(spec)];}

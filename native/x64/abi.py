@@ -43,6 +43,33 @@ calls={0:'read',1:'write',3:'close',8:'lseek',9:'mmap',10:'mprotect',11:'munmap'
 calls.update({13:'rt_sigaction',14:'rt_sigprocmask',15:'rt_sigreturn',131:'sigaltstack'})
 calls.update({5:'chrix_fstat',17:'pread64',20:'writev',21:'access',218:'set_tid_address',257:'chrix_openat',262:'chrix_fstatat',273:'set_robust_list'})
 calls.update({22:'chrix_pipe',293:'chrix_pipe2'})
+# x86-64 LP64 filesystem/process calls used by real distribution utilities. The
+# pathname/fd-only entries use Linux directly; open flags and stat layouts do not.
+calls.update({2:'chrix_open',4:'chrix_stat',6:'chrix_lstat',33:'dup2',63:'newuname',82:'rename',83:'mkdir',84:'rmdir',87:'unlink',89:'readlink',95:'umask',217:'getdents64',258:'mkdirat',263:'unlinkat',267:'readlinkat',292:'dup3'})
+calls.update({72:'chrix_fcntl',90:'chmod',264:'renameat',268:'fchmodat',332:'statx'}) # fixed-width statx UAPI; same flags/layout on LP64
+# Enable the kernel's native fork and vfork implementations only for this G5
+# target. vfork must block the parent until exec/exit; it is not a synonym for fork.
+sub('arch/wasm/include/asm/unistd.h',('#define __ARCH_WANT_SYS_CLONE\n','#define __ARCH_WANT_SYS_CLONE\n#define __ARCH_WANT_SYS_FORK\n#define __ARCH_WANT_SYS_VFORK\n'))
+calls.update({57:'fork',58:'vfork'})
+# Keep the normal Linux file lookup, LSM checks and fd table operations. Only
+# admit commands whose argument/result ABI we actually translate; not struct flock.
+f='fs/fcntl.c';s=orig(f);anchor='SYSCALL_DEFINE3(fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)';end='\n#if BITS_PER_LONG == 32'
+if s.count(anchor)!=1 or end not in s[s.index(anchor):]:raise ValueError('unexpected fcntl implementation')
+i=s.index(anchor);j=s.index(end,i);impl=s[i:j].replace(anchor,'static long chrix_native_fcntl(unsigned int fd, unsigned int cmd, unsigned long arg)',1)
+put(f,s[:i]+impl+'\n'+anchor+'''{ return chrix_native_fcntl(fd,cmd,arg); }
+SYSCALL_DEFINE3(chrix_fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg){
+ const unsigned long xmask=040000|0100000|0200000|0400000;
+ switch(cmd){
+ case F_GETFD:case F_SETFD:case F_DUPFD:case F_DUPFD_CLOEXEC:return chrix_native_fcntl(fd,cmd,arg);
+ case F_GETFL:{long f=chrix_native_fcntl(fd,cmd,arg);if(f<0)return f;
+    return (f & ~(O_DIRECT|O_LARGEFILE|O_DIRECTORY|O_NOFOLLOW)) | ((f&O_DIRECT)?040000:0) |
+           ((f&O_LARGEFILE)?0100000:0) | ((f&O_DIRECTORY)?0200000:0) | ((f&O_NOFOLLOW)?0400000:0);}
+ case F_SETFL:return chrix_native_fcntl(fd,cmd,(arg&~xmask)|((arg&040000)?O_DIRECT:0)|((arg&0100000)?O_LARGEFILE:0)|
+            ((arg&0200000)?O_DIRECTORY:0)|((arg&0400000)?O_NOFOLLOW:0));
+ default:return -EINVAL;
+ }
+}
+'''+s[j:])
 # do_pipe2 stays private to fs/pipe.c. Preserve Linux FD allocation, copy_to_user,
 # rollback and packet semantics; never translate an unknown guest bit into a known flag.
 f='fs/pipe.c';anchor='SYSCALL_DEFINE2(pipe2, int __user *, fildes, int, flags)';s=orig(f)
@@ -72,8 +99,9 @@ f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <asm/ptrace.h>
 static_assert(sizeof(struct iovec)==16 && offsetof(struct iovec,iov_len)==8);
 static_assert(sizeof(struct robust_list_head)==24 && offsetof(struct robust_list_head,futex_offset)==8 && offsetof(struct robust_list_head,list_op_pending)==16);
+static_assert(sizeof(struct statx)==256 && offsetof(struct statx,stx_size)==40 && offsetof(struct statx,stx_mtime)==112);
 /* arch/wasm uses AArch64 fcntl bit assignments; translate the four differing bits. */
-SYSCALL_DEFINE4(chrix_openat, int, dfd, const char __user *, path, int, flags, umode_t, mode)
+static long chrix_do_open(int dfd, const char __user *path, int flags, umode_t mode)
 {
  int f = flags & ~(040000 | 0100000 | 0200000 | 0400000); /* x86 O_DIRECT/LARGEFILE/DIRECTORY/NOFOLLOW */
  if(flags & 040000) f |= O_DIRECT;
@@ -81,6 +109,8 @@ SYSCALL_DEFINE4(chrix_openat, int, dfd, const char __user *, path, int, flags, u
  if(flags & 0400000) f |= O_NOFOLLOW;
  return do_sys_open(dfd,path,f|O_LARGEFILE,mode);
 }
+SYSCALL_DEFINE4(chrix_openat, int, dfd, const char __user *, path, int, flags, umode_t, mode){return chrix_do_open(dfd,path,flags,mode);}
+SYSCALL_DEFINE3(chrix_open, const char __user *, path, int, flags, umode_t, mode){return chrix_do_open(AT_FDCWD,path,flags,mode);}
 /* Linux x86-64 LP64 stat, not asm-generic stat and not x32/i386. */
 struct chrix_stat {u64 dev,ino,nlink;u32 mode,uid,gid,pad;u64 rdev;s64 size,blksize,blocks;
  s64 atime,ansec,mtime,mnsec,ctime,cnsec,unused[3];};
@@ -98,6 +128,12 @@ SYSCALL_DEFINE2(chrix_fstat, int, fd, struct chrix_stat __user *, out){
 }
 SYSCALL_DEFINE4(chrix_fstatat, int, dfd, const char __user *, path, struct chrix_stat __user *, out, int, flags){
  struct kstat s;int err=vfs_fstatat(dfd,path,&s,flags);return err?err:chrix_putstat(out,&s);
+}
+SYSCALL_DEFINE2(chrix_stat, const char __user *, path, struct chrix_stat __user *, out){
+ struct kstat s;int err=vfs_fstatat(AT_FDCWD,path,&s,0);return err?err:chrix_putstat(out,&s);
+}
+SYSCALL_DEFINE2(chrix_lstat, const char __user *, path, struct chrix_stat __user *, out){
+ struct kstat s;int err=vfs_fstatat(AT_FDCWD,path,&s,AT_SYMLINK_NOFOLLOW);return err?err:chrix_putstat(out,&s);
 }
 SYSCALL_DEFINE2(chrix_arch_prctl, int, op, unsigned long, addr)
 {
