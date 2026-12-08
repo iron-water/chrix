@@ -27,7 +27,7 @@ static int setup_rt_frame(struct ksignal *ksig,sigset_t *set,struct pt_regs *reg
  c.r8=G(8);c.r9=G(9);c.r10=G(10);c.r11=G(11);c.r12=G(12);c.r13=G(13);c.r14=G(14);c.r15=G(15);
  c.di=G(7);c.si=G(6);c.bp=G(5);c.bx=G(3);c.dx=G(2);c.ax=u->x[0];c.cx=G(1);c.sp=u->sp;c.ip=u->pc;c.flags=u->nzcv;c.cs=0x33;c.ss=0x2b;c.oldmask=set->sig[0];
  if(ksig->sig==SIGSEGV && ksig->info.si_code==SI_KERNEL)c.trapno=13;
- if(ksig->sig==SIGFPE && ksig->info.si_code>=FPE_FLTDIV && ksig->info.si_code<=FPE_FLTINV)c.trapno=16;
+ if(ksig->sig==SIGFPE && ksig->info.si_code>=FPE_FLTDIV && ksig->info.si_code<=FPE_FLTINV)c.trapno=current->thread.chrix_simd_fault?19:16;
  if(ksig->sig==SIGBUS && ksig->info.si_code==BUS_ADRALN)c.trapno=17;
  if(ksig->sig==SIGBUS && ksig->info.si_code==SI_KERNEL)c.trapno=12;
  err=copy_to_user(fp,&fx,sizeof(fx));err|=clear_user(sf,sizeof(*sf));err|=put_user((u64)ksig->ka.sa.sa_restorer,&sf->ret);

@@ -5,9 +5,10 @@ Legacy `66 0F EF /r` (PXOR) reads two full 128-bit operands. `F3 0F 6F/7F /r`
 use the first sixteen 16-byte slots of `kw_regs.v` (byte offset 288); they are part
 of each task's existing handoff packet, not state on the worker, PID or page table.
 The AMD64 kernel/worker pair transports MXCSR and a legacy FXSAVE image. The
-`XFP2` pair additionally implements original MMX and the associated x87 exceptions;
-see [baseline feature gates](BASELINE.md). A complete x87, SSE, SSE2 or AVX
-feature set is not implied. CPUID neither forwards the host nor overrides ELF requirements.
+`XFP2` pair implements original MMX and `#MF`/`#AC`/`#SS`; `XFP3` (`0x58465033`)
+adds synchronous SIMD `#XM` (vector 19) and pairs with the checked same-ISA host
+arithmetic leaf helper (`native/x64/host-math.md`); see [baseline feature gates](BASELINE.md).
+AVX/XSAVE is not advertised, and no guest bytes ever execute on the host CPU.
 
 `python tools/chrix-x64-steps.py run` compares native Linux register and memory
 results; `python tests/x64/check-step-evidence.py EVIDENCE` exercises the offline
@@ -54,11 +55,11 @@ retaining its own state. Each gate checks the actual worker exit, not just a mar
   `DT_NEEDED=libc.so.6`, both from the same signed root archive. Success requires
   the exact guest line `G5-DYNAMIC libc write`, the supervisor's verified
   `G5-DYNAMIC child_exit=37`, and a clean worker exit. Retirement counts and an
-  isolated worker launch are not substitutes for this gate. The current pair
-  opens and maps the signed libc but its loader reports `CPU ISA level is lower
-  than required` and exits 127. Guest CPUID.1:EDX is `0x01808110` with the
-  XFP2 kernel (TSC, CX8, CMOV, FXSR, MMX), `0x01008110` with the older kernel.
-  The current vendor path in this loader does not collect leaf 1 at all;
-  that is separate from what any guest can query explicitly.
-  The real libc has a GNU property requiring `x86-64-baseline`. Do not patch it,
-  set a loader tunable, change the child or fabricate CPUID/auxv to mark it green.
+  isolated worker launch are not substitutes for this gate. With the paired XFP3
+  kernel and checked host arithmetic leaves (`hostMath=true`), this unmodified
+  dynamic gate passes cleanly; guest CPUID.1:EDX exposes the checked host baseline
+  bits (`0x07808111`) without AVX/XSAVE claims, and leaf `0x40000000` reports
+  `ChrixVirtCPU`. Passing `chrix.x64-reference=1` selects the synthetic reference
+  fallback (`0x01808110`), which preserves legacy XFP2 probe checks (`mmx-mf`,
+  `mmx-address`) and still rejects the baseline glibc loader as expected.
+  Do not patch libc, set a loader tunable, change the child, or fabricate CPUID/auxv.

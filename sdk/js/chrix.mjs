@@ -52,7 +52,7 @@ export class Runtime {
     check(size<=262144,'CLI reply too large');if(!allowFailure)check(result.code===0,Buffer.concat(err).toString().trim()||`CLI failed: ${result.code}`);
     return {code:result.code,stdout:Buffer.concat(out),stderr:Buffer.concat(err)};
   }
-  async create(name){await this.cli(['create',name,'restricted','--offline']);return name;}
+  async create(name,{distro='default'}={}){check(['default','alpine','debian'].includes(distro),'unknown distribution');await this.cli(['create',name,'restricted','--offline',...(distro==='default'?[]:['--distro',distro])]);return name;}
   async connect(name){return Session.open(this,name);}
   async start(name,{logPath,mode='interp',timeout=330000}={}){
     check(['jit','interp'].includes(mode)&&logPath,'mode and new log path required');const log=await open(logPath,'wx');
@@ -97,9 +97,10 @@ export class Session {
     });
   }
   async call(tool,args,options){const reply=await this.rpc('tools/call',{name:tool,arguments:{...args,environment:this.name}},options);return {error:reply.isError,value:JSON.parse(reply.content[0].text)};}
-  async run(path,args=[],{cwd='/',stdin=Buffer.alloc(0),timeout=120,signal}={}){
+  async run(path,args=[],{cwd='/',stdin=Buffer.alloc(0),timeout=120,signal,abi='native'}={}){
     check(path.startsWith('/')&&cwd.startsWith('/')&&Array.isArray(args)&&args.length<=64&&args.every(a=>typeof a==='string'&&!a.includes('\0'))&&stdin instanceof Uint8Array&&stdin.byteLength<=49152&&Number.isInteger(timeout)&&timeout>0&&timeout<=120,'invalid program request');
-    const {value}=await this.call('guest_run',{path,args,cwd,stdinBase64:Buffer.from(stdin).toString('base64'),timeout},{signal,timeout:(timeout+5)*1000});
+    check(['native','amd64','i386'].includes(abi),'unknown guest ABI');const route=abi==='native'?{}:{abi};
+    const {value}=await this.call('guest_run',{path,args,cwd,stdinBase64:Buffer.from(stdin).toString('base64'),timeout,...route},{signal,timeout:(timeout+5)*1000});
     return {code:value.exit,stdout:decode(value.stdoutBase64),stderr:decode(value.stderrBase64)};
   }
   async read(path){const {error,value}=await this.call('guest_read',{path});check(!error,'guest file read refused');return decode(value.Base64);}

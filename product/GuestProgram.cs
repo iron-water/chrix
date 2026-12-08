@@ -19,6 +19,12 @@ internal static class GuestProgram
         foreach(var arg in args){Text(w,arg);Require(s.Length<=MetaLimit,"guest argument vector too large");}w.Write(input);
         return new("run",path,Convert.ToBase64String(s.ToArray()),seconds);
     }
+    internal static Operation ForAbi(string abi,string path,string[] args,string cwd,byte[] input,int seconds){
+        if(abi=="native")return Pack(path,args,cwd,input,seconds);
+        if(abi is not ("amd64" or "i386"))throw new ArgumentException("expected native, amd64 or i386 guest ABI");
+        Absolute(path);Absolute(cwd);
+        return Pack("/usr/local/lib/chrix/compat-run",[abi,cwd,path,..args],"/",input,seconds);
+    }
     static string ReadText(byte[] data,ref int offset){
         Require(offset+2<=data.Length,"truncated guest argument");int n=BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(offset));offset+=2;
         Require(n<=4095&&offset+n<=data.Length&&offset+n<=MetaLimit,"invalid guest argument length");var span=data.AsSpan(offset,n);
@@ -36,14 +42,15 @@ internal static class GuestProgram
     }
     internal static int Cli(string[] a){
         if(a.Length<4)throw new ArgumentException("run NAME [--cwd /DIR] [--stdin] [--timeout SECONDS] -- /PROGRAM [ARG ...]");
-        int i=2,seconds=120;bool stdin=false;string cwd="/";
+        int i=2,seconds=120;bool stdin=false;string cwd="/",abi="native";
         while(i<a.Length&&a[i]!="--"){switch(a[i++]){
             case "--cwd" when i<a.Length:cwd=a[i++];break;
             case "--timeout" when i<a.Length:seconds=int.Parse(a[i++]);break;
+            case "--abi" when i<a.Length:abi=a[i++];break;
             case "--stdin":stdin=true;break;
             default:throw new ArgumentException("unknown or incomplete run option; use -- before the program");}}
         if(i>=a.Length-1)throw new ArgumentException("run requires -- /absolute/guest/program");string path=a[++i];var args=a[(i+1)..];
         byte[] input=[];if(stdin){using var source=Console.OpenStandardInput();var buf=new byte[InputLimit+1];int n=source.ReadAtLeast(buf,buf.Length,false);Require(n<=InputLimit,"guest stdin limit is 48 KiB");input=buf[..n];}
-        var r=Workspace.Call(a[1],Pack(path,args,cwd,input,seconds));var parts=Split(r);Console.OpenStandardOutput().Write(parts.Out);Console.OpenStandardError().Write(parts.Err);return r.Exit;
+        var r=Workspace.Call(a[1],ForAbi(abi,path,args,cwd,input,seconds));var parts=Split(r);Console.OpenStandardOutput().Write(parts.Out);Console.OpenStandardError().Write(parts.Err);return r.Exit;
     }
 }

@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using Chrix.G2;
 using Chrix.X64;
+if(args is ["--host-math",var fixture]){XmmCases.Run(Path.ChangeExtension(fixture,"xmm.tsv"),true);foreach(var bk in new[]{"mmx","sse2i","x87env"})PackedCases.Run(Path.ChangeExtension(fixture,bk+".tsv"),bk,true);PortableFpCases.Run(Path.ChangeExtension(fixture,"fp64.tsv"),true);HostMathCases.Run();Console.WriteLine("PASS fixed-leaf native arithmetic and architectural state");return;}
 byte[] ram=new byte[12*4096];var cpu=new Cpu(new Physical(ram));
 void Pte(int frame,int entry,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(frame*4096+entry*8),value);
 void Set(int off,ulong v)=>BinaryPrimitives.WriteUInt64LittleEndian(cpu.Packet.AsSpan(off),v);
@@ -16,7 +17,12 @@ Set(256,0x4000);Set(0,0x12345678);Set(80,0x6ffc);new byte[]{0x48,0x89,0x01}.Copy
 Pte(4,7,(8UL<<10)|0xd7);cpu.M.Context(4096,4);Check(cpu.Run(1,8,false,ulong.MaxValue)==Kind.Budget&&cpu.M.Read(0x6ffc,8)==0x12345678,"cross-page retry");Set(256,0x4000);ram[5*4096]=0xf4;Check(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Illegal&&Get(256)==0x4000&&cpu.Count==0,"unsupported instruction retired");Check(cpu.Run(32,9,false,0)==Kind.Interrupt&&cpu.Count==9&&cpu.Left==32,"preemption before first instruction");Console.WriteLine("PASS 512 native x86-64 vectors (32/64-bit ALU, defined flags), split execute/store faults and retries, unknown instruction and IRQ precision");
 ScalarTestCases.Run(Path.ChangeExtension(args[0],"test.tsv"));
 BitTestCases.Run();
+BlockCases.Run();
+BlockCases.Run(true);
 NopCases.Run(Path.ChangeExtension(args[0],"nop.tsv"));
 XmmCases.Run(Path.ChangeExtension(args[0],"xmm.tsv"));
 LoaderCases.Run(Path.ChangeExtension(args[0],"loader.tsv"));
 foreach(string bank in new[]{"mmx","sse2i","x87env"})PackedCases.Run(Path.ChangeExtension(args[0],bank+".tsv"),bank);
+var fp=args.Length>1?args[1]:Path.ChangeExtension(args[0],"fp64.tsv");PortableFpCases.Run(fp);
+Console.WriteLine("PASS 288 native scalar binary64 vectors; oracle.fp64.tsv sha256="+Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(fp))));
+var rot=args.Length>2?args[2]:Path.ChangeExtension(args[0],"rotate.tsv");RotateCases.Run(rot);

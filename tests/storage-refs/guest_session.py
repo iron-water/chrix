@@ -93,8 +93,9 @@ class Session:
         return self.cli('exec', name, cmd, '--timeout', str(seconds), check=check, timeout=seconds + 18)
 
     @contextlib.contextmanager
-    def boot(self, name, mode='interp'):
+    def boot(self, name, mode='interp', *, root_kind='ubuntu'):
         need(mode in ('interp','jit'), 'invalid CPU mode')
+        need(root_kind in ('ubuntu','erofs'), 'unknown boot oracle')
         boot = {'name': name, 'ready': False, 'normalShutdown': False}
         self.report['boots'].append(boot)
         log = self.dir / f'{len(self.report["boots"])}-{name}.log'
@@ -131,7 +132,8 @@ class Session:
                     raw = log.read_bytes()
                     boot['logSha256'] = hashlib.sha256(raw).hexdigest()
                     boot['normalShutdown'] = (boot.get('stopExit') == 0 and proc.returncode == 0 and
-                        b'G1-UBUNTU-ROOT overlay lower=ro upper=ext4' in raw and
+                        ((b'G1-UBUNTU-ROOT overlay lower=ro upper=ext4' in raw) if root_kind=='ubuntu' else
+                         (b'CHRIX-DISTRO-ROOT overlay lower=erofs,ro upper=ext4' in raw and b'[chrix-init] synced; poweroff' in raw)) and
                         re.search(rb'\[broker\] appContainer=true capabilities=0 jobLimit=1 calls=\d+ denied=\d+ exit=0', raw) is not None)
                 if boot['ready']:
                     need(boot['normalShutdown'], f'no clean Ubuntu shutdown; see {log.name}')

@@ -6,7 +6,7 @@ Chrix 在普通 Windows x64 进程中运行 Linux 内核。内核编译为 x64 �
 
 **实现优先级是固定版 unkernel 的全部能力。** WSL2 单独作为 Windows 开发体验与性能参照。Android 内核适配、系统镜像和 APK 运行放在通用 Linux、执行引擎、设备和平台能力之后，不抢占前面这些工作。
 
-**ARM64** 客体可启动带 systemd 的 Ubuntu 26.04，并运行原版发行版程序。**x86-64** 客体能运行部分静态 ELF 和带原版 klibc 解释器的 Ubuntu 工具，包括 shell；尚不能启动通用的 amd64 glibc 发行版。两者的宿主都是 Windows x64。目前只运行可信代码，进程隔离不是安全认证。
+在 Windows x64 的原生后端，**ARM64** 可启动带 systemd 的 Ubuntu 26.04，以及 Alpine 和 Debian 用户空间；**x86-64** 可直接运行原版未修改的 **Ubuntu 26.04.1 amd64（glibc 2.43）**——包含常用用户态工具、原生 Linux x64 Node.js/npm、Go 二进制（`esbuild`、`tsc`）、具名持久环境（`--arch amd64`）、9P 目录共享、可信 IPv4 回环网络及 Ubuntu `systemd` PID 1——以及 Ubuntu klibc 工具和 Alpine 3.24.4 原版 musl（`awk`/`sort`/`gzip`/`apk`/`jq`）。原生 x86-64 通过受检 C# 解释器、位置无关托管 IL 基本块层与固定同 ISA 算术叶函数执行（不直接在宿主 CPU 执行客户机代码，运行时不使用 QEMU Linux-user 或 WSL）。只运行可信代码，进程隔离不是安全认证。
 
 ## 已有运行包时如何启动
 
@@ -30,9 +30,10 @@ Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网
 
 - [直接运行 Linux 应用](tests/linux-apps/)：`chrix shell demo` 打开独立的客体终端；`chrix run demo -- /usr/bin/sort ...` 原样传递参数，区分标准输出、错误和退出码。`upload`/`download` 可分块复制文件且不覆盖已有目标。可选的本地 X11 查看器显示客体应用真实像素，并把键鼠输入送回应用，不依赖 Windows X server。
 
-- [Python SDK](sdk/python/) 和 [Node.js SDK](sdk/js/) 均可创建收紧的离线实例，执行或取消程序，复制二进制文件，关机重启后读回数据；附着会话退出不会关闭已有实例。它们是 Windows 本机适配器，不是浏览器本地执行。
+- [发行版、包管理和服务手册](tests/software/)：Windows 原生支持创建 ARM64 或 `--arch amd64` 的 Ubuntu 26.04 具名环境，也可注册固定 Alpine/Debian、离线装包、管理客体服务；可选的 ARM64 客体内兼容套件仍保留对照。
+- [Python](sdk/python/) 和 [Windows Node SDK](sdk/js/) 走原生 broker。另有[浏览器本地运行时](sdk/browser/)和[便携 Node 后端](sdk/js/portable.mjs)：Chrix 的 Wasm 软件 CPU 已在桌面浏览器里运行 Alpine 和 Debian，验证了四个虚拟 CPU 和热恢复。浏览器用自己的私有存储，不连远程 Linux；手机浏览器实机未认证。
 - [ARM64 容器测试](tests/oci/) 运行客体自己的 `runc`、`containerd` 和 Docker Engine 29.1.3。离线镜像中的进程确实是 PID 1，在 daemon 重启前后都返回 37。另已实测 `overlay2` 和命名卷持久化；可选容器内核能限制进程数、CPU 和内存。Windows 的显式回环端口经 Docker 抵达容器，撤权后拒绝新连接。此结果不涵盖 Docker Desktop、公网 NAT 或 VPN。
-- 单核内核可以暂停所有任务、刷写可写块盘，并让原进程继续运行；**不能据此在新进程中热恢复**。[amd64 加载器测试](tests/x64/XMM.md)已覆盖信号状态、对齐异常和映射发行版 libc，固定的动态程序仍未运行成功。
+- Windows 原生后端目前仍是单核、同实例暂停和继续；**跨宿主进程热恢复是便携 Wasm 后端的能力**。[Ubuntu 原生 amd64 glibc 动态加载门禁](tests/x64/XMM.md)已通过配对 XFP3 内核与受检同 ISA 算术叶函数走通，并完成空缓存冻结 Preact/Vite/TypeScript/ESLint/esbuild `npm install` 与 `verify.mjs` 实跑；但 G5 性能门槛（`T_chrix / T_wsl2 ≤ 2.0`）、干净无虚拟化机器验证、独立安全审查及分发许可审查仍未闭合。
 - [双基线对照](tests/parity/)分别在 Chrix 与 WSL2 上运行同一份 amd64 ELF，在 Chrix 与固定 unkernel 上运行同一份 ARM64 ELF。目标是**分别覆盖两者 99% 的功能，同时让性能接近**。目前清单还在补全，本轮两项实测不能换算成整体百分比。Android 是后续方向，不是 Windows 运行时的依赖。
 
 ## 编译命令行工具

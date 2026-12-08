@@ -1,0 +1,27 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Entry for an explicitly selected distribution image. The original, read-only
+# image is never patched. Do not depend on the upstream host's mount/tty agents.
+set -eu
+BB=/bin/busybox
+$BB mount -t devtmpfs -o mode=0755 devtmpfs /dev
+exec </dev/hvc0 >/dev/hvc0 2>&1
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+$BB mount -t erofs -o ro /dev/vda /lower
+$BB mount -t ext4 /dev/vdb /persist
+$BB mkdir -p /persist/upper /persist/work
+$BB mount -t overlay overlay -o lowerdir=/lower,upperdir=/persist/upper,workdir=/persist/work /newroot
+$BB mkdir -p /newroot/usr/local/lib/chrix /newroot/dev /newroot/sys /newroot/proc /newroot/run /newroot/tmp /newroot/root
+$BB cp /chrix-agent /newroot/usr/local/lib/chrix/agent
+$BB cp /chrix-distro-init /newroot/usr/local/lib/chrix/init
+$BB cp /chrix-service /newroot/usr/local/lib/chrix/service
+# CHRIX_BOOT_GRANTS
+for fs in dev proc sys;do $BB mount --move /$fs /newroot/$fs;done
+$BB mkdir -p /newroot/dev/pts /newroot/dev/shm
+$BB mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /newroot/dev/pts
+$BB mount -t tmpfs -o mode=755,nosuid,nodev,size=32m tmpfs /newroot/run
+$BB mount -t tmpfs -o mode=1777,nosuid,nodev,size=32m tmpfs /newroot/dev/shm
+$BB ip link set lo up
+echo 'CHRIX-DISTRO-ROOT overlay lower=erofs,ro upper=ext4 init=chrix'
+exec $BB switch_root /newroot /usr/local/lib/chrix/init

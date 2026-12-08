@@ -18,9 +18,9 @@ internal static class FileTransfer
         if(!ok)throw new InvalidDataException("invalid stream payload");
     }
     internal static byte Opcode(string op)=>op switch{"file-read"=>9,"file-write"=>10,"file-data"=>11,"file-seal"=>12,"file-abort"=>13,_=>throw new InvalidDataException()};
-    internal static int Copy(string name,string host,string guest,bool upload){
+    internal static int Copy(string name,string host,string guest,bool upload,string? expectedId=null,bool emit=true){
         if(!guest.StartsWith('/')||guest.Length<2||guest.EndsWith('/')||guest.Contains('\0'))throw new ArgumentException("expected absolute regular-file guest path");
-        string id=Workspace.Get(name).Id;string? handle=null,stage=null;long size;FileStream? input=null,output=null;using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        string id=Workspace.Get(name,expectedId).Id;string? handle=null,stage=null;long size;FileStream? input=null,output=null;using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] Rpc(string op,string path,byte[] payload){var r=Workspace.Call(name,new(op,path,Convert.ToBase64String(payload),30),default,id);if(r.Exit!=0)throw new IOException($"{op}: guest exit {r.Exit}; destination not replaced");return Convert.FromBase64String(r.Base64);}
         byte[] Size(long n){byte[] buf=new byte[8];BinaryPrimitives.WriteInt64LittleEndian(buf,n);return buf;}
         try{
@@ -35,7 +35,7 @@ internal static class FileTransfer
             if(upload&&input!.ReadByte()!=-1)throw new IOException("source changed during transfer");
             if(Rpc("file-seal",handle,[]).Length!=0)throw new IOException("bad seal response");handle=null;
             if(output!=null){output.Flush(true);output.Dispose();output=null;File.Move(stage!,host,false);stage=null;}
-            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new{bytes=size,sha256=Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()}));return 0;
+            if(emit)Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new{bytes=size,sha256=Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()}));return 0;
         }finally{input?.Dispose();output?.Dispose();if(handle!=null)try{Rpc("file-abort",handle,[]);}catch(IOException){}if(stage!=null)File.Delete(stage);}
     }
 }

@@ -14,7 +14,7 @@ internal sealed class Physical
     // UP only: native kernel and managed CPU never run simultaneously. Keep a bounded, coherent
     // slice-local view. Publish dirty ranges before delivering *every* event (including faults).
     sealed class DataPage {internal readonly byte[] Data=new byte[4096];internal uint Frame;internal ulong Slice;internal int Lo=4096,Hi;internal bool Listed;}
-    readonly DataPage?[] data=new DataPage[256];readonly List<DataPage> dirty=[];ulong slice=1;
+    readonly DataPage?[] data=new DataPage[4096];readonly List<DataPage> dirty=[];ulong slice=1;internal long FillCount;
     private readonly byte[]? bytes;
     private readonly IntPtr origin;
     internal readonly uint First,End,Zero;
@@ -27,7 +27,7 @@ internal sealed class Physical
     internal void CodeWords(uint frame,int[] into){
         if(frame==Zero){Array.Clear(into);return;}
         if(!Page(frame)||into.Length!=1024)throw new InvalidDataException("invalid code page");
-        var p=data[(frame>>12)&255];if(p!=null&&p.Frame==frame&&p.Slice==slice){Buffer.BlockCopy(p.Data,0,into,0,4096);return;}
+        var p=data[(frame>>12)&4095];if(p!=null&&p.Frame==frame&&p.Slice==slice){Buffer.BlockCopy(p.Data,0,into,0,4096);return;}
         if(bytes!=null)Buffer.BlockCopy(bytes,(int)frame,into,0,4096);
         else Marshal.Copy(IntPtr.Add(origin,(int)frame),into,0,1024);
     }
@@ -35,8 +35,8 @@ internal sealed class Physical
     void Commit(DataPage p){if(p.Hi<=p.Lo)return;int pos=checked((int)p.Frame+p.Lo),len=p.Hi-p.Lo;
         if(bytes!=null)Buffer.BlockCopy(p.Data,p.Lo,bytes,pos,len);else Marshal.Copy(p.Data,p.Lo,IntPtr.Add(origin,pos),len);p.Lo=4096;p.Hi=0;}
     internal void Flush(){foreach(var p in dirty){Commit(p);p.Listed=false;}dirty.Clear();}
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]DataPage Data(uint addr){uint f=addr&~4095U;var p=data[(f>>12)&255];return p!=null&&p.Frame==f&&p.Slice==slice?p:Fill(f);}
-    [MethodImpl(MethodImplOptions.NoInlining)]DataPage Fill(uint frame){if(!Page(frame))throw new InvalidDataException("invalid data page");ref var slot=ref data[(frame>>12)&255];var p=slot??=new DataPage();Commit(p);p.Frame=frame;p.Slice=slice;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]DataPage Data(uint addr){uint f=addr&~4095U;var p=data[(f>>12)&4095];return p!=null&&p.Frame==f&&p.Slice==slice?p:Fill(f);}
+    [MethodImpl(MethodImplOptions.NoInlining)]DataPage Fill(uint frame){if(!Page(frame))throw new InvalidDataException("invalid data page");FillCount++;ref var slot=ref data[(frame>>12)&4095];var p=slot??=new DataPage();Commit(p);p.Frame=frame;p.Slice=slice;
         if(bytes!=null)Buffer.BlockCopy(bytes,(int)frame,p.Data,0,4096);else Marshal.Copy(IntPtr.Add(origin,(int)frame),p.Data,0,4096);return p;}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal ulong DataRead(uint p,int size){if((p&~4095U)==Zero)return 0;var mem=Data(p).Data;int off=(int)p&4095;return size switch{1=>mem[off],2=>BinaryPrimitives.ReadUInt16LittleEndian(mem.AsSpan(off)),4=>BinaryPrimitives.ReadUInt32LittleEndian(mem.AsSpan(off)),8=>BinaryPrimitives.ReadUInt64LittleEndian(mem.AsSpan(off)),_=>throw new ArgumentException()};}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal void DataWrite(uint p,int size,ulong v){var page=Data(p);int off=(int)p&4095;var mem=page.Data;page.Lo=Math.Min(page.Lo,off);page.Hi=Math.Max(page.Hi,off+size);if(!page.Listed){dirty.Add(page);page.Listed=true;}
@@ -57,18 +57,18 @@ internal sealed class Physical
 internal sealed class Mmu(Physical ram)
 {
     internal sealed class CodePage {internal readonly int[] Words=new int[1024];internal uint Frame;internal ulong Slice,Version;}
-    readonly CodePage?[] codePages=new CodePage[1024];readonly int[] previous=new int[1024];ulong slice;ulong lastVa=ulong.MaxValue;CodePage? lastPage;
-    internal ulong WritesToCode;internal void BeginSlice(){ram.Begin();slice++;lastVa=ulong.MaxValue;}internal void EndSlice()=>ram.Flush();
+    readonly CodePage?[] codeFast=new CodePage[8192];readonly Dictionary<uint,CodePage> codeAll=new(4096);readonly ulong[] isCodeFrame=new ulong[6144];readonly int[] previous=new int[1024];ulong slice;ulong lastVa=ulong.MaxValue;CodePage? lastPage;
+    internal ulong WritesToCode;internal long WalkCount,CodeReloads;internal long FillCount=>ram.FillCount;internal void BeginSlice(){ram.Begin();slice++;lastVa=ulong.MaxValue;}internal void EndSlice()=>ram.Flush();
     private struct Entry{internal ulong Tag;internal uint Frame,Generation;}
-    readonly Entry[] entries=new Entry[3*512]; uint gen=1; ulong root; ulong epoch=ulong.MaxValue;
+    readonly Entry[] entries=new Entry[3*4096]; uint gen=1; ulong root; ulong epoch=ulong.MaxValue;
     internal void Context(ulong pgd,ulong serial){if(pgd==root&&serial==epoch)return;root=pgd;epoch=serial;lastVa=ulong.MaxValue;if(++gen==0){Array.Clear(entries);gen=1;}}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal uint Translate(ulong va,Access access){
-        ulong vpn=va>>12;ref var e=ref entries[((int)access<<9)+(int)(vpn&511)];
+        ulong vpn=va>>12;ref var e=ref entries[((int)access<<12)+(int)(vpn&4095)];
         if(e.Generation!=gen||e.Tag!=vpn) e=new Entry{Frame=Walk(va,access),Generation=gen,Tag=vpn};
         return e.Frame+(uint)(va&4095);
     }
     [MethodImpl(MethodImplOptions.NoInlining)]uint Walk(ulong va,Access access){
-        ulong p=root;if((va>>48)!=0)throw new PageFault(va,access);
+        WalkCount++;ulong p=root;if((va>>48)!=0)throw new PageFault(va,access);
         for(int shift=39;shift>=12;shift-=9){
             if(!ram.Page(p))throw new PageFault(va,access);ulong e=ram.Read((uint)(p+((va>>shift)&511)*8),8);
             p=((e>>10)&0xfffffffffffUL)<<12;
@@ -82,13 +82,21 @@ internal sealed class Mmu(Physical ram)
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal CodePage Code(ulong pc)=>lastVa==pc>>12?lastPage!:LoadCode(pc);
     [MethodImpl(MethodImplOptions.NoInlining)]CodePage LoadCode(ulong pc){
-        uint frame=Translate(pc,Access.Exec)&~4095U;ref var slot=ref codePages[(frame>>12)&1023];var p=slot??=new CodePage();
-        if(p.Version==0||p.Frame!=frame){p.Frame=frame;p.Version++;ram.CodeWords(frame,p.Words);p.Slice=slice;}
-        else if(p.Slice!=slice){ram.CodeWords(frame,previous);if(!p.Words.AsSpan().SequenceEqual(previous)){previous.CopyTo(p.Words,0);p.Version++;}p.Slice=slice;}
+        uint frame=Translate(pc,Access.Exec)&~4095U;int idx=(int)(frame>>12)&8191;var p=codeFast[idx];
+        if(p==null||p.Frame!=frame){
+            if(!codeAll.TryGetValue(frame,out p)){
+                if(codeAll.Count>=24576){codeAll.Clear();Array.Clear(codeFast);Array.Clear(isCodeFrame);}
+                p=new CodePage{Frame=frame,Version=1,Slice=slice};ram.CodeWords(frame,p.Words);
+                codeAll[frame]=p;uint pg=frame>>12;isCodeFrame[pg>>6]|=1UL<<(int)(pg&63);CodeReloads++;
+            }
+            codeFast[idx]=p;
+        }
+        if(p.Slice!=slice){ram.CodeWords(frame,previous);if(!p.Words.AsSpan().SequenceEqual(previous)){previous.CopyTo(p.Words,0);p.Version++;CodeReloads++;}p.Slice=slice;}
         lastVa=pc>>12;lastPage=p;return p;
     }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal uint Fetch(ulong pc)=>(uint)Code(pc).Words[(int)(pc>>2)&1023];
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]void Modified(uint p){var slot=codePages[(p>>12)&1023];if(slot!=null&&slot.Frame==(p&~4095U)){
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]void Modified(uint p){uint pg=p>>12;if((isCodeFrame[pg>>6]&(1UL<<(int)(pg&63)))!=0)ModifiedSlow(p&~4095U);}
+    [MethodImpl(MethodImplOptions.NoInlining)]void ModifiedSlow(uint frame){if(codeAll.TryGetValue(frame,out var slot)){
         slot.Slice=ulong.MaxValue;slot.Version++;WritesToCode++;lastVa=ulong.MaxValue;}}
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal ulong Read(ulong a,int n){
         uint p=Translate(a,Access.Read);if((int)(a&4095)+n<=4096)return ram.DataRead(p,n);

@@ -23,5 +23,21 @@ internal static class BitTestCases
         Need(ev==Kind.Fault&&cpu.Address==0x6000&&cpu.Count==0&&Get(264)==0x202&&Get(256)==0x4000,"precise missing operand");
         Pte(4,6,(7UL<<10)|0x53);ram[7*4096]=8;cpu.M.Context(4096,2);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&(Get(264)&1)==1&&ram[7*4096]==8,"read-only retry");
         Arm([0xf0,0x0f,0xba,0xe0,0],1,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Illegal&&cpu.Count==0,"LOCK BT must not retire");
+        // BT [RAX],RCX: signed -1 selects bit 63 of the previous qword, not bit 63 of this one.
+        Arm([0x48,0x0f,0xa3,0x08],0x6008,0x202);Set(80,ulong.MaxValue);ram[7*4096+7]=0x80;
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&(Get(264)&1)==1&&Get(0)==0x6008,"negative memory bit index");
+        Arm([0x48,0x0f,0xa3,0x08],0x6000,0x247);Set(80,ulong.MaxValue);
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Fault&&cpu.Address==0x5ff8&&Get(264)==0x247&&Get(256)==0x4000,"indexed read fault must not retire");
+        Arm([0x66,0xc1,0xc8,8],0x123456789abcde01,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(0)==0x123456789abc01de,"16-bit rotate must preserve the upper register");
+        Arm([0xf0,0x48,0x09,0x08],0x6000,0x247);Set(80,0x81);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Fault&&cpu.Direction==(uint)Access.Write&&Get(264)==0x247,"locked OR on read-only operand");
+        Pte(4,6,(7UL<<10)|0xd7);cpu.M.Context(4096,3);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&ram[7*4096]==0x89,"locked register-to-memory OR");
+        Arm([0xf0,0x48,0x09,0xc0],1,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Illegal&&Get(0)==1,"LOCK OR register-only must fault");
+        Arm([0xfe,0xc4],0x1212ff37,0x203);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(0)==0x12120037&&(Get(264)&0x41)==0x41,"INC AH wraps without changing CF");
+        Arm([0x48,0x0f,0xba,0xe8,45],1,0x203);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(0)==(1UL<<45|1)&&(Get(264)&1)==0,"BTS immediate must read old bit");
+        Arm([0x0f,0xc1,0xc0],0x80000001,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(0)==2&&(Get(264)&0x801)==0x801,"XADD same register retains sum");
+        Arm([0xf0,0x0f,0xc1,0x08],0x6000,0x202);Set(80,7);BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(7*4096),12);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&ram[7*4096]==19&&Get(80)==12,"XADD memory returns old value");
+        Arm([0x0f,0x18,0x08],0x8000,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(264)==0x202,"prefetch is not a faulting load");
+        Arm([0x67,0xe8,2,0,0,0],0,0x202);Set(248,0x6020);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(256)==0x4008&&Get(248)==0x6018&&cpu.M.Read(0x6018,8)==0x4006,"address-size prefixed call");
+        Arm([0xf3,0xc3],0,0x202);Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&Get(256)==0x4006&&Get(248)==0x6020,"REP RET returns on the same stack");
     }
 }

@@ -96,8 +96,10 @@ class Runtime:
         if check and r.returncode:raise ChrixError(r.stderr.decode(errors='replace').strip() or 'CLI refused')
         return r
 
-    def create(self,name):
-        self.cli('create',name,'restricted','--offline');return Environment(self,name)
+    def create(self,name,*,distro='default'):
+        if distro not in ('default','alpine','debian'):raise ValueError('unknown distribution')
+        opts=() if distro=='default' else ('--distro',distro)
+        self.cli('create',name,'restricted','--offline',*opts);return Environment(self,name)
 
     def connect(self,name):
         """Attach an instance-bound local channel; leaving its context does not stop the guest."""
@@ -132,12 +134,14 @@ class Environment:
         if not 0<timeout<=120:raise ValueError('command timeout must be within 120 s')
         r=self.call('guest_exec',{'command':command},timeout,cancel);return r['exit'],r['output']
 
-    def run(self,path,args=(),*,cwd='/',stdin=b'',timeout=120,cancel=None):
+    def run(self,path,args=(),*,cwd='/',stdin=b'',timeout=120,cancel=None,abi='native'):
         """No shell. Return (Linux exit code, stdout bytes, stderr bytes) in this instance."""
         if not isinstance(path,str) or not path.startswith('/') or not isinstance(cwd,str) or not cwd.startswith('/') or isinstance(args,(str,bytes)) or type(timeout) is not int or not 0<timeout<=120:raise ValueError('absolute guest paths, argument vector and timeout 1..120 required')
         args=list(args)
         if len(args)>64 or any(not isinstance(s,str) or '\0' in s for s in [path,cwd,*args]) or not isinstance(stdin,bytes) or len(stdin)>49152:raise ValueError('invalid argument vector or binary stdin')
-        r=self.call('guest_run',{'path':path,'args':args,'cwd':cwd,'stdinBase64':base64.b64encode(stdin).decode('ascii'),'timeout':timeout},timeout+5,cancel)
+        if abi not in ('native','amd64','i386'):raise ValueError('unknown guest ABI')
+        options={} if abi=='native' else {'abi':abi}
+        r=self.call('guest_run',{'path':path,'args':args,'cwd':cwd,'stdinBase64':base64.b64encode(stdin).decode('ascii'),'timeout':timeout,**options},timeout+5,cancel)
         return r['exit'],base64.b64decode(r['stdoutBase64'],validate=True),base64.b64decode(r['stderrBase64'],validate=True)
 
     def create_file(self,path,data):

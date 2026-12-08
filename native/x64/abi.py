@@ -16,15 +16,22 @@ def sub(f,*pairs,prepared=False):
     put(f,s)
 sub('arch/wasm/Makefile',('UTS_MACHINE := aarch64','UTS_MACHINE := x86_64'),prepared=True)
 sub('arch/wasm/include/asm/processor.h',('<< 48','<< 47'))
+sub('arch/wasm/include/asm/processor.h',('struct thread_struct {','struct thread_struct {\n\tunsigned int chrix_simd_fault; /* synchronous SIMD signal frame */'),prepared=True)
 sub('arch/wasm/include/asm/elf.h',('EM_AARCH64','EM_X86_64'),('("aarch64")','("x86_64")'),('(kw_elf_hwcap)','(0UL)'))
 sub('arch/wasm/include/asm/syscall.h',('AUDIT_ARCH_AARCH64','AUDIT_ARCH_X86_64'))
 sub('arch/wasm/kernel/process.c',('regs->user.pc = pc;','regs->user.nzcv = 0x202; regs->user.fpcr = 0x1f80; regs->user.v[16][0] = 0x37f; regs->user.pc = pc;'))
 sub('arch/wasm/kernel/traps.c',('do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);','do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);'), # x64 #GP
-    ('ev = kw_run(cpu, &regs->user);','regs->user._pad = 0x58465032; /* XFP2: tagged x87 #MF, #AC and #SS */\n\t\tev = kw_run(cpu, &regs->user);'),
+    ('ev = kw_run(cpu, &regs->user);','regs->user._pad = 0x58465033; /* XFP3: tagged x87 #MF, #AC, #SS, SIMD #XM */\n\t\tev = kw_run(cpu, &regs->user);'),
     ('case KW_EV_ILLEGAL:\n', '''case KW_EV_ILLEGAL:
 			if (cpu->ev.insn == 0x5844363444450000ULL) { do_user_trap(regs, SIGFPE, FPE_INTDIV, regs->user.pc); break; }
 			if (cpu->ev.insn == 0x5844363441440011ULL) { do_user_trap(regs, SIGBUS, BUS_ADRALN, 0); break; }
 			if (cpu->ev.insn == 0x584436344144000cULL) { do_user_trap(regs, SIGBUS, SI_KERNEL, 0); break; }
+			if ((cpu->ev.insn & ~63ULL) == 0x58443634584d0000ULL && (cpu->ev.insn & 63)) {
+				unsigned e = cpu->ev.insn & 63;
+				current->thread.chrix_simd_fault = 1;
+				do_user_trap(regs, SIGFPE, e & 1 ? FPE_FLTINV : e & 4 ? FPE_FLTDIV : e & 8 ? FPE_FLTOVF : e & 18 ? FPE_FLTUND : FPE_FLTRES, regs->user.pc);
+				current->thread.chrix_simd_fault = 0; break;
+			}
 			if ((cpu->ev.insn & ~63ULL) == 0x584436344d460000ULL && (cpu->ev.insn & 63)) {
 				/* Linux x86 fpu__exception_code order, including denormals -> underflow. */
 				unsigned e = cpu->ev.insn & 63;
@@ -51,6 +58,57 @@ calls.update({72:'chrix_fcntl',90:'chmod',264:'renameat',268:'fchmodat',332:'sta
 # target. vfork must block the parent until exec/exit; it is not a synonym for fork.
 sub('arch/wasm/include/asm/unistd.h',('#define __ARCH_WANT_SYS_CLONE\n','#define __ARCH_WANT_SYS_CLONE\n#define __ARCH_WANT_SYS_FORK\n#define __ARCH_WANT_SYS_VFORK\n'))
 calls.update({57:'fork',58:'vfork'})
+# Linux LP64 package transactions: lock the guest database and preserve file
+# metadata in the guest VFS. Never pretend acquisition succeeded or unpack on
+# the host. get/set xattrs contain only names, byte buffers and scalar sizes.
+calls.update({18:'pwrite64',19:'readv',73:'flock',75:'fdatasync',76:'truncate',77:'ftruncate',81:'fchdir',
+              86:'link',88:'symlink',91:'fchmod',92:'chown',93:'fchown',94:'lchown',137:'statfs',138:'fstatfs',
+              188:'setxattr',189:'lsetxattr',190:'fsetxattr',191:'getxattr',192:'lgetxattr',193:'fgetxattr',
+              194:'listxattr',195:'llistxattr',196:'flistxattr',228:'clock_gettime',260:'fchownat',265:'linkat',
+              266:'symlinkat',269:'faccessat',280:'utimensat',316:'renameat2',318:'getrandom',439:'faccessat2'})
+calls.update({165:'mount',166:'umount'}) # guest VFS only; no Windows path, drive or device grant
+# A real Alpine package transaction waits for hook stdout and child exit using
+# poll; BusyBox/musl use clock_nanosleep for timeouts. Map real Linux waits, not
+# immediate timeout/success results. FDs, futex words and signal sets are guest data.
+calls.update({7:'poll',23:'select',35:'nanosleep',96:'gettimeofday',100:'times',202:'futex',
+              229:'clock_getres',230:'clock_nanosleep',270:'pselect6',271:'ppoll'})
+# Linux x86_64 LP64, not the asm-generic syscall numbers. The network calls
+# reach the guest Linux socket stack only: no host handle or broker grant.
+calls.update({16:'ioctl',25:'mremap',26:'msync',27:'mincore',28:'madvise',36:'getitimer',37:'alarm',38:'setitimer',
+ 41:'socket',42:'connect',43:'accept',44:'sendto',45:'recvfrom',46:'sendmsg',47:'recvmsg',48:'shutdown',49:'bind',
+ 50:'listen',51:'getsockname',52:'getpeername',53:'socketpair',54:'setsockopt',55:'getsockopt',
+ 97:'getrlimit',98:'getrusage',99:'sysinfo',105:'setuid',106:'setgid',109:'setpgid',111:'chrix_getpgrp',112:'setsid',
+ 113:'setreuid',114:'setregid',115:'getgroups',116:'setgroups',117:'setresuid',118:'getresuid',119:'setresgid',120:'getresgid',
+ 121:'getpgid',124:'getsid',127:'rt_sigpending',128:'rt_sigtimedwait',130:'rt_sigsuspend',140:'getpriority',141:'setpriority',
+ 142:'sched_setparam',143:'sched_getparam',144:'sched_setscheduler',145:'sched_getscheduler',157:'prctl',160:'setrlimit',161:'chroot',
+ 162:'sync',200:'tkill',201:'time',203:'sched_setaffinity',204:'sched_getaffinity',221:'fadvise64',234:'tgkill',
+ 247:'waitid',272:'unshare',274:'get_robust_list',283:'timerfd_create',286:'timerfd_settime',287:'timerfd_gettime',
+ 288:'accept4',289:'signalfd4',290:'eventfd2',291:'epoll_create1',302:'prlimit64',306:'syncfs',319:'memfd_create',
+ 324:'membarrier',326:'copy_file_range',334:'rseq',435:'clone3',436:'close_range',437:'openat2',452:'fchmodat2'})
+# x86 epoll_event is packed (12 bytes, not the 16-byte asm-generic LP64 ABI).
+# Keep event buffers and implementation inside eventpoll.c; never rewrite user pointers.
+ep='fs/eventpoll.c';es=orig(ep)
+if 'EP_PRIVATE_BITS' not in es:raise ValueError('unexpected eventpoll implementation')
+# This kernel image serves only x86_64 user tasks. Use Linux's own x86 layout
+# selection, both for copy_{to,from}_user and the epoll io_uring helpers.
+sub('include/uapi/linux/eventpoll.h',('#ifdef __x86_64__','#if defined(__x86_64__) || defined(CONFIG_WASM)'))
+calls.update({213:'epoll_create',232:'epoll_wait',233:'epoll_ctl',281:'epoll_pwait',441:'epoll_pwait2'})
+# systemd and normal file watchers. fsopen/fsconfig operate only on guest
+# objects and still pass through Linux's credential checks, as does mount(2).
+calls.update({91:'fchmod',122:'setfsuid',123:'setfsgid',125:'capget',126:'capset',149:'mlock',150:'munlock',
+ 170:'sethostname',171:'setdomainname',221:'fadvise64',252:'ioprio_get',253:'inotify_init',254:'inotify_add_watch',
+ 255:'inotify_rm_watch',294:'inotify_init1',307:'sendmmsg',299:'recvmmsg',428:'open_tree',429:'move_mount',
+ 430:'fsopen',431:'fsconfig',432:'fsmount',433:'fspick',442:'mount_setattr',434:'pidfd_open',424:'pidfd_send_signal',
+ 446:'landlock_restrict_self',332:'statx',309:'getcpu',187:'readahead',306:'syncfs'})
+calls.update({40:'sendfile',85:'creat',103:'syslog',133:'mknod',135:'personality',146:'sched_get_priority_max',
+ 147:'sched_get_priority_min',148:'sched_rr_get_interval',153:'vhangup',155:'pivot_root',159:'adjtimex',
+ 164:'settimeofday',197:'removexattr',198:'lremovexattr',199:'fremovexattr',227:'clock_settime',250:'keyctl',
+ 251:'ioprio_set',259:'mknodat',275:'splice',276:'tee',277:'sync_file_range',278:'vmsplice',284:'eventfd',
+ 285:'fallocate',293:'chrix_pipe2',295:'preadv',296:'pwritev',305:'clock_adjtime',310:'process_vm_readv',
+ 311:'process_vm_writev',322:'execveat',327:'preadv2',328:'pwritev2',438:'pidfd_getfd',462:'mseal',
+ 300:'fanotify_init',301:'fanotify_mark',303:'name_to_handle_at',304:'open_by_handle_at',308:'setns',312:'kcmp',
+ 314:'sched_setattr',315:'sched_getattr',317:'seccomp',321:'bpf',325:'mlock2',444:'landlock_create_ruleset',
+ 445:'landlock_add_rule',457:'statmount',458:'listmount'})
 # Keep the normal Linux file lookup, LSM checks and fd table operations. Only
 # admit commands whose argument/result ABI we actually translate; not struct flock.
 f='fs/fcntl.c';s=orig(f);anchor='SYSCALL_DEFINE3(fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)';end='\n#if BITS_PER_LONG == 32'
@@ -60,7 +118,10 @@ put(f,s[:i]+impl+'\n'+anchor+'''{ return chrix_native_fcntl(fd,cmd,arg); }
 SYSCALL_DEFINE3(chrix_fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg){
  const unsigned long xmask=040000|0100000|0200000|0400000;
  switch(cmd){
- case F_GETFD:case F_SETFD:case F_DUPFD:case F_DUPFD_CLOEXEC:return chrix_native_fcntl(fd,cmd,arg);
+ case F_GETFD:case F_SETFD:case F_DUPFD:case F_DUPFD_CLOEXEC:case F_GET_SEALS:case F_ADD_SEALS:case F_GETPIPE_SZ:case F_SETPIPE_SZ:return chrix_native_fcntl(fd,cmd,arg);
+ case F_GETLK:case F_SETLK:case F_SETLKW:case F_OFD_GETLK:case F_OFD_SETLK:case F_OFD_SETLKW:
+    static_assert(sizeof(struct flock)==32 && offsetof(struct flock,l_start)==8 && offsetof(struct flock,l_len)==16 && offsetof(struct flock,l_pid)==24);
+    return chrix_native_fcntl(fd,cmd,arg);
  case F_GETFL:{long f=chrix_native_fcntl(fd,cmd,arg);if(f<0)return f;
     return (f & ~(O_DIRECT|O_LARGEFILE|O_DIRECTORY|O_NOFOLLOW)) | ((f&O_DIRECT)?040000:0) |
            ((f&O_LARGEFILE)?0100000:0) | ((f&O_DIRECTORY)?0200000:0) | ((f&O_NOFOLLOW)?0400000:0);}
@@ -93,13 +154,27 @@ f='arch/wasm/kernel/sys.c';put(f,orig(f)+'''
 #include <linux/fs.h>
 #include <linux/kdev_t.h>
 #include <linux/stat.h>
+#include <asm/statfs.h>
+#include <linux/time_types.h>
+#include <linux/timex.h>
+#include <linux/poll.h>
+#include <linux/eventpoll.h>
+#include <linux/resource.h>
+#include <linux/socket.h>
 #include <linux/user_namespace.h>
 #include <linux/uio.h>
 #include <linux/futex.h>
 #include <asm/ptrace.h>
 static_assert(sizeof(struct iovec)==16 && offsetof(struct iovec,iov_len)==8);
+static_assert(sizeof(struct statfs)==120 && offsetof(struct statfs,f_fsid)==56 && offsetof(struct statfs,f_flags)==80);
+static_assert(sizeof(struct __kernel_timespec)==16 && offsetof(struct __kernel_timespec,tv_nsec)==8);
+static_assert(sizeof(struct pollfd)==8 && offsetof(struct pollfd,events)==4 && offsetof(struct pollfd,revents)==6);
+static_assert(sizeof(struct epoll_event)==12 && offsetof(struct epoll_event,data)==4);
+static_assert(sizeof(struct rlimit64)==16 && sizeof(struct user_msghdr)==56 && offsetof(struct user_msghdr,msg_flags)==48);
 static_assert(sizeof(struct robust_list_head)==24 && offsetof(struct robust_list_head,futex_offset)==8 && offsetof(struct robust_list_head,list_op_pending)==16);
 static_assert(sizeof(struct statx)==256 && offsetof(struct statx,stx_size)==40 && offsetof(struct statx,stx_mtime)==112);
+static_assert(sizeof(struct __kernel_timex)==208 && offsetof(struct __kernel_timex,status)==40 && offsetof(struct __kernel_timex,time)==72 && offsetof(struct __kernel_timex,tai)==160);
+SYSCALL_DEFINE0(chrix_getpgrp){return task_pgrp_vnr(current);}
 /* arch/wasm uses AArch64 fcntl bit assignments; translate the four differing bits. */
 static long chrix_do_open(int dfd, const char __user *path, int flags, umode_t mode)
 {

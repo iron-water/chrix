@@ -29,7 +29,7 @@ PAIRINGS={'unkernel':('chrix-arm64','unkernel-arm64'), 'wsl2':('chrix-amd64','ws
 def save(path,obj):path.write_text(json.dumps(obj,indent=2)+'\n',encoding='utf8')
 
 
-def trial(backend,cmd,env,path):
+def trial(backend,cmd,env,path,amd64_mode='interp'):
     stamps=[];error=None
     with path.open('xb') as f, subprocess.Popen(cmd,cwd=path.parent,env=env,stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW) as p:
@@ -48,7 +48,8 @@ def trial(backend,cmd,env,path):
     if backend.startswith(('chrix','previous-')):
         devices=re.findall(rb'^\[devices\] (.+)$',raw,re.M);v=json.loads(devices[0]) if len(devices)==1 else {}
         arm=backend.endswith('-arm64')
-        ok=ok and v.get('rc')==0 and v.get('machine')==(183 if arm else 62) and v.get('mode')==('jit' if arm else 'interp') and (not arm or v.get('compiled',0)>0) and [x['Id'] for x in v.get('devices',[])]==[3,19] and all(x['Rejects']==0 for x in v['devices']) and re.search(rb'^\[broker\] appContainer=true capabilities=0 jobLimit=1 .* exit=0\s*$',raw,re.M) is not None
+        want_mode='jit' if arm else amd64_mode
+        ok=ok and v.get('rc')==0 and v.get('machine')==(183 if arm else 62) and v.get('mode')==want_mode and (want_mode!='jit' or v.get('compiled',0)>0) and [x['Id'] for x in v.get('devices',[])]==[3,19] and all(x['Rejects']==0 for x in v['devices']) and re.search(rb'^\[broker\] appContainer=true capabilities=0 jobLimit=1 .* exit=0\s*$',raw,re.M) is not None
     if backend=='unkernel-arm64':ok=ok and b'[host] kernel exited: halt (code 0)' in raw
     row={'backend':backend,'exit':code,'markers':marks,'valid':ok,'error':error,'log':path.name,'logSha256':gs.sha(path)}
     if ok:
@@ -86,10 +87,10 @@ def main(a):
     opts='console=hvc0 rdinit=/init';commands={};envs={}
     report={'classification':'development; same ELF per reference; not startup/memory or whole-product acceptance','pairs':a.pairs,
             'host':{'windowsBuild':sys.getwindowsversion().build,'logicalProcessors':os.cpu_count(),'exclusive':False},
-            'inputSha256':a.input_pin,'bundleSha256':a.bundle_pin,'targets':m['targets'],'references':{},'rows':[]}
+            'inputSha256':a.input_pin,'bundleSha256':a.bundle_pin,'amd64Mode':a.amd64_mode,'targets':m['targets'],'references':{},'rows':[]}
     for ref in a.reference:
         left,right=PAIRINGS[ref];isa=left.split('-')[1];cpio=root/isa/'initrd.cpio'
-        commands[left]=[bundle/'chrix.exe','boot',cpio,m['targets'][isa]['initrd.cpio'],opts,'256','jit' if isa=='arm64' else 'interp','--arch',isa,'--offline','--timeout','60']
+        commands[left]=[bundle/'chrix.exe','boot',cpio,m['targets'][isa]['initrd.cpio'],opts,'256','jit' if isa=='arm64' else a.amd64_mode,'--arch',isa,'--offline','--timeout','60']
         if ref=='wsl2':
             wsl=shutil.which('wsl');gs.need(wsl and a.distro,'provide an existing running WSL2 distro')
             def capture(*args):return subprocess.check_output([wsl,*args],env=env,timeout=20)
@@ -118,7 +119,7 @@ def main(a):
         for ref in order if n%2==0 else reversed(order):
             names=PAIRINGS[ref];names=names if (n+order.index(ref))%2==0 else names[::-1]
             for backend in names:
-                try:row=trial(backend,commands[backend],envs.get(backend,env),d/f'{n:02d}-{backend}.log')
+                try:row=trial(backend,commands[backend],envs.get(backend,env),d/f'{n:02d}-{backend}.log',a.amd64_mode)
                 except (OSError,ValueError,subprocess.SubprocessError) as exc:row={'backend':backend,'valid':False,'error':str(exc)}
                 row['round']=n;report['rows'].append(row);save(d/'report.json',report);print(n,backend,row['valid'],row.get('ms',''),flush=True)
         if any(not r['valid'] for r in report['rows']):break  # retain the full failing round; do not silently retry
@@ -131,6 +132,6 @@ def main(a):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--reference',choices=tuple(PAIRINGS),nargs='+',required=True);p.add_argument('--bundle',type=Path,required=True);p.add_argument('--bundle-pin',type=gs.inventory_pin,required=True);p.add_argument('--inputs',type=Path,required=True);p.add_argument('--input-pin',type=gs.inventory_pin,required=True);p.add_argument('--archive',type=Path);p.add_argument('--distro');p.add_argument('--previous-bundle',type=Path);p.add_argument('--previous-pin',type=gs.inventory_pin);p.add_argument('--pairs',type=int,choices=range(1,51),default=10);p.add_argument('--out-parent',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--reference',choices=tuple(PAIRINGS),nargs='+',required=True);p.add_argument('--bundle',type=Path,required=True);p.add_argument('--bundle-pin',type=gs.inventory_pin,required=True);p.add_argument('--inputs',type=Path,required=True);p.add_argument('--input-pin',type=gs.inventory_pin,required=True);p.add_argument('--archive',type=Path);p.add_argument('--distro');p.add_argument('--previous-bundle',type=Path);p.add_argument('--previous-pin',type=gs.inventory_pin);p.add_argument('--amd64-mode',choices=('interp','jit'),default='interp');p.add_argument('--pairs',type=int,choices=range(1,51),default=10);p.add_argument('--out-parent',type=Path);a=p.parse_args()
     if len(set(a.reference))!=len(a.reference):p.error('duplicate reference')
     sys.exit(main(a))

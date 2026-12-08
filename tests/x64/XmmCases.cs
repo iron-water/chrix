@@ -6,11 +6,11 @@ using Chrix.X64;
 
 internal static class XmmCases
 {
-    internal static void Run(string path)
+    internal static void Run(string path,bool host=false)
     {
         const int page=4096, code=0x4000, data=0x6000, vectors=288;
         const ulong count=450;
-        byte[] ram=new byte[9*page];var cpu=new Cpu(new Physical(ram));ulong epoch=0;
+        byte[] ram=new byte[9*page];var cpu=new Cpu(new Physical(ram));if(host&&!cpu.EnableHostMath())throw new InvalidDataException("missing host math");ulong epoch=0;
         void Pte(int frame,int slot,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(frame*page+8*slot),value);
         void Map(int va,int frame,uint perm){Pte(4,va,((ulong)frame<<10)|perm);cpu.M.Context(page,++epoch);}
         for(int i=1;i<4;i++)Pte(i,0,((ulong)(i+1)<<10)|1);
@@ -29,6 +29,7 @@ internal static class XmmCases
             var s=line.Split(' ');var ins=Convert.FromHexString(s[0]);int offset=int.Parse(s[1]),prot=int.Parse(s[2]);
             string fault=s[3],label=$"{s[0]} offset={offset} {fault}";encodings.Add(s[0]);faults.Add(fault);
             int pc=n==0?0x4ffe:code;new Random(n+712).NextBytes(cpu.Packet);Set(256,(uint)pc);Set(264,Convert.ToUInt32(s[4],16));
+            if(host)BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),0x58465033);
             Set(120,(uint)(data+offset));Set(152,(uint)(data+offset+16)); // RSI, R10 as in the native fixture
             Convert.FromHexString(s[6]).CopyTo(cpu.Packet,vectors);ins.CopyTo(ram,5*page+pc-code);
             Convert.FromHexString(s[8]).CopyTo(ram,7*page+offset);

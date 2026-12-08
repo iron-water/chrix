@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Compiled after a small, frozen prefix of the G0 Windows handle/ACL helpers. One non-elevated
 // broker per temporary worker. No global policy, loopback exemption or persistent profile is changed.
-struct Session {PSID sid=nullptr;H job,child;
-    ~Session(){job.close();if(child.v)WaitForSingleObject(child.v,10000);if(sid)FreeSid(sid);}};
+struct Session {PSID sid=nullptr;H job,child;HDESK desk=nullptr;
+    ~Session(){job.close();if(child.v)WaitForSingleObject(child.v,10000);if(desk)CloseDesktop(desk);if(sid)FreeSid(sid);}};
 extern "C" __declspec(dllexport) void *chrix_launch_owned(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp){
     auto s=std::make_unique<Session>();try{
         if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<128||ram>1536||(machine!=62&&machine!=183))return nullptr;
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"broker token");auto elevation=info(token.v,TokenElevation);check(!((TOKEN_ELEVATION*)elevation.data())->TokenIsElevated,"start broker as ordinary user");
         const auto app=stage_path(*id);check(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(profile_name(*id).c_str(),&s->sid)),"worker SID");
+        auto user=info(token.v,TokenUser);std::wstring dspec=L"D:P(A;;GA;;;SY)(A;;GA;;;"+sidtext(((TOKEN_USER*)user.data())->User.Sid)+L")(A;;0x00020083;;;"+sidtext(s->sid)+L")";
+        PSECURITY_DESCRIPTOR dsd=nullptr;check(!!ConvertStringSecurityDescriptorToSecurityDescriptorW(dspec.c_str(),SDDL_REVISION_1,&dsd,nullptr),"worker desktop SDDL");
+        SECURITY_ATTRIBUTES dsa={sizeof(dsa),dsd,FALSE};std::wstring dname=profile_name(*id);
+        s->desk=CreateDesktopW(dname.c_str(),nullptr,nullptr,0,GENERIC_ALL,&dsa);DWORD derr=GetLastError();LocalFree(dsd);SetLastError(derr);check(s->desk!=nullptr,"worker desktop");
         H outer;check(!!DuplicateHandle(guardian,(HANDLE)ownerJob,GetCurrentProcess(),&outer.v,JOB_OBJECT_QUERY|JOB_OBJECT_ASSIGN_PROCESS,FALSE,0),"lifetime job");
         s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;lim.ProcessMemoryLimit=((SIZE_T)ram+768)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
-        STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;HANDLE handles[]={in,out,req,rsp};
+        STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.lpDesktop=dname.data();si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;HANDLE handles[]={in,out,req,rsp};
         SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,3,0,&size);Attr attr;attr.v=(LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(),0,size);check(attr.v&&InitializeProcThreadAttributeList(attr.v,3,0,&size),"startup attributes");si.lpAttributeList=attr.v;
         HANDLE jobs[]={outer.v,s->job.v};SECURITY_CAPABILITIES caps={};caps.AppContainerSid=s->sid;check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps,sizeof(caps),nullptr,nullptr),"capabilities");check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,sizeof(handles),nullptr,nullptr),"pipe allowlist");check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobs,sizeof(jobs),nullptr,nullptr),"jobs at creation");
         std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}env.push_back(0);

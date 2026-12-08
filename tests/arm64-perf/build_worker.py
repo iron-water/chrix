@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[2]
 def build(a):
     rev=subprocess.check_output(['git','rev-parse','--verify',a.base+'^{commit}'],cwd=ROOT,text=True).strip();d=ROOT/'.work/arm64-perf'/('worker-'+uuid.uuid4().hex[:10]);d.mkdir(parents=True)
     src=d/'src';rt=d/'runtime';feed=d/'offline-feed';feed.mkdir();archive=d/'src.zip'
-    subprocess.run(['git','archive','--format=zip','--output='+str(archive),rev,'native/g3/managed','native/g2/managed','native/g2/generated/Semantics.g.cs','native/x64/Engine.cs'],cwd=ROOT,check=True)
+    subprocess.run(['git','archive','--format=zip','--output='+str(archive),rev,'native/g3/managed','native/g2/managed','native/g2/generated/Semantics.g.cs','native/x64'],cwd=ROOT,check=True)
     with zipfile.ZipFile(archive) as z:z.extractall(src)
     overlays={}
     for name in a.overlay:

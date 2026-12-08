@@ -1,5 +1,9 @@
 # Local JavaScript SDK
 
+There are two execution paths. `Runtime` below connects to the Windows PE worker. [`PortableMachine`](portable.mjs) explicitly boots the local Chrix Wasm kernel in Node (tested with Node 26.14.0). It can cold boot Alpine/Debian, use 1/2/4 vCPUs, run programs, open a bounded guest-loopback HTTP endpoint and checkpoint/resume in a new **OS process**. See the [static-asset builder](../browser/README.md), then use `node tools/chrix-portable.mjs run work --assets DIR --pin HASH --home NEW_HOME --cpus 4 --distro debian -- /usr/bin/dpkg-query -W dpkg`. No local Windows broker, installed Linux or remote server is needed on that execution path. The backends do not share disk or checkpoint formats.
+
+Exchange ordinary files between the backends instead: `chrix-portable.mjs upload NAME [same options] -- HOST_FILE /root/new-file` or `download NAME [same options] -- /root/file NEW_HOST_FILE`. A transfer refuses existing destinations and is followed by guest shutdown. Host download publication uses a hard link within the chosen directory; a filesystem that cannot safely publish without replacement is refused, not overwritten. Uploads do not implicitly grant execution permission: use guest `chmod +x` only for an executable you trust.
+
 `chrix.mjs` uses built-in Node modules only. Use Node 22+ on Windows x64 and a matching prepared Chrix runtime; no npm install, network grant, WSL or external daemon is required on the execution path. This is a **Node adapter on Windows**, not an implementation of browser-local execution.
 
 ```js

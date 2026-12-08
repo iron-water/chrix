@@ -105,6 +105,12 @@ def verify(root):
         if (manifest['Version'] != 1 or Path(name).name != name or 'assets/' + name not in files
                 or files['assets/' + name] != manifest[key + 'Sha']):
             raise ValueError(f'bad asset name or digest: {key}')
+    if any(k.startswith('assets/amd64/') for k in files):
+        m=json.loads((root/'assets/amd64/manifest.json').read_bytes())
+        if m.get('Version')!=1 or m.get('Architecture')!='amd64' or m.get('ForeignAbis'):raise ValueError('invalid native amd64 manifest')
+        for k in ASSETS:
+            n=m[k]
+            if Path(n).name!=n or files.get('assets/amd64/'+n)!=m[k+'Sha']:raise ValueError('bad amd64 '+k)
     components = json.loads((root / 'notices/components.json').read_bytes())
     if not components['networkModules'] or not all(
             dep['rootNotices'] and all(n.startswith('notices/go/') and n in files for n in dep['rootNotices'])
@@ -168,6 +174,21 @@ def assemble(args):
     check_kernels(inputs)  # reject mismatched prepared inputs before publishing or creating output
     licenses, build, deps = network_inputs(inputs, cache)
     sources.update(licenses)
+    sources.update({'notices/amd64-arithmetic.txt': ROOT/'native/x64/host-math.md',
+                    'notices/iced-LICENSE.txt': ROOT/'native/x64/ICED-LICENSE.txt'})
+    if args.amd64_assets:
+        p=args.amd64_assets.resolve(strict=True)
+        if not args.amd64_pin or hashlib.sha256(p.read_bytes()).hexdigest()!=args.amd64_pin:raise ValueError('wrong amd64 asset manifest pin')
+        m=json.loads(p.read_bytes())
+        if m.get('Version')!=1 or m.get('Architecture')!='amd64' or m.get('ForeignAbis'):raise ValueError('native amd64 assets required')
+        sources['assets/amd64/manifest.json']=p
+        for k in ASSETS:
+            n=m[k]
+            if Path(n).name!=n or n in ('','manifest.json'):raise ValueError('unsafe built-in amd64 asset name')
+            f=(p.parent/n).resolve(strict=True)
+            with f.open('rb') as src:
+                if f.parent!=p.parent or hashlib.file_digest(src,'sha256').hexdigest()!=m[k+'Sha']:raise ValueError('mismatched amd64 '+k)
+            sources['assets/amd64/'+n]=f
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.chrix-bundle-', dir=dest.parent) as tmp:
@@ -213,6 +234,7 @@ def main():
     build.add_argument('--nuget-packages', type=Path, required=True, help='prepared local win-x64 NuGet package cache')
     build.add_argument('--go-cache', type=Path, required=True, help='populated Go module cache (go env GOMODCACHE)')
     build.add_argument('--runtime-version', default='10.0.13')
+    build.add_argument('--amd64-assets',type=Path,help='optional independently pinned native Ubuntu amd64 manifest to include alongside ARM64');build.add_argument('--amd64-pin')
     sub.add_parser('verify', help='verify required files and SHA-256 inventory').add_argument('directory', type=Path)
     args = ap.parse_args()
     try:

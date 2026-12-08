@@ -4,8 +4,14 @@
 struct kw_event_wire {uint32_t kind,access;uint64_t address,word;};
 struct kw_public {uint64_t base,pgd;const volatile uint32_t *irq;uint64_t budget,icount;struct kw_event_wire ev;};
 struct g2_packet {uint32_t version,size;uint64_t pgd,serial,budget,count,features,pend,base,first,end,zero,deadline_qpc;struct kw_event_wire ev;uint8_t regs[800];};
-static struct g2_packet box;static struct kw_public *kcpu;static uint8_t *kregs;static void *parked;
-static uintptr_t zero_pa;static int completed;static const volatile int64_t *next_timer_ns;
+/* Thread-local, NOT Fiber-local: the ordinary managed caller stack and all Linux
+ * Fibers belonging to this vCPU intentionally rendezvous through the same packet.
+ * A different Windows thread must never see its parked stack or register packet. */
+static __declspec(thread) struct g2_packet box;
+static __declspec(thread) struct kw_public *kcpu;
+static __declspec(thread) uint8_t *kregs;
+static __declspec(thread) void *parked;
+static uintptr_t zero_pa;static __declspec(thread) int completed;static const volatile int64_t *next_timer_ns;
 __declspec(dllexport) unsigned g2_version(void){return 1;}
 static void g2_yield(struct kw_public *cpu,uint8_t *regs,uint64_t serial,uint64_t isa){
     if(tid!=GetCurrentThreadId()||parked||GetCurrentFiber()==caller)fatal("invalid CPU handoff");

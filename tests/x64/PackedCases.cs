@@ -6,9 +6,9 @@ using Chrix.X64;
 
 internal static class PackedCases
 {
-    internal static void Run(string path,string bank){
+    internal static void Run(string path,string bank,bool host=false){
         const int page=4096,pc=0x4000,data=0x6000;
-        byte[] ram=new byte[9*page];var cpu=new Cpu(new Physical(ram));ulong serial=1;
+        byte[] ram=new byte[9*page];var cpu=new Cpu(new Physical(ram));if(host&&!cpu.EnableHostMath())throw new InvalidDataException("missing host math");ulong serial=1;
         void Pte(int frame,int i,ulong v)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(frame*page+i*8),v);
         void Map(int i,int f,uint perm){Pte(4,i,((ulong)f<<10)|perm);cpu.M.Context(page,++serial);}
         for(int i=1;i<4;i++)Pte(i,0,((ulong)(i+1)<<10)|1);Map(4,5,0x59);Map(6,7,0xd7);
@@ -24,7 +24,7 @@ internal static class PackedCases
             int offset=int.Parse(f[2]),prot=int.Parse(f[3]),fault=int.Parse(f[4]),si=int.Parse(f[5]);faults.Add(fault);
             var before=Convert.FromHexString(f[9]);var after=Convert.FromHexString(f[10]);
             new Random(rows+191).NextBytes(cpu.Packet);ImportFx(cpu.Packet,before);Put(cpu.Packet,256,pc);BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(264),Convert.ToUInt32(f[6],16));
-            BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),0x58465032); // new kernel's XFP2 handoff
+            BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),host?0x58465033u:0x58465032u);
             ulong target=fault is 5 or 6?1UL<<60:(uint)(data+offset);bool fs=f[0]=="using_fs",gs=f[0]=="using_gsbp";
             Put(cpu.Packet,280,fs?0x2000UL:0);Put(cpu.Packet,216,gs?0x1000UL:0);target-=fs?0x2000UL:gs?0x1000UL:0;
             Put(cpu.Packet,136,target|(ins[0]==0x67?0x1234567800000000UL:0));Put(cpu.Packet,112,target);Put(cpu.Packet,176,target);
@@ -53,14 +53,14 @@ internal static class PackedCases
         }
         var (targetRows,targetForms)=bank switch{"mmx"=>(1333,161),"sse2i"=>(976,122),"x87env"=>(95,7),_=>throw new ArgumentException()};
         Need(rows==targetRows&&forms.Count==targetForms&&(bank=="sse2i"||mfCodes.SetEquals([3,4,5,6,7])),"incomplete "+bank+" vectors");
-        if(bank=="mmx"){
+        if(bank=="mmx"&&!host){
             Need(faults.SetEquals([0,1,2,3,4,5,6]),"MMX fault coverage");
             // Previously released kernels cannot translate #MF. Never advertise a larger
             // profile on such a packet, even when scheduled immediately after a new packet.
             new byte[]{0x0f,0xa2}.CopyTo(ram,5*page);
-            foreach(var marker in new uint[]{0x58465032,0,0x58465031}){
+            foreach(var marker in new uint[]{0x58465032,0x58465033,0,0x58465031}){
                 Put(cpu.Packet,0,1);Put(cpu.Packet,256,pc);BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),marker);
-                Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&BinaryPrimitives.ReadUInt64LittleEndian(cpu.Packet.AsSpan(88))==(marker==0x58465032?0x01808110UL:0x01008110UL),"CPUID pairing");
+                Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Budget&&BinaryPrimitives.ReadUInt64LittleEndian(cpu.Packet.AsSpan(88))==(marker is 0x58465032 or 0x58465033?0x01808110UL:0x01008110UL),"CPUID pairing");
             }
         }
         Console.WriteLine($"PASS {rows} native {bank} vectors ({forms.Count} encodings); oracle.{bank}.tsv sha256={Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)))}");

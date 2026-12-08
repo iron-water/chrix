@@ -4,8 +4,10 @@
  * turn completes before the same UP kernel Fiber resumes (no concurrent DMA into CPU caches).
  */
 struct g3_io_box {uint32_t version,size,slot,off,width,write,value,tag;uint64_t base,first,end;};
-static struct g3_io_box io_box;
-static void *io_fiber;static uint64_t io_answer;static uint32_t io_tag;
+static __declspec(thread) struct g3_io_box io_box;
+static __declspec(thread) void *io_fiber;
+static __declspec(thread) uint64_t io_answer;
+static __declspec(thread) uint32_t io_tag;
 static uint32_t machine;
 __declspec(dllexport) int g3_select_machine(uint32_t id){if(machine||(id!=62&&id!=183))return 0;machine=id;return 1;}
 static uint64_t g3_access(uint32_t slot,uint32_t off,uint32_t width,uint32_t wr,uint32_t val){

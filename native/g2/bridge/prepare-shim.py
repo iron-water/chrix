@@ -6,6 +6,10 @@ def sub(a,b):
     if s.count(a)!=1:raise ValueError('G1 source changed: '+a)
     s=s.replace(a,b)
 sub('#include "kernel/host.h"','#include "host.h"');sub('int chrix_boot(','int g2_boot(')
+# G1 remains the historical UP control. In the shipping shim the ownership of
+# the caller and the scheduler's task Fibers follows the native vCPU thread.
+for declaration in ('fiber *tasks,*retire;', 'void *caller;', 'int reason;', 'DWORD tid;', 'unsigned long long switches;'):
+    sub('static '+declaration,'static __declspec(thread) '+declaration)
 at='__declspec(dllexport) int g2_boot('
 sub(at,(root/'native/g2/bridge/shim-extra.c').read_text()+'\n'+at)
 sub('memcpy(cmdline,args,strlen(args)+1);','if(!bind_cpu(img,d))return load_error("bad managed CPU manifest");\n    memcpy(cmdline,args,strlen(args)+1);')

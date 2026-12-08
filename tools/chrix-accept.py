@@ -7,7 +7,7 @@ def need(ok,why):
 def inputs():
     inp=[BIN/'chrix.exe',BIN/'chrix.dll',BIN/'chrix-job.dll',BIN/'virtio.cpio',*[BIN/'worker'/s for s in ['Chrix.Worker.exe','Chrix.Worker.dll','Chrix.Worker.runtimeconfig.json','chrix-kernel.dll','chrix-device-shim.dll','chrix-net.exe','build-inputs.txt','kernel.config']],*[IM/s for s in ['ubuntu.squashfs','blank-overlay.ext4']]];return {p.relative_to(ROOT).as_posix():SHA(p) for p in inp}
 def recipe():
-    h=hashlib.sha256();files=[*(ROOT/'native/g3').rglob('*'),ROOT/'native/x64/Engine.cs',*(ROOT/'product').glob('*'),Path(__file__).resolve(),*(ROOT/'tools'/s for s in ('chrix-kernel.sh','chrix-guest.sh','chrix-build.ps1','chrix-initramfs.py'))];
+    h=hashlib.sha256();files=[*(ROOT/'native/g3').rglob('*'),*(ROOT/'native/x64').glob('Engine*.cs'),*(ROOT/'product').glob('*'),Path(__file__).resolve(),*(ROOT/'tools'/s for s in ('chrix-kernel.sh','chrix-guest.sh','chrix-build.ps1','chrix-initramfs.py'))];
     for p in sorted(set(files)):
         if p.is_file() and not {'obj','bin','__pycache__'}.intersection(p.parts):h.update(p.relative_to(ROOT).as_posix().encode()+b'\0'+p.read_bytes().replace(b'\r\n',b'\n')+b'\0')
     return h.hexdigest()

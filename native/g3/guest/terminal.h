@@ -20,6 +20,9 @@ static int pty_size(int fd,const unsigned char *b,size_t n){
 }
 static int pty_open_session(const char *path,const unsigned char *b,size_t n,int *used,int sock){
     if(strcmp(path,"/bin/bash"))return EACCES;
+    /* Minimal distributions may ship only a POSIX shell. The request still
+     * selects the fixed guest default, never an arbitrary substituted program. */
+    const char *shell=path;if(access(path,X_OK)<0&&errno==ENOENT)shell="/bin/sh";
     struct terminal *t=NULL;for(int i=0;i<PTY_SLOTS;i++)if(!ptys[i].active){t=&ptys[i];break;}if(!t)return EBUSY;
     if(getrandom(t->id,16,0)!=16)return EIO;int master=posix_openpt(O_RDWR|O_NOCTTY|O_CLOEXEC|O_NONBLOCK);if(master<0)return errno;
     char name[96];int e=pty_size(master,b,n);if(!e&&(grantpt(master)||unlockpt(master)))e=errno;if(!e)e=ptsname_r(master,name,sizeof(name));
@@ -29,7 +32,7 @@ static int pty_open_session(const char *path,const unsigned char *b,size_t n,int
         for(int i=0;i<3;i++)if(dup2(slave,i)<0)_exit(125);if(slave>2)close(slave);
         for(int s=1;s<NSIG;s++)if(s!=SIGKILL&&s!=SIGSTOP)signal(s,SIG_DFL);
         if(setenv("TERM","xterm-256color",1)||setenv("HOME","/root",1)||chdir("/root"))_exit(125);
-        execl(path,"bash","-i",(char *)0);_exit(errno==ENOENT?127:126);}
+        execl(shell,shell+5,"-i",(char *)0);_exit(errno==ENOENT?127:126);}
     close(slave);t->fd=master;t->child=pid;t->expiry=clockms()+60000;t->active=1;memcpy(result,t->id,16);memset(result+16,0,8);*used=24;return 0;
 }
 static int pty_op(unsigned op,const char *path,const unsigned char *data,size_t len,int *used,int sock){
