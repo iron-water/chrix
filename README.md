@@ -4,7 +4,9 @@
 
 Chrix runs a Linux kernel inside a regular Windows x64 process. The kernel is compiled to native x64 code; a separate C# engine executes Linux user programs. System calls go to the Linux kernel, not to a Windows compatibility layer. This execution path does not start WSL or a virtual machine.
 
-The **ARM64** engine can boot Ubuntu 26.04 with systemd. The **x86-64** guest engine is experimental: it can run a subset of static ELF programs, not a general-purpose amd64 distribution. Both guest architectures target the same Windows x64 host. Use trusted workloads only; process isolation is not a security certification.
+Development priority is the **full capability set of the pinned unkernel release**. WSL2 is a separate Windows development and performance reference. Android-specific kernel and APK work comes **after** the general Linux, execution, device and platform gaps, not ahead of them.
+
+The **ARM64** engine boots Ubuntu 26.04 with systemd and runs normal distribution programs. The **x86-64** engine runs selected static programs and unmodified Ubuntu klibc utilities, including their shell and shared ELF interpreter. It does **not** yet boot a general-purpose amd64 glibc distribution. Both architectures target Windows x64. Use trusted workloads only; process isolation is not a security certification.
 
 ## Try it with a prepared runtime
 
@@ -26,7 +28,9 @@ On the Ubuntu image the first command returns `/usr/lib/systemd/systemd`. The re
 
 ## What works in the development build
 
-- The [local Python SDK](sdk/python/) can create an offline instance, execute or cancel a command, transfer binary files and read committed data after restarting the guest.
+- [Run Linux applications](tests/linux-apps/): `chrix shell demo` opens a real guest PTY; `chrix run demo -- /usr/bin/sort ...` passes literal arguments, stdin, stdout, stderr and the exit status. `upload`/`download` move multi-frame files without replacing existing files. The optional local X11 viewer displays pixels from stock Linux X clients and delivers input without a host X server.
+
+- The [Python](sdk/python/) and [Node.js](sdk/js/) SDKs can create a restricted offline instance, execute or cancel a program, transfer binary files and read committed data after restarting the guest. Attaching a session does not give it ownership of the broker. These are Windows adapters, not browser-local execution.
 - [ARM64 container tests](tests/oci/) run the guest's own `runc`, `containerd` and Docker Engine 29.1.3. An offline image runs as PID 1 and exits 37 before and after a daemon restart. Separate guest runs confirmed `overlay2` and named-volume persistence; the optional container kernel enforced process, CPU and memory limits. An explicit Windows loopback port reached a container through Docker and stopped accepting connections after revocation. This is not a Docker Desktop, Internet NAT or VPN compatibility claim.
 - The single-vCPU kernel can park tasks, flush its writable block backend and continue the same processes. This is **not** a cross-process hot restore. The [amd64 loader tests](tests/x64/XMM.md) cover signal state, alignment and mapping the distribution's libc; the pinned dynamic program still cannot run to completion.
 - [Same-workload comparison](tests/parity/) runs one Linux ELF per ISA pair: AMD64 against WSL2, and ARM64 against the pinned unkernel release. The goal is **99% functional coverage of each reference separately**, with competitive performance. The current catalog is provisional: the two measured workflows do not establish an overall percentage. Android is a downstream target, not a dependency of the Windows runtime.
