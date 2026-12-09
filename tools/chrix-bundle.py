@@ -20,7 +20,8 @@ RECORDS = tuple(f'notices/{arch}/{file}' for arch in ('worker', 'x64')
 RUNTIME_NOTICES = ('LICENSE.TXT', 'THIRD-PARTY-NOTICES.TXT')
 PUBLISH = {'chrix.exe': 'product/Chrix.csproj',
            'worker/Chrix.Worker.exe': 'native/g3/managed/Chrix.Worker.csproj'}
-REQUIRED = {*NATIVE, *RECORDS, *PUBLISH, 'COPYING', 'notices/upstream.txt', 'notices/go.sum',
+SDK_FILES = ('sdk/js/chrix.mjs', 'sdk/js/README.md', 'sdk/python/chrix.py', 'sdk/python/README.md')
+REQUIRED = {*NATIVE, *RECORDS, *PUBLISH, *SDK_FILES, 'COPYING', 'notices/upstream.txt', 'notices/go.sum',
             'notices/managed-arm64.txt', 'worker/self-contained-v1', 'assets/manifest.json',
             'notices/network-build.txt', 'notices/components.json',
             *(f'notices/dotnet/{f}' for f in RUNTIME_NOTICES)}
@@ -33,7 +34,9 @@ def save(path, data):
 def inventory(root):
     result = {}
     for file in sorted(root.rglob('*')):
-        if file.is_file() and file != root / 'inventory.json':
+        if (file.is_file()
+                and file not in (root / 'inventory.json', root / 'inventory.sha256')
+                and not (file.parent == root / 'sdk' / 'python' / '__pycache__' and file.suffix == '.pyc')):
             with file.open('rb') as src:
                 result[file.relative_to(root).as_posix()] = hashlib.file_digest(src, 'sha256').hexdigest()
     return result
@@ -91,9 +94,13 @@ def check_kernels(root):
 
 def verify(root):
     files = inventory(root)
-    recorded = json.loads((root / 'inventory.json').read_bytes())
+    inv_raw = (root / 'inventory.json').read_bytes()
+    recorded = json.loads(inv_raw)
     if not isinstance(recorded, dict):
         raise ValueError('invalid inventory')
+    sha_file = root / 'inventory.sha256'
+    if sha_file.is_file() and sha_file.read_text(encoding='ascii').strip() != hashlib.sha256(inv_raw).hexdigest():
+        raise ValueError('inventory.sha256 digest mismatch')
     bad = sorted(n for n in files.keys() | recorded.keys() | REQUIRED
                  if n not in files or files[n] != recorded.get(n))
     if bad:
@@ -165,7 +172,8 @@ def assemble(args):
     sources = {n: inputs / n for n in (*NATIVE, *RECORDS, 'notices/upstream.txt',
                                          *(f'assets/{v}' for v in ASSETS.values()))}
     sources.update({'COPYING': ROOT / 'COPYING', 'notices/managed-arm64.txt': ROOT / 'native/g2/NOTICE.md',
-                    'notices/go.sum': NET / 'go.sum', **{f'notices/dotnet/{n}': pack / n for n in RUNTIME_NOTICES}})
+                    'notices/go.sum': NET / 'go.sum', **{f'notices/dotnet/{n}': pack / n for n in RUNTIME_NOTICES},
+                    **{f: ROOT / f for f in SDK_FILES}})
     missing = [str(f) for f in (*sources.values(), pack_sha) if not f.is_file() or not f.stat().st_size]
     missing += [str(cache)] if not cache.is_dir() else []
     missing += [tool for tool in ('dotnet', 'go') if not shutil.which(tool)]
@@ -218,6 +226,8 @@ def assemble(args):
                 assets[key + 'Sha'] = hashlib.file_digest(f, 'sha256').hexdigest()
         save(stage / 'assets/manifest.json', assets)
         save(stage / 'inventory.json', inventory(stage))
+        inv_sha = hashlib.sha256((stage / 'inventory.json').read_bytes()).hexdigest()
+        (stage / 'inventory.sha256').write_text(inv_sha + '\n', encoding='ascii')
         count = verify(stage)
         stage.rename(dest)  # Windows rename refuses an existing destination.
         return count

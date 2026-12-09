@@ -25,7 +25,7 @@
     ["windows.process-interop", ["wsl2"], false, "Perform the documented cross-OS launch with explicit authority, arguments and exit semantics."],
     ["windows.editor", ["wsl2"], false, "Open a real remote Linux project in VS Code and save a change visible in the guest."],
     ["device.usb", ["wsl2"], false, "Attach a supported USB test peripheral using the platform's documented prerequisites, exchange data, then detach."],
-    ["embed.sdk", ["unkernel"], false, "Embed a local application session with create/execute/cancel/file/dispose semantics."],
+    ["embed.sdk", ["unkernel"], true, "Embed a local application session with create/execute/cancel/file/dispose semantics."],
     ["browser.desktop", ["unkernel"], false, "Operate a browser-local terminal, reopen it and read back committed bytes."],
     ["browser.mobile", ["unkernel"], false, "Complete the supported mobile browser workflow on a real device."],
     ["state.live-restore", ["unkernel"], false, "Restore live user processes and a pipe in a new instance, rejecting incompatible input."],

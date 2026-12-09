@@ -5,7 +5,7 @@ struct Session {PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     ~Session(){job.close();if(child.v)WaitForSingleObject(child.v,10000);if(desk)CloseDesktop(desk);if(sid)FreeSid(sid);}};
 extern "C" __declspec(dllexport) void *chrix_launch_owned(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp){
     auto s=std::make_unique<Session>();try{
-        if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<128||ram>1536||(machine!=62&&machine!=183))return nullptr;
+        if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<48||ram>1536||(machine!=62&&machine!=183))return nullptr;
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"broker token");auto elevation=info(token.v,TokenElevation);check(!((TOKEN_ELEVATION*)elevation.data())->TokenIsElevated,"start broker as ordinary user");
         const auto app=stage_path(*id);check(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(profile_name(*id).c_str(),&s->sid)),"worker SID");
         auto user=info(token.v,TokenUser);std::wstring dspec=L"D:P(A;;GA;;;SY)(A;;GA;;;"+sidtext(((TOKEN_USER*)user.data())->User.Sid)+L")(A;;0x00020083;;;"+sidtext(s->sid)+L")";

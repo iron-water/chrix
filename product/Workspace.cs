@@ -11,7 +11,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Chrix.Product;
 
 internal sealed record Assets(int Version,string Initrd,string InitrdSha,string Root,string RootSha,string Blank,string BlankSha,bool ForeignAbis=false,string Architecture="arm64");
-internal sealed record Instance(int Version,string Name,string Id,string Architecture,string RootSha,string Profile,string? Share,bool ShareWrite,bool Network,string[] Forwards);
+internal sealed record Instance(int Version,string Name,string Id,string Architecture,string RootSha,string Profile,string? Share,bool ShareWrite,bool Network,string[] Forwards,bool Lightweight=false,uint DefaultRam=0);
 internal sealed record Snapshot(int Version,string Kind,string Architecture,string RootSha,string UpperSha,long Bytes);
 internal static class Workspace
 {
@@ -32,22 +32,63 @@ internal static class Workspace
         if(expectedId!=null&&x.Id!=expectedId)throw new UnauthorizedAccessException("granted environment instance has changed");return x;}
     internal static string Pipe(Instance x)=>"chrix-"+x.Id;
     static FileStream Lock(string name){var d=ExistingDir(name);try{return new FileStream(Path.Combine(d,"lease"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}catch(IOException){throw new IOException("environment busy or locked");}}
-    internal static List<object> List(){List<object> result=[];if(!Directory.Exists(Home))return result;foreach(string d in Directory.EnumerateDirectories(Home)){var n=Path.GetFileName(d);if(n.StartsWith('.'))continue;try{var x=Get(n);bool idle=true;try{using var l=Lock(n);}catch(IOException){idle=false;}result.Add(new{x.Name,x.Architecture,x.Profile,x.Network,distribution=DistroImages.NameOf(x.RootSha),state=idle?"stopped":"running-or-locked"});}catch(Exception e)when(e is IOException or ArgumentException or JsonException){}}return result;}
+    internal static FileStream AcquireLease(string name)=>Lock(name);
+    internal static List<object> List(){List<object> result=[];if(!Directory.Exists(Home))return result;foreach(string d in Directory.EnumerateDirectories(Home)){var n=Path.GetFileName(d);if(n.StartsWith('.'))continue;try{var x=Get(n);bool idle=true;try{using var l=Lock(n);}catch(IOException){idle=false;}result.Add(new{x.Name,x.Architecture,x.Profile,x.Lightweight,defaultRam=x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u),x.Network,distribution=DistroImages.NameOf(x.RootSha),state=idle?"stopped":"running-or-locked"});}catch(Exception e)when(e is IOException or ArgumentException or JsonException){}}return result;}
     static string Stage(string final){Directory.CreateDirectory(Path.GetDirectoryName(final)!);if(Directory.Exists(final)||File.Exists(final))throw new IOException("destination already exists");string d=Path.Combine(Path.GetDirectoryName(final)!,".creating-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(d);return d;}
     static void RemoveStage(string d){foreach(string n in new[]{"overlay.ext4","environment.json","snapshot.json"}){string p=Path.Combine(d,n);if(File.Exists(p))File.Delete(p);}Directory.Delete(d,false);} // owned new staging files only
     static Instance New(string n,string root,string profile,string? share,bool write,string[] forwards){if(profile is not ("trusted" or "restricted"))throw new ArgumentException("unknown profile");if(profile=="restricted"&&(write||forwards.Length!=0))throw new ArgumentException("restricted profile cannot publish ports or write host shares");if(share!=null&&!Directory.Exists(share))throw new ArgumentException("missing share root");return new(1,Name(n),Guid.NewGuid().ToString("N"),"arm64",root,profile,share==null?null:Path.GetFullPath(share),write,profile=="trusted",forwards);}
     static string Populate(string n,Instance meta,Action<string> fill){string final=Dir(n),s=Stage(final);try{fill(Path.Combine(s,"overlay.ext4"));Write(Path.Combine(s,"environment.json"),meta);Directory.Move(s,final);}catch{RemoveStage(s);throw;}return final;}
     static Instance Offline(Instance x,bool off){if(off&&x.Forwards.Length!=0)throw new ArgumentException("offline cannot publish ports");foreach(string f in x.Forwards){var s=f.StartsWith("udp:",StringComparison.Ordinal)?f[4..]:f;var m=Regex.Match(s,@"^([0-9.]+):([0-9]{1,5})=([0-9]{1,5})$");if(!m.Success||!System.Net.IPAddress.TryParse(m.Groups[1].Value,out var ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork||ip.ToString()!=m.Groups[1].Value||!ushort.TryParse(m.Groups[2].Value,out var h)||h==0||!ushort.TryParse(m.Groups[3].Value,out var g)||g==0)throw new ArgumentException("invalid IPv4 port mapping");}return off?x with{Network=false}:x;}
-    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null){var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default")throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));return new{name=n,profile,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest)};}
-    internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline){using var lease=Lock(n);var old=Get(n);var meta=Offline(New(n,old.RootSha,profile,share,write,forwards),offline) with{Id=old.Id,Architecture=old.Architecture};var f=Path.Combine(Dir(n),"environment.json");string tmp=f+"."+Guid.NewGuid().ToString("N")+".part";try{Write(tmp,meta);File.Move(tmp,f,true);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{name=n,replacedGrants=true,meta.Profile,meta.Network};}
-    internal static object Fork(string source,string n){var x=Get(source);using var lease=Lock(source);var meta=New(n,x.RootSha,"restricted",null,false,[]) with{Architecture=x.Architecture};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(Path.Combine(Dir(source),"overlay.ext4"),d));return new{name=n,from=source,backend,grantsRebound=false};}
+    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0){
+        if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
+        if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
+        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u)};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));return new{name=n,profile=meta.Profile,lightweight=meta.Lightweight,defaultRam=meta.DefaultRam,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest)};}
+    internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline,bool? lightweight=null,uint defaultRam=0){
+        if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
+        if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
+        using var lease=Lock(n);var old=Get(n);var meta=Offline(New(n,old.RootSha,profile,share,write,forwards),offline) with{Id=old.Id,Architecture=old.Architecture,Lightweight=lightweight??old.Lightweight,DefaultRam=defaultRam!=0?defaultRam:old.DefaultRam};var f=Path.Combine(Dir(n),"environment.json");string tmp=f+"."+Guid.NewGuid().ToString("N")+".part";try{Write(tmp,meta);File.Move(tmp,f,true);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{name=n,replacedGrants=true,meta.Profile,meta.Lightweight,meta.DefaultRam,meta.Network};}
+    internal static object Fork(string source,string n){var x=Get(source);using var lease=Lock(source);var meta=New(n,x.RootSha,"restricted",null,false,[]) with{Architecture=x.Architecture,Lightweight=x.Lightweight,DefaultRam=x.DefaultRam};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(Path.Combine(Dir(source),"overlay.ext4"),d));return new{name=n,from=source,backend,grantsRebound=false};}
+    internal static object OverlayStatus(string n){
+        var x=Get(n);string dir=Dir(n);string upper=Path.Combine(dir,"overlay.ext4");
+        var archived=Directory.EnumerateFiles(dir,"overlay-discarded-*.ext4").Select(Path.GetFileName).OrderBy(s=>s).ToArray();
+        return new{environment=n,upperBytes=File.Exists(upper)?new FileInfo(upper).Length:0,archivedUppers=archived,lightweight=x.Lightweight};
+    }
+    internal static object DiscardOverlay(string n){
+        using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);
+        string dir=Dir(n),upper=Path.Combine(dir,"overlay.ext4");
+        string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");
+        string stamp=DateTime.UtcNow.ToString("yyyyMMddHHmmss")+"-"+Guid.NewGuid().ToString("N")[..6];
+        string archived=Path.Combine(dir,$"overlay-discarded-{stamp}.ext4");
+        string fresh=Path.Combine(dir,$".overlay-fresh-{stamp}.ext4");
+        string backend="";
+        try{backend=DiskCopy.Copy(blank,fresh);File.Move(upper,archived,false);File.Move(fresh,upper,false);}
+        catch{if(File.Exists(fresh))File.Delete(fresh);throw;}
+        return new{environment=n,discarded=true,archived=Path.GetFileName(archived),backend};
+    }
     internal static string GrantArgs(Instance x){var result=x.Network?" chrix.net=ipv4":"";if(x.Share!=null){string? volume=Path.GetPathRoot(x.Share);string slot=volume?.Length==3&&char.IsAsciiLetter(volume[0])?char.ToLowerInvariant(volume[0]).ToString():"host";result+=$" chrix.share={(x.ShareWrite?"rw":"ro")}:{slot}";}return result;}
-    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null){
+    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false){
         // Configure replaces grants under the same lease. Read once after acquiring it and keep it through shutdown.
         using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);var root=DistroImages.Resolve(x.RootSha,a);using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
-        try{if(x.Architecture!=a.Architecture||x.Architecture=="amd64"&&root.Erofs)throw new InvalidDataException("wrong runtime architecture");if(init!=null&&(x.Architecture!="amd64"||init is not ("chrix" or "systemd")))throw new ArgumentException("--init chrix|systemd requires native amd64 assets");
-            string boot=x.Architecture=="amd64"?"console=hvc0 rdinit=/init"+(init=="systemd"?" chrix.init=systemd systemd.unit=multi-user.target systemd.getty_auto=no":""):root.Erofs?"console=hvc0 rdinit=/chrix-erofs-init":"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no";
-            return Broker.Run(new(Program.Runtime,Asset(a,a.Initrd),a.InitrdSha,boot+(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+(!Console.IsInputRedirected?" chrix.tty=1":"")+GrantArgs(x),ram,mode,root.Path,x.RootSha,Path.Combine(Dir(n),"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);}finally{Console.CancelKeyPress-=end;}}
+        try{if(x.Architecture!=a.Architecture||x.Architecture=="amd64"&&root.Erofs&&!root.RangeBacked)throw new InvalidDataException("wrong runtime architecture");if(init!=null&&(x.Architecture!="amd64"||init is not ("chrix" or "systemd")))throw new ArgumentException("--init chrix|systemd requires native amd64 assets");
+            string envDir=Dir(n);
+            uint effectiveRam=ram!=0?ram:(x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u));
+            int RunSlot(BootSlotSelection sel){
+                uint slotRam=sel.RamOverride??effectiveRam;
+                string boot=x.Architecture=="amd64"?"console=hvc0 rdinit=/init"+(init=="systemd"&&!x.Lightweight&&!safeMode?" chrix.init=systemd systemd.unit=multi-user.target systemd.getty_auto=no":""):root.Erofs?"console=hvc0 rdinit=/chrix-erofs-init":"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no";
+                string extra=(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+(!Console.IsInputRedirected?" chrix.tty=1":"")+(safeMode?" chrix.safe=1":"")+(discardUpper?" chrix.overlay=discard":"")+(string.IsNullOrEmpty(sel.CmdlineExtra)?"":" "+sel.CmdlineExtra)+GrantArgs(x);
+                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
+            }
+            var selected=SlotManager.PrepareBoot(envDir,Asset(a,a.Initrd),a.InitrdSha);
+            int exitCode=RunSlot(selected);
+            if(selected.IsTrial&&exitCode!=0){
+                SlotManager.RecordTrialFailure(envDir,selected.Slot,exitCode);
+                if(autoRecover){
+                    var fallback=SlotManager.PrepareBoot(envDir,Asset(a,a.Initrd),a.InitrdSha);
+                    return RunSlot(fallback);
+                }
+            }
+            return exitCode;
+        }finally{Console.CancelKeyPress-=end;}}
     internal static Outcome Call(string n,Operation req,CancellationToken cancel=default,string? expectedId=null){var x=Get(n,expectedId);using var c=CancellationTokenSource.CreateLinkedTokenSource(cancel);c.CancelAfter(TimeSpan.FromSeconds(req.Timeout+12));return Control.Request(Pipe(x),req,c.Token).GetAwaiter().GetResult();}
     internal static int Stop(string n){_=Get(n);bool Idle(){try{using var l=Lock(n);return true;}catch(IOException){return false;}}if(Idle())return 0;var reply=Call(n,new("shutdown","poweroff"));if(reply.Exit!=0)return reply.Exit;long end=Environment.TickCount64+180000;while(!Idle()){if(Environment.TickCount64>=end)throw new TimeoutException("guest accepted poweroff but has not stopped");Thread.Sleep(200);}return 0;}
     static string SnapDir(string n,string label)=>Path.Combine(Dir(n),"snapshots",Name(label));

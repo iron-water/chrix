@@ -8,7 +8,9 @@ internal static class Mcp
     sealed record Grant(string Name,string Id); // A session retains an identity, not a cached set of launch grants.
     static object Tool(string name,string description,params string[] args){return new{name,description,inputSchema=new{type="object",properties=args.ToDictionary(k=>k,_=>(object)new{type="string"}),required=args,additionalProperties=false}};}
     static object ProgramTool()=>new{name="guest_run",description="Run an absolute Linux program with literal arguments and optional binary stdin, no shell. An optional amd64/i386 ABI selects the in-guest Linux-user kit, not the native G5 engine.",inputSchema=new{type="object",properties=new{environment=new{type="string"},path=new{type="string"},args=new{type="array",items=new{type="string"},maxItems=64},cwd=new{type="string"},abi=new{type="string",@enum=new[]{"native","amd64","i386"}},stdinBase64=new{type="string",maxLength=65536},timeout=new{type="integer",minimum=1,maximum=120}},required=new[]{"environment","path","args"},additionalProperties=false}};
-    static object[] Tools()=>[Tool("environments_list","List local Chrix environments."),Tool("guest_exec","Run a command in this running local Linux environment (trusted-user interface, bounded output).","environment","command"),ProgramTool(),GuestTerminal.Tool(),Tool("guest_read","Read one regular guest file, up to 64 KiB, as base64.","environment","path"),Tool("guest_create_file","Create a new guest file (no overwrite), up to 64 KiB of base64.","environment","path","base64"),Tool("checkpoint","Cold disk checkpoint of a stopped environment.","environment","label")];
+    static object FetchTool()=>new{name="guest_fetch",description="Send a bounded HTTP/1.1 request over vsock to the guest's own 127.0.0.1:<port> without host port mapping or redirects.",inputSchema=new{type="object",properties=new{environment=new{type="string"},port=new{type="integer",minimum=1,maximum=65535},path=new{type="string"},method=new{type="string",@enum=new[]{"GET","HEAD","POST","PUT","DELETE"}},bodyBase64=new{type="string",maxLength=44000},timeout=new{type="integer",minimum=1,maximum=30}},required=new[]{"environment","port","path"},additionalProperties=false}};
+    static object ShmTool()=>new{name="guest_shm",description="Operate on Broker-mediated controlled shared memory regions (list/create/stat/read/write/close) for this environment.",inputSchema=new{type="object",properties=new{environment=new{type="string"},op=new{type="string",@enum=new[]{"list","create","stat","read","write","close"}},name=new{type="string"},size=new{type="integer",minimum=1,maximum=4194304},offset=new{type="integer",minimum=0},length=new{type="integer",minimum=0,maximum=65536},writable=new{type="boolean"},dataBase64=new{type="string",maxLength=90000}},required=new[]{"environment","op"},additionalProperties=false}};
+    static object[] Tools()=>[Tool("environments_list","List local Chrix environments."),Tool("guest_exec","Run a command in this running local Linux environment (trusted-user interface, bounded output).","environment","command"),ProgramTool(),GuestTerminal.Tool(),FetchTool(),ShmTool(),Tool("guest_read","Read one regular guest file, up to 64 KiB, as base64.","environment","path"),Tool("guest_create_file","Create a new guest file (no overwrite), up to 64 KiB of base64.","environment","path","base64"),Tool("checkpoint","Cold disk checkpoint of a stopped environment.","environment","label")];
     static string Arg(JsonElement args,string key)=>args.GetProperty(key).GetString()??throw new InvalidDataException("missing "+key);
     static object Call(JsonElement p,Grant? scope,CancellationToken cancel){var name=Arg(p,"name");p.TryGetProperty("arguments",out var a);object val;bool bad=false;cancel.ThrowIfCancellationRequested();
         if(name=="environments_list")val=scope==null?Workspace.List():new[]{Workspace.Get(scope.Name,scope.Id).Name};else{
@@ -19,6 +21,25 @@ internal static class Mcp
                 string[] args=vector.EnumerateArray().Select(e=>e.GetString()??throw new ArgumentException("null argument")).ToArray();
                 var op=GuestProgram.ForAbi(a.TryGetProperty("abi",out _)?Arg(a,"abi"):"native",Arg(a,"path"),args,a.TryGetProperty("cwd",out _)?Arg(a,"cwd"):"/",a.TryGetProperty("stdinBase64",out _)?Convert.FromBase64String(Arg(a,"stdinBase64")):[],a.TryGetProperty("timeout",out var t)?t.GetInt32():120);
                 var rr=Workspace.Call(n,op,cancel,scope.Id);var streams=GuestProgram.Split(rr);bad=rr.Exit!=0;val=new{exit=rr.Exit,stdoutBase64=Convert.ToBase64String(streams.Out),stderrBase64=Convert.ToBase64String(streams.Err)};
+            }else if(name=="guest_fetch"){
+                int port=a.GetProperty("port").GetInt32();string path=Arg(a,"path");string method=a.TryGetProperty("method",out _)?Arg(a,"method"):"GET";
+                byte[] body=a.TryGetProperty("bodyBase64",out _)?Convert.FromBase64String(Arg(a,"bodyBase64")):[];
+                int timeout=a.TryGetProperty("timeout",out var tf)?tf.GetInt32():15;
+                var op=GuestHttp.BuildOperation(port,path,method,null,body,timeout);
+                var rr=Workspace.Call(n,op,cancel,scope.Id);
+                if(rr.Exit!=0){bad=true;val=new{exit=rr.Exit,error="guest loopback HTTP failed"};}
+                else val=GuestHttp.ParseResponse(Convert.FromBase64String(rr.Base64),method);
+            }else if(name=="guest_shm"){
+                var reqObj=new ShmStore.ShmRequest(
+                    Arg(a,"op"),
+                    a.TryGetProperty("name",out var sn)?sn.GetString():null,
+                    a.TryGetProperty("size",out var ss)?ss.GetInt32():0,
+                    a.TryGetProperty("offset",out var so)?so.GetInt32():0,
+                    a.TryGetProperty("length",out var sl)?sl.GetInt32():0,
+                    !a.TryGetProperty("writable",out var sw)||sw.GetBoolean(),
+                    a.TryGetProperty("dataBase64",out var sd)?sd.GetString():null);
+                var rr=Workspace.Call(n,new("shm","",Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(reqObj))),cancel,scope.Id);
+                bad=rr.Exit!=0;val=JsonSerializer.Deserialize<JsonElement>(Convert.FromBase64String(rr.Base64));
             }else if(name=="checkpoint")val=Workspace.Checkpoint(n,Arg(a,"label"),scope.Id);
             else{Operation op=name switch{"guest_exec"=>new("exec",Arg(a,"command"),Timeout:120),"guest_read"=>new("get",Arg(a,"path")),"guest_create_file"=>new("put",Arg(a,"path"),Arg(a,"base64")),_=>throw new ArgumentException("unknown tool")};var rr=Workspace.Call(n,op,cancel,scope.Id);bad=rr.Exit!=0;val=name=="guest_exec"?new{exit=rr.Exit,output=Encoding.UTF8.GetString(Convert.FromBase64String(rr.Base64))}:rr;}}
         return new{content=new[]{new{type="text",text=JsonSerializer.Serialize(val)}},isError=bad};}

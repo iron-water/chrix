@@ -24,13 +24,13 @@ internal static class Program
         if(a.Length==9&&a[0]=="--broker")return FromBroker(a);
         Console.Error.WriteLine("Start this worker through chrix; no direct disk, share or network mode.");return 2;
     }
-    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<128||mib>1536||a[2].Length>450||a[2].Any(c=>c<' '||c>'~'))return 2;
+    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||a[2].Any(c=>c<' '||c>'~'))return 2;
         string path=Path.Combine(AppContext.BaseDirectory,"boot.cpio");if(new FileInfo(path).Length>(long)mib<<19)return 2;byte[] b=File.ReadAllBytes(path);if(!Convert.ToHexString(SHA256.HashData(b)).Equals(a[1],StringComparison.OrdinalIgnoreCase))return 3;
         if(!uint.TryParse(a[6],out uint machine)||g3_select_machine(machine)!=1)return 252;using var client=new ResourceClient(a[7],a[8],session);var limits=client.Call(1);if(limits.Length!=24)return 252;long lo=BinaryPrimitives.ReadInt64LittleEndian(limits),hi=BinaryPrimitives.ReadInt64LittleEndian(limits.AsSpan(8));
         if(lo<0||hi<0||lo%512!=0||hi%512!=0)return 252;
         // Test one capability that is absent even in a trusted profile; the worker cannot supply a path or an arbitrary capability ID.
         bool denied=false;try{client.Call(0xfffe);}catch(IOException){denied=true;}if(!denied)return 252;
-        var devs=new Virtio?[]{new ConsoleDevice(Console.OpenStandardInput(),Console.OpenStandardOutput()),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9))};
+        var devs=new Virtio?[]{new ConsoleDevice(Console.OpenStandardInput(),Console.OpenStandardOutput()),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9))};
         ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,a[2],mib,a[4],new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null);
     }
     internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe){
