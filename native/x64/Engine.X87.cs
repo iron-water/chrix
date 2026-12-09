@@ -70,8 +70,8 @@ internal sealed partial class Cpu
         var z=RoundRatio(n,d,sc,neg,p,emin,emax,rc,out exc,out up);if(a.Exp==0&&a.Sig!=0||b.Exp==0&&b.Sig!=0)exc|=2;return z;
     }
     // An older kernel does not understand the distinct SIMD exception tag.
-    void SimdFlags(int raised){uint mx=GetMxcsr(),faults=(uint)raised&~(mx>>7)&63;if(faults!=0&&BinaryPrimitives.ReadUInt32LittleEndian(Packet.AsSpan(276))!=SimdTrapAbi)throw new Unsupported();PutMxcsr(mx|(uint)raised);if(faults!=0)throw new SimdFault(faults);}
-    void ScalarFp(byte op,bool single=false){byte spec=Next();var rm=Mod(spec);int dst=XmmSlot(Ext(spec));uint mx=GetMxcsr();int rc=(int)(mx>>13)&3,den=0;
+    void SimdFlags(int raised){uint mx=GetMxcsr(),faults=(uint)raised&~(mx>>7)&63;if(faults!=0&&trapAbi!=SimdTrapAbi)throw new Unsupported();PutMxcsr(mx|(uint)raised);if(faults!=0)throw new SimdFault(faults);}
+    void ScalarFp(byte op,bool single=false){EnsureVec(true);byte spec=Next();var rm=Mod(spec);int dst=XmmSlot(Ext(spec));uint mx=GetMxcsr();int rc=(int)(mx>>13)&3,den=0;
         int n=single?4:8,p=single?24:53,eb=single?8:11,bias=(1<<(eb-1))-1;ulong sign=1UL<<(n*8-1),frac=(1UL<<(p-1))-1,inf=(ulong)((1<<eb)-1)<<(p-1),quiet=1UL<<(p-2);
         ulong Source()=>rm.Reg<0?M.Read(segment+Addr(rm),n):Field(XmmSlot(rm.Reg));
         ulong ReadNumber(ulong x){x&=Mask(n);if((x&inf)==0&&(x&frac)!=0){if((mx&64)!=0)return x&sign;den|=2;}return x;}
@@ -84,7 +84,7 @@ internal sealed partial class Cpu
         if(op is 0x2c or 0x2d){double x=Value(ReadNumber(Source()));double y=(op==0x2c?3:rc) switch{0=>Math.Round(x,MidpointRounding.ToEven),1=>Math.Floor(x),2=>Math.Ceiling(x),_=>Math.Truncate(x)};double limit=Math.ScaleB(1.0,width*8-1);bool valid=double.IsFinite(y)&&y>=-limit&&y<limit;ulong v=valid?(ulong)(long)y:1UL<<(width*8-1);SimdFlags(den|(valid?(x==y?0:32):1));Set(new(Ext(spec),0),v);return;}
         if(op is 0x58 or 0x59 or 0x5c or 0x5e){var a=ExtFloat.Ieee(ReadNumber(Field(dst)),p,eb);var b=ExtFloat.Ieee(ReadNumber(Source()),p,eb);var f=Calculate(a,b,op switch{0x58=>0,0x59=>1,0x5c=>4,_=>6},p,1-bias,bias,rc,out int ex,out _,sse:true);ulong z=Narrow(f,p,eb,rc,out int extra,out _);if((mx&0x8000)!=0&&(z&inf)==0&&(z&frac)!=0){ex|=48;z&=sign;}SimdFlags(ex|extra|den);Write(z,single);return;}
         throw new Unsupported();}
-    void X87Data(byte op,byte spec){int k=spec>>3&7;bool reg=spec>=0xc0;WaitX87();
+    void X87Data(byte op,byte spec){EnsureVec(true);int k=spec>>3&7;bool reg=spec>=0xc0;WaitX87();
         if(reg){int i=spec&7;
             if(op is 0xd8 or 0xdc or 0xde && k is 0 or 1 or >=4 and <=7){int dst=op==0xd8?0:i,src=op==0xd8?i:0;if(!ReadSt(dst,out var a)||!ReadSt(src,out var b))return;
                 if(k>=4&&(op==0xd8?(k&1)!=0:(k&1)==0))(a,b)=(b,a);

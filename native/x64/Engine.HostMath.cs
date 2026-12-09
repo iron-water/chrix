@@ -32,7 +32,7 @@ internal sealed partial class Cpu
     internal bool EnableHostMath(){if(!OperatingSystem.IsWindows()||!Sse2.IsSupported||!X86Base.IsSupported)return false;
         try{var c=CatalogData.Value;if(g5_math_version()!=c.Cookie)return false;hostMath=c;return true;}catch(EntryPointNotFoundException){return false;}catch(DllNotFoundException){return false;}}
     internal bool UsingHostMath=>hostMath!=null;
-    bool PairedMath=>hostMath!=null&&BinaryPrimitives.ReadUInt32LittleEndian(Packet.AsSpan(276))==SimdTrapAbi;
+    bool PairedMath=>hostMath!=null&&trapAbi==SimdTrapAbi;
     internal ulong HostMathSteps;
 
     static uint U32(byte[] d,int o)=>BinaryPrimitives.ReadUInt32LittleEndian(d.AsSpan(o));
@@ -49,8 +49,8 @@ internal sealed partial class Cpu
             else{ulong v=M.Read(a+(uint)i,k);switch(k){case 8:BinaryPrimitives.WriteUInt64LittleEndian(s,v);break;case 4:BinaryPrimitives.WriteUInt32LittleEndian(s,(uint)v);break;case 2:BinaryPrimitives.WriteUInt16LittleEndian(s,(ushort)v);break;default:s[0]=(byte)v;break;}}i+=k;}}
     bool HostSimd(int prefix){ulong at=cur;int op=Next(),map=0;if(op is 0x38 or 0x3a){map=op==0x38?1:2;op=Next();}
         if(map==0&&op==0xae){byte spec=Next();if(prefix==0&&spec>=0xe8)return true;if(prefix==0&&(spec&0x38)==0x38&&spec<0xc0){var o=Mod(spec);_=MathAddress(o,1,false,0,0);return true;}cur=at;return false;}
-        if(map==0&&op==0x77&&prefix==0){WaitX87();Packet[FxEnv+4]=0;ZeroTop();return true;}
-        if(map==0&&op==0xf7&&prefix is 0 or 1){byte b=Next();if(b<192)throw new Unsupported();int n=prefix==0?8:16;var src=prefix==0?(Mm((b>>3)&7),0UL):ReadXmm(new(Ext(b),0));var mask=prefix==0?(Mm(b&7),0UL):ReadXmm(Mod(b));if(prefix==0)WaitX87();ulong a=segment+(addr32?(uint)r[7]:r[7]);
+        if(map==0&&op==0x77&&prefix==0){EnsureVec(true);WaitX87();Packet[FxEnv+4]=0;ZeroTop();return true;}
+        if(map==0&&op==0xf7&&prefix is 0 or 1){EnsureVec(true);byte b=Next();if(b<192)throw new Unsupported();int n=prefix==0?8:16;var src=prefix==0?(Mm((b>>3)&7),0UL):ReadXmm(new(Ext(b),0));var mask=prefix==0?(Mm(b&7),0UL):ReadXmm(Mod(b));if(prefix==0)WaitX87();ulong a=segment+(addr32?(uint)r[7]:r[7]);
             for(int i=0;i<n;i++)if(((i<8?mask.Item1:mask.Item2)>>(8*(i&7))&128)!=0)M.Translate(a+(uint)i,Access.Write);
             for(int i=0;i<n;i++)if(((i<8?mask.Item1:mask.Item2)>>(8*(i&7))&128)!=0)M.Write(a+(uint)i,1,(i<8?src.Item1:src.Item2)>>(8*(i&7)));if(prefix==0)FinishMmx(-1,0);return true;}
         // Only fetch ModR/M when an allowed form has this opcode. A two-byte
@@ -59,7 +59,7 @@ internal sealed partial class Cpu
         if(!hostMath!.Simd.ContainsKey(head|16)&&!hostMath.Simd.ContainsKey(head|17)&&!(map==0&&op is >=0x71 and <=0x73)){cur=at;return false;}
         byte specifier=Next();int mem=specifier<192?1:0;var table=hostMath.Simd;
         if(!table.TryGetValue(head|16|mem,out var f)&&!table.TryGetValue(head|(specifier>>3&7)<<1|mem,out f)){cur=at;return false;}if(f.Isa>hostMath.Isa)throw new Unsupported();
-        int reg=Ext(specifier);var rm=Mod(specifier);int index=f.Id+(f.Imm==0?0:Next());ulong a0=0;var s=vectorScratch;Array.Clear(s);
+        int reg=Ext(specifier);var rm=Mod(specifier);int index=f.Id+(f.Imm==0?0:Next());ulong a0=0;var s=vectorScratch;Array.Clear(s);EnsureVec(true);
         if(f.Mmx)WaitX87();if(mem!=0){bool wr=(f.Access&8)!=0;a0=MathAddress(rm,f.Size,wr,f.Align,f.Mmx?f.Size:0);if((f.Access&4)!=0)CopyMath(a0,s,112,f.Size,false);}
         void Input(int kind,int rr,int g,int v,int mm){if(kind==16)Packet.AsSpan(XmmSlot(rr),16).CopyTo(s.AsSpan(v));else if(kind==17)S64(s,mm,Mm(rr&7));else if(kind>0)S64(s,g,kind==1&&!hasRex&&rr is >=4 and <8?(r[rr-4]>>8)&255:r[rr]&Mask(kind));}
         void Output(int kind,int rr,int g,int v,int mm){if(kind==16)s.AsSpan(v,16).CopyTo(Packet.AsSpan(XmmSlot(rr)));else if(kind==17)FinishMmx(rr&7,U64(s,mm));else if(kind>0){width=kind;Set(new(rr,0),U64(s,g));}}
@@ -78,7 +78,7 @@ internal sealed partial class Cpu
         else{WaitX87();CopyMath(addr,s,0,n,false);BinaryPrimitives.WriteUInt16LittleEndian(Packet.AsSpan(FxEnv),(ushort)((Get16(0)&0x1f3f)|0x40));Fsw=Get16(small?2:4);int tag=Get16(small?4:8);Packet[FxEnv+4]=0;for(int i=0;i<8;i++)if((tag>>(i*2)&3)!=3)Packet[FxEnv+4]|=(byte)(1<<i);
             Put(FxEnv+8,small?Get16(6):U32(s,12));Put(FxEnv+16,small?Get16(10):U32(s,20));BinaryPrimitives.WriteUInt16LittleEndian(Packet.AsSpan(FxEnv+6),small? (ushort)0:(ushort)(Get16(18)&2047));
             if(stack)for(int i=0;i<8;i++)s.AsSpan(env+i*10,10).CopyTo(Packet.AsSpan(FxStack+i*16));}}
-    void HostX87(byte op,bool small){byte spec=Next();bool mem=spec<192;int group=spec>>3&7;var rm=Mod(spec);if(mem&&op is 0xd9 or 0xdd&&group is 4 or 6){X87Environment(op,group,rm,small);return;}
+    void HostX87(byte op,bool small){EnsureVec(true);byte spec=Next();bool mem=spec<192;int group=spec>>3&7;var rm=Mod(spec);if(mem&&op is 0xd9 or 0xdd&&group is 4 or 6){X87Environment(op,group,rm,small);return;}
         int key=(op<<8)|(mem?(spec&56)|7:spec);if(!hostMath!.X87.TryGetValue(key,out var f)||f.Isa>hostMath.Isa)throw new Unsupported();if(!f.NoWait)WaitX87();var s=fpuScratch;Array.Clear(s);Packet.AsSpan(FxEnv,24).CopyTo(s);Packet.AsSpan(FxStack,128).CopyTo(s.AsSpan(32));S32(s,640,flags);S64(s,648,r[0]);ulong addr=0;
         if(mem){addr=MathAddress(rm,f.Size,(f.Access&2)!=0,0,f.Size==10?2:f.Size);if((f.Access&1)!=0)CopyMath(addr,s,512,f.Size,false);}
         if(g5_math_x87(f.Id,s,s.Length)!=1)throw new InvalidDataException("mismatched x87 helper");int pending=(s[2]&~s[0]&63);if(mem&&(f.Access&2)!=0&&(f.NoWait||pending==0))CopyMath(addr,s,512,f.Size,true);
