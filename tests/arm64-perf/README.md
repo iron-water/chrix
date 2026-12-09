@@ -23,7 +23,7 @@ python tools/chrix-arm64-perf.py @a @c --work stages --pairs 1
 ```
 
 - 没有旧配对目录时，可用 `--base-initrd <冻结的 G1 g1.cpio>` 代替 `--reference`，并用 `--archive <unkernel.tgz>` 指定上游输入；新生成的两个 `pair.cpio` 必须与原始散列逐字节一致。默认参照为 `v0.3.0-261202-b033dc7`，使用本地 Node，先校验 tgz 和 WASM。已有独立核验过的解包副本也可显式传 `--release-tree <package> --tree-sha256 <摘要>`；树摘要覆盖相对路径及每个文件的 SHA-256，此时报告不宣称本次重新校验了压缩包。
-- `build_worker.py` 需要本地已有的 .NET 10 SDK 和与包匹配的 NuGet runtime packs，可加 `--feed <本地 nupkg 目录>`。不传 `--overlay` 即为同源重建的 A/A 对照。实际测量使用 **R1 的 CLI、shim 和内核**，候选只换 worker；摘要及覆盖文件写入 `build.json`。
+- `build_worker.py` 需要本地已有的 .NET 11 SDK 和与包匹配的 NuGet runtime packs，可加 `--feed <本地 nupkg 目录>`。不传 `--overlay` 即为同源重建的 A/A 对照。实际测量使用 **R1 的 CLI、shim 和内核**，候选只换 worker；摘要及覆盖文件写入 `build.json`。
 - `commands` 必须通过 100 次顺序外部 `/bin/busybox true` 的退出码检查；`hash` 每次都核对相同的 1,116,408 字节文件的 SHA-256，共四次。`stages` 是另一张诊断镜像，分开测 100 次 shell 内建、100 次有指定退出码的子 shell、100 次外部命令以及四次读取到 `/dev/null`（initramfs，不是块盘性能）。阶段不相加冒充原始考题。
 
 ### 口径与失败处理

@@ -5,7 +5,7 @@ python tests/cold-disk/run.py --bundle PATH_TO_READ_ONLY_BUNDLE
 # Independent runs: append --case limits or --case boot.
 ```
 
-The script builds **this checkout's CLI** with .NET 10; only the native runtime, job DLL and base assets come from the supplied bundle. It uses a fresh `CHRIX_HOME`. No archive, private log, guest disk or credential is installed or committed.
+The script builds **this checkout's CLI** with .NET 11; only the native runtime, job DLL and base assets come from the supplied bundle. It uses a fresh `CHRIX_HOME`. No archive, private log, guest disk or credential is installed or committed.
 
 ## Publication and resource policy
 

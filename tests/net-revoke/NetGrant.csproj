@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>chrix-net</AssemblyName><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>chrix-net</AssemblyName><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup><Compile Include="../../native/g3/managed/Virtio.cs;../../native/g3/managed/Models.cs;../../native/g3/managed/NineP.cs;../../native/g3/managed/Net.cs;../../native/g3/managed/Rpc.cs" Link="Devices/%(Filename)%(Extension)" /></ItemGroup>
 </Project>

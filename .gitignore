@@ -2,6 +2,7 @@
 /unkernel/
 /docs/
 /AGENTS.md
+/.dotnet/
 
 # Local caches, build outputs and installed dependencies (not acceptance records).
 __pycache__/

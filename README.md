@@ -38,7 +38,7 @@ On the Ubuntu image the first command returns `/usr/lib/systemd/systemd`. The re
 
 ## Build from source
 
-To compile and run the CLI help on Windows x64, install the .NET 10 SDK and run these commands from the repository root. No guest image is needed for this step:
+To compile and run the CLI help on Windows x64, install the .NET 11 SDK and run these commands from the repository root. No guest image is needed for this step:
 
 ```powershell
 dotnet build product/Chrix.csproj -c Release

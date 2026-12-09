@@ -38,7 +38,7 @@ Ubuntu 镜像会返回 `/usr/lib/systemd/systemd`。`restricted` 默认没有网
 
 ## 编译命令行工具
 
-在 Windows x64 上安装 .NET 10 SDK 后，从源码根目录运行：
+在 Windows x64 上安装 .NET 11 SDK 后，从源码根目录运行：
 
 ```powershell
 dotnet build product/Chrix.csproj -c Release

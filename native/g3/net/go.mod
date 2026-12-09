@@ -1,6 +1,6 @@
 module chrix.local/net
 
-go 1.26.0
+go 1.27.0
 
 require github.com/containers/gvisor-tap-vsock v0.9.1
 

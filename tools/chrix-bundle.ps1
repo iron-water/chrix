@@ -6,7 +6,7 @@ InputDir contains prepared native binaries, guest assets and upstream notices (t
 NugetPackages and GoCache are populated local package/module caches. No private docs checkout is used.
 #>
 param([string]$Out, [string]$InputDir, [string]$NugetPackages, [string]$GoCache,
-      [string]$RuntimeVersion = '10.0.13')
+      [string]$RuntimeVersion = '11.0.0')
 $ErrorActionPreference = 'Stop'
 if (!$Out) { $Out = Join-Path $PSScriptRoot '../.work/chrix-internal' }
 $options = @('assemble', $Out, '--runtime-version', $RuntimeVersion)

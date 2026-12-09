@@ -12,9 +12,9 @@ Push-Location -LiteralPath $out
 try{
     & python "$root/native/x64/emit-math.py" "$out/g5math.asm"; if($LASTEXITCODE){throw 'x64 operand catalog'}
     & ml64.exe /nologo /c /Fog5math.obj g5math.asm; if($LASTEXITCODE){throw 'fixed x64 arithmetic leaves'}
-    & cl.exe /nologo /std:c11 /W4 /WX /O2 /Zi /MT /guard:cf /LD g3shim.c g5math.obj bcrypt.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /EXPORT:g5_math_version /EXPORT:g5_math_vec /EXPORT:g5_math_x87 /OUT:chrix-device-shim.dll
+    & cl.exe /nologo /std:c17 /W4 /WX /O2 /Zi /MT /guard:cf /LD g3shim.c g5math.obj bcrypt.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /EXPORT:g5_math_version /EXPORT:g5_math_vec /EXPORT:g5_math_x87 /OUT:chrix-device-shim.dll
     if($LASTEXITCODE){throw 'shim build failed'}
-    & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++17 /guard:cf /LD chrix-launch.cpp userenv.lib advapi32.lib ole32.lib user32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:chrix-job.dll
+    & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD chrix-launch.cpp userenv.lib advapi32.lib ole32.lib user32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:chrix-job.dll
     if($LASTEXITCODE){throw 'isolated launcher build failed'}
     & dotnet build "$PSScriptRoot/managed/Chrix.Worker.csproj" -c Release --artifacts-path "$root/.work/product/obj/worker" -o $out --nologo
     if($LASTEXITCODE){throw 'managed device build failed'}

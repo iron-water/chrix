@@ -4,7 +4,7 @@
 
 修复按每次 RX 链总可写长度、剩余对端信用和剩余流数据分片。每包都有 vsock 头；4 字节应用长度前缀只写一次。文件与路径、操作元数据都属于这条流，不属于 vsock 头。`3776` 仅是测试向量，不是产品常量。连接重置抛弃本连接待发的数据，不重置整台设备。
 
-**内存队列（.NET 10）：** 用实际 `VQueue`、`Chain`、`VsockDevice` 测非等长、跨描述符和仅有头部空间的链，以及小信用、半关闭、断连复用和单流服务失败。检查 used 长度、数据、描述符尾哨兵和后续连接。
+**内存队列（.NET 11）：** 用实际 `VQueue`、`Chain`、`VsockDevice` 测非等长、跨描述符和仅有头部空间的链，以及小信用、半关闭、断连复用和单流服务失败。检查 used 长度、数据、描述符尾哨兵和后续连接。
 
 ```powershell
 dotnet run --project tests/vsock/Vsock.Tests.csproj -c Release --artifacts-path .work/vsock/unit-obj

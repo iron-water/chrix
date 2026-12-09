@@ -1,6 +1,6 @@
 # Offline development bundle inputs (Windows x64)
 
-The public CLI build/help only needs the .NET 10 SDK. `assemble` also needs Python 3.11+, Go, a populated Go module cache for `native/g3/net/go.mod` and a local NuGet cache with the win-x64 self-contained publish packs for the selected runtime (default `10.0.13`). It publishes the CLI and worker from the checkout. Supply a **read-only input tree**, not an output or a private docs directory:
+The public CLI build/help only needs the .NET 11 SDK. `assemble` also needs Python 3.11+, Go, a populated Go module cache for `native/g3/net/go.mod` and a local NuGet cache with the win-x64 self-contained publish packs for the selected runtime (default `11.0.0`). It publishes the CLI and worker from the checkout. Supply a **read-only input tree**, not an output or a private docs directory:
 
 ```text
 chrix-job.dll

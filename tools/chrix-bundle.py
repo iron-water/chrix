@@ -233,7 +233,7 @@ def main():
                             'see tests/public-build/inputs.md for the exact layout')
     build.add_argument('--nuget-packages', type=Path, required=True, help='prepared local win-x64 NuGet package cache')
     build.add_argument('--go-cache', type=Path, required=True, help='populated Go module cache (go env GOMODCACHE)')
-    build.add_argument('--runtime-version', default='10.0.13')
+    build.add_argument('--runtime-version', default='11.0.0')
     build.add_argument('--amd64-assets',type=Path,help='optional independently pinned native Ubuntu amd64 manifest to include alongside ARM64');build.add_argument('--amd64-pin')
     sub.add_parser('verify', help='verify required files and SHA-256 inventory').add_argument('directory', type=Path)
     args = ap.parse_args()

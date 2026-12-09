@@ -35,6 +35,6 @@
 python tests/ninep/guest.py --bundle .work/chrix-windows-x64
 ```
 
-- **协议（Windows x64 / .NET 10）**：用新建目录、junction 和硬链接作夹具；直接向产品 `NinePShare.Serve` 发送二进制报文。检查 tag、QID、errno、再枚举与旧文件 I/O。另在宿主将夹具根改名、用同名新目录替换：既有 fid、尚未 attach 的授权和重新协商的会话均不得访问它，只有新授权可读新见证文件。大小写断言跟随本次测试目录的实际行为，不改卷设置。
+- **协议（Windows x64 / .NET 11）**：用新建目录、junction 和硬链接作夹具；直接向产品 `NinePShare.Serve` 发送二进制报文。检查 tag、QID、errno、再枚举与旧文件 I/O。另在宿主将夹具根改名、用同名新目录替换：既有 fid、尚未 attach 的授权和重新协商的会话均不得访问它，只有新授权可读新见证文件。大小写断言跟随本次测试目录的实际行为，不改卷设置。
 - **整机（另需本地 VS 工具链、Python 3.11+ 和可信开发包）**：重建本 worktree 的 broker、worker 与 shim，只读取指定包的 arm64 内核、镜像及清单。`rw` / `ro` 各使用新的离线实例与新盘；从 Linux 验证挂载、`mkdir`、`ls` 和撤权后的新读取。RW 用客体 Python 缩短／扩展和写入文件，再创建临时文件、`fsync`、关闭，用 `os.replace` 保存、重新打开；对照 Windows 的文件字节及完整目录项。另验 Windows 保护目标拒绝、RO 上拒绝截断／改名、RW 撤权后不能保存。正常准入不足只有限等待，不放宽配额。
 - 每次的原始记录保存在 `.work/ninep/protocol-*` 或 `.work/ninep/guest-*`；成功的整机运行另有 `report.json`。这些是功能回归，不是独立安全审查，不放行不可信负载。
