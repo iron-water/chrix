@@ -32,7 +32,7 @@ internal sealed partial class Cpu
     internal bool EnableHostMath(){if(!OperatingSystem.IsWindows()||!Sse2.IsSupported||!X86Base.IsSupported)return false;
         try{var c=CatalogData.Value;if(g5_math_version()!=c.Cookie)return false;hostMath=c;return true;}catch(EntryPointNotFoundException){return false;}catch(DllNotFoundException){return false;}}
     internal bool UsingHostMath=>hostMath!=null;
-    bool PairedMath=>hostMath!=null&&trapAbi==SimdTrapAbi;
+    bool PairedMath=>hostMath!=null&&trapAbi is SimdTrapAbi or XsaveTrapAbi;
     internal ulong HostMathSteps;
 
     static uint U32(byte[] d,int o)=>BinaryPrimitives.ReadUInt32LittleEndian(d.AsSpan(o));

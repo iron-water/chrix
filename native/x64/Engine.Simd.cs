@@ -178,6 +178,7 @@ internal sealed partial class Cpu
     // 58: SHUFPS(imm)  59: SHUFPD(imm)
     [MethodImpl(MethodImplOptions.NoInlining)]
     int ExecSimdOp(int kind,int dst,int src,byte imm,ulong ea,bool isMem){
+        if(kind is >=60 and <=66)return ExecShaNi(kind,dst,src,imm,ea,isMem);
         EnsureXmm(false);
         if(kind is 37 or 38 or 39){
             var s=xmm[src];
@@ -383,6 +384,23 @@ internal sealed partial class Cpu
                 int st=ExecSimdOp(s2-0x54,rg,rm.Reg,0,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);
                 if(st==2){if(M.Misaligned){M.Misaligned=false;M.Faulted=false;throw new VectorAlignment(M.FaultVa,M.FaultAccess);}M.Faulted=false;throw new PageFault(M.FaultVa,M.FaultAccess);}
                 return true;
+            }
+            if(s2==0x38){
+                byte s3=Next();
+                if(s3 is >=0xc8 and <=0xcd){
+                    byte spec=Next();var rm=Mod(spec);int rg=Ext(spec);
+                    int st=ExecShaNi(60+(s3-0xc8),rg,rm.Reg,0,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);
+                    if(st==2){if(M.Misaligned){M.Misaligned=false;M.Faulted=false;throw new VectorAlignment(M.FaultVa,M.FaultAccess);}M.Faulted=false;throw new PageFault(M.FaultVa,M.FaultAccess);}
+                    return true;
+                }
+            }else if(s2==0x3a){
+                byte s3=Next();
+                if(s3==0xcc){
+                    byte spec=Next();var rm=Mod(spec);byte imm=Next();int rg=Ext(spec);
+                    int st=ExecShaNi(66,rg,rm.Reg,imm,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);
+                    if(st==2){if(M.Misaligned){M.Misaligned=false;M.Faulted=false;throw new VectorAlignment(M.FaultVa,M.FaultAccess);}M.Faulted=false;throw new PageFault(M.FaultVa,M.FaultAccess);}
+                    return true;
+                }
             }
         }else if(pfx==1){ // 66 0F ...
             if(s2 is 0x6f or 0x7f or 0x10 or 0x11 or 0x28 or 0x29){

@@ -195,7 +195,7 @@ internal sealed partial class Cpu
             if(targetPageOff<winLo||targetPageOff>=winHi)return -1;
             if(offToNode.TryGetValue(targetPageOff,out int existing))return existing;
             if(rawNodes.Count>=DiscoverNodes||totalOps>=DiscoverOps)return -1;
-            DecodeSlice(pageBuf,targetPageOff,4096-targetPageOff,PairedMath,out var cOps,out uint cFall,out ulong cTgt,out _,null);
+            DecodeSlice(pageBuf,targetPageOff,4096-targetPageOff,PairedMath||V3Active,V3Active,out var cOps,out uint cFall,out ulong cTgt,out _,null);
             if(cOps.Length==0||totalOps+cOps.Length>DiscoverOps||targetPageOff+(int)cFall>winHi)return -1;
             var nd=new RegionNode{Id=rawNodes.Count,PageOff=targetPageOff,RelOff=targetPageOff-rootOff,Ops=cOps,LocalFallDelta=cFall,LocalTargetDelta=cTgt};
             rawNodes.Add(nd);offToNode[targetPageOff]=nd.Id;totalOps+=cOps.Length;q.Enqueue(nd.Id);

@@ -335,6 +335,47 @@ internal sealed class Mmu
         }
         return TryWrite16Slow(va,v);
     }
+    // 32-byte AVX/AVX2 vector memory operations (zero-exception, split-page atomic write probe)
+    [MethodImpl(MethodImplOptions.NoInlining)]Vector256<byte> TryRead32Slow(ulong va){
+        var lo=TryRead16(va);if(Faulted)return default;
+        var hi=TryRead16(va+16);if(Faulted)return default;
+        return Vector256.Create(lo,hi);
+    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal Vector256<byte> TryRead32(ulong va){
+        if((va&4095)<=4064){
+            ulong key=(va>>12)|GenShift;int idx=(int)key&TlbMask;
+            if(ReadTag[idx]==key){
+                uint f=ReadFrame[idx];
+                if(f==RamZero)return Vector256<byte>.Zero;
+                int p=(int)(f+(uint)(va&4095));
+                return Vector256.Create(
+                    (ulong)Marshal.ReadInt64(RamOrigin,p),(ulong)Marshal.ReadInt64(RamOrigin,p+8),
+                    (ulong)Marshal.ReadInt64(RamOrigin,p+16),(ulong)Marshal.ReadInt64(RamOrigin,p+24)).AsByte();
+            }
+        }
+        return TryRead32Slow(va);
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]int TryWrite32Slow(ulong va,Vector256<byte> v){
+        if(!TryProbeWrite(va,32))return 2;
+        int st1=TryWrite16(va,v.GetLower());
+        int st2=TryWrite16(va+16,v.GetUpper());
+        return (st1|st2)!=0?1:0;
+    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]internal int TryWrite32(ulong va,Vector256<byte> v){
+        if((va&4095)<=4064){
+            ulong key=(va>>12)|WriteGenShift;int idx=(int)key&TlbMask;
+            if(WriteTag[idx]==key){
+                int p=(int)(WriteFrame[idx]+(uint)(va&4095));
+                var u=v.AsUInt64();
+                Marshal.WriteInt64(RamOrigin,p,(long)u.GetElement(0));
+                Marshal.WriteInt64(RamOrigin,p+8,(long)u.GetElement(1));
+                Marshal.WriteInt64(RamOrigin,p+16,(long)u.GetElement(2));
+                Marshal.WriteInt64(RamOrigin,p+24,(long)u.GetElement(3));
+                return 0;
+            }
+        }
+        return TryWrite32Slow(va,v);
+    }
     [MethodImpl(MethodImplOptions.NoInlining)]internal int SetMisaligned(ulong va,Access access){Misaligned=true;Faulted=true;FaultVa=va;FaultAccess=access;return 2;}
 
     // Throwing API kept for ARM64 G2 and x64 One() slow interpreter

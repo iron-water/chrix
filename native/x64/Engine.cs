@@ -321,16 +321,33 @@ internal sealed partial class Cpu(Physical ram)
     void DoubleShift(byte op){byte spec=Next();var dst=Mod(spec);int bits=width*8,count=((op&1)==0?Next():(byte)r[1])&(bits==64?63:31);ulong a=Get(dst),b=Get(new(Ext(spec),0));if(count==0){if(width==4&&dst.Reg>=0)r[dst.Reg]=(uint)a;return;}
         bool right=(op&8)!=0;UInt128 both=right?((UInt128)b<<bits)|a:((UInt128)a<<bits)|b;ulong result=(ulong)(right?both>>count:(both<<count)>>bits)&Mask(width);
         bool cf=((both>>(right?count-1:2*bits-count))&1)!=0;uint of=count==1&&((a^result)&(1UL<<(bits-1)))!=0?OF:0;Set(dst,result);flags=(flags&~(CF|PF|SF|ZF|(count==1?OF:0)))|ResultFlags(result)|(cf?CF:0)|of;}
-    void CpuId(){uint leaf=(uint)r[0];r[0]=r[1]=r[2]=r[3]=0;
-        if(PairedMath){var c=hostMath!;if(leaf==0){r[0]=1;r[3]=(uint)c.Vendor.B;r[2]=(uint)c.Vendor.D;r[1]=(uint)c.Vendor.C;}
-            else if(leaf==1){r[0]=(uint)c.Model.A;r[1]=(1U<<31)|(1U<<23)|(c.Isa>=1?1U:0)|(c.Isa>=2?1U<<9:0)|(c.Isa>=3?1U<<19:0)|(c.Isa>=4?1U<<20:0)|(Aes.IsSupported?1U<<25:0)|(Pclmulqdq.IsSupported?1U<<1:0);r[2]=(uint)c.Model.D&0x07808111U;}
+    void CpuId(){uint leaf=(uint)r[0],sub=(uint)r[1];r[0]=r[1]=r[2]=r[3]=0;
+        bool v3=V3Active;
+        if(PairedMath){var c=hostMath!;if(leaf==0){r[0]=v3?0x0du:7u;r[3]=(uint)c.Vendor.B;r[2]=(uint)c.Vendor.D;r[1]=(uint)c.Vendor.C;}
+            else if(leaf==1){r[0]=(uint)c.Model.A;
+                r[1]=(1U<<31)|(1U<<23)|(c.Isa>=1?1U:0)|(c.Isa>=2?1U<<9:0)|(c.Isa>=3?1U<<19:0)|(c.Isa>=4?1U<<20:0)|(Aes.IsSupported?1U<<25:0)|(Pclmulqdq.IsSupported?1U<<1:0)
+                    |(v3?(1U<<12)|(1U<<22)|(1U<<26)|(1U<<27)|(1U<<28)|(1U<<29):0);
+                r[2]=(uint)c.Model.D&0x07808111U;}
+            else if(leaf==7&&sub==0){r[3]=(1U<<29)|(v3?(1U<<3)|(1U<<5)|(1U<<8):0);}
+            else if(leaf==0x0d&&v3){
+                if(sub==0){r[0]=7;r[3]=832;r[1]=832;r[2]=0;}
+                else if(sub==1){r[0]=1;r[3]=832;r[1]=0;r[2]=0;}
+                else if(sub==2){r[0]=256;r[3]=576;r[1]=0;r[2]=0;}}
             else if(leaf==0x40000000){r[0]=0x40000000;r[3]=0x69726843;r[1]=0x72695678;r[2]=0x55504374;}
-            else if(leaf==0x80000000)r[0]=0x80000001;else if(leaf==0x80000001)r[2]=(1U<<29)|(1U<<11);return;}
-        // Synthetic UP CPU, not the host's CPUID. No optional AVX/XSAVE/IFUNC fast paths.
-        if(leaf==0){r[0]=1;r[3]=0x69726843;r[2]=0x72695678;r[1]=0x55504374;} // ChrixVirtCPU
-        else if(leaf==1){r[0]=0x600;r[2]=(1U<<4)|(1U<<8)|(1U<<15)|(1U<<24); // virtual TSC, CX8, CMOV, FXSR
-            if(trapAbi is MmxTrapAbi or SimdTrapAbi)r[2]|=1U<<23;} // paired #MF-capable kernel only
-        else if(leaf==0x80000000)r[0]=0x80000001;else if(leaf==0x80000001)r[2]=(1U<<29)|(1U<<11);}
+            else if(leaf==0x80000000)r[0]=0x80000001;else if(leaf==0x80000001){r[2]=(1U<<29)|(1U<<11);if(v3)r[1]|=1U<<5;}return;}
+        // Synthetic UP CPU, not the host's CPUID. Advertises XFP4/x86-64-v3 only when kernel ABI is XFP4 and host supports AVX2.
+        if(leaf==0){r[0]=v3?0x0du:trapAbi is SimdTrapAbi or XsaveTrapAbi?7u:1u;r[3]=0x69726843;r[2]=0x72695678;r[1]=0x55504374;} // ChrixVirtCPU
+        else if(leaf==1){r[0]=0x600;
+            if(v3)r[1]=(1U<<0)|(1U<<1)|(1U<<9)|(1U<<12)|(1U<<19)|(1U<<20)|(1U<<22)|(1U<<23)|(1U<<25)|(1U<<26)|(1U<<27)|(1U<<28)|(1U<<29)|(1U<<31);
+            r[2]=(1U<<4)|(1U<<8)|(1U<<15)|(1U<<24); // virtual TSC, CX8, CMOV, FXSR
+            if(trapAbi is MmxTrapAbi or SimdTrapAbi or XsaveTrapAbi)r[2]|=1U<<23; // paired #MF-capable kernel only
+            if(v3)r[2]|=(1U<<0)|(1U<<25)|(1U<<26);} // FPU, SSE, SSE2
+        else if(leaf==7&&sub==0&&trapAbi is SimdTrapAbi or XsaveTrapAbi){r[3]=(1U<<29)|(v3?(1U<<3)|(1U<<5)|(1U<<8):0);}
+        else if(leaf==0x0d&&v3){
+            if(sub==0){r[0]=7;r[3]=832;r[1]=832;r[2]=0;}
+            else if(sub==1){r[0]=1;r[3]=832;r[1]=0;r[2]=0;}
+            else if(sub==2){r[0]=256;r[3]=576;r[1]=0;r[2]=0;}}
+        else if(leaf==0x80000000)r[0]=0x80000001;else if(leaf==0x80000001){r[2]=(1U<<29)|(1U<<11);if(v3)r[1]|=1U<<5;}}
     void Shift(int k,Operand dst,int n){if(k is not (0 or 1 or 2 or 3 or 4 or 5 or 7))throw new Unsupported();ulong v=Get(dst);int bits=width*8;n&=bits==64?63:31;if(n==0){if(width==4&&dst.Reg>=0)r[dst.Reg]=(uint)v;return;}ulong sign=1UL<<(bits-1),mask=Mask(width),signed=(v&sign)!=0?v|~mask:v;
         if(k<=1){int c=n%bits;ulong zrot=c==0?v:(k==0?v<<c|v>>(bits-c):v>>c|v<<(bits-c))&mask;Set(dst,zrot);bool cf=(zrot&(k==0?1UL:sign))!=0;flags=(flags&~CF)|(cf?CF:0);if(n==1){bool of=(zrot&sign)!=0^(k==0?cf:(zrot&(sign>>1))!=0);flags=(flags&~OF)|(of?OF:0);}return;}
         if(k<=3){int c=bits<32?n%(bits+1):n;UInt128 ring=((UInt128)(flags&CF)<<bits)|v;UInt128 rot=c==0?ring:(k==2?(ring<<c)|(ring>>(bits+1-c)):(ring>>c)|(ring<<(bits+1-c)));ulong zrot=(ulong)rot&mask;Set(dst,zrot);
@@ -357,6 +374,7 @@ internal sealed partial class Cpu(Physical ram)
         // ELF TLS descriptors use the standard linker relaxation padding
         // 66 48 8d ... / 66 66 48 e8 ...; REX.W wins for the LEA.
         if(!locked&&!f2&&!f3&&shortWord&&((op==0x8d&&(rex&8)!=0)||op==0xe8)){shortWord=false;nopOnly=false;}
+        if(!locked&&!f2&&!f3&&!shortWord&&!hasRex&&!nopOnly&&op is 0xc4 or 0xc5&&V3Active){ExecVex(op);rip=cur;return Kind.Budget;}
         bool control=op==0x9b||op is >=0xd8 and <=0xdf;
         if(PairedMath&&!locked){
             if(op is >=0xd8 and <=0xdf&&!f2&&!f3){long tm=diagnoseStats?Stopwatch.GetTimestamp():0;HostX87(op,shortWord);if(diagnoseStats){hostMathTicks+=Stopwatch.GetTimestamp()-tm;RecordOneOp(0x870000|op);}rip=cur;return Kind.Budget;}
@@ -381,9 +399,9 @@ internal sealed partial class Cpu(Physical ram)
             else if(second is 0x10 or 0x11){EnsureVec(second==0x10);byte spec=Next();var rm=Mod(spec);int dst=XmmSlot(Ext(spec));if(second==0x11){uint v=(uint)Field(dst);if(rm.Reg>=0){EnsureVec(true);int to=XmmSlot(rm.Reg);Put(to,(Field(to)&0xffffffff00000000UL)|v);}else M.Write(segment+Addr(rm),4,v);}
                 else if(rm.Reg>=0)Put(dst,(Field(dst)&0xffffffff00000000UL)|(uint)Field(XmmSlot(rm.Reg)));else{ulong v=M.Read(segment+Addr(rm),4);Put(dst,v);Put(dst+8,0);}}
             else if(second==0x70)ShuffleWords(true);
-            else if(second==0xb8&&PairedMath){byte spec=Next();ulong value=Get(Mod(spec));Set(new(Ext(spec),0),(uint)BitOperations.PopCount(value));flags=(flags&~(CF|OF|SF|AF|ZF|PF))|(value==0?ZF:0);}
+            else if(second==0xb8&&(PairedMath||V3Active)){byte spec=Next();ulong value=Get(Mod(spec));Set(new(Ext(spec),0),(uint)BitOperations.PopCount(value));flags=(flags&~(CF|OF|SF|AF|ZF|PF))|(value==0?ZF:0);}
             else if(second==0x7e)MoveLowQ(false);
-            else if(second is 0xbc or 0xbd)ScanBit(second==0xbd); // legacy fallback: no BMI1/LZCNT advertised
+            else if(second is 0xbc or 0xbd){if(V3Active)ExecCountZeros(second==0xbd);else ScanBit(second==0xbd);}
             else if(second==0x1e){byte spec=Next();if(!(spec==0xfa&&!hasRex)&&((spec&0xf8)!=0xc8))throw new Unsupported();
                 // ENDBR64 / RDSSP{D,Q}: IBT/SHSTK are disabled in this *guest*. RDSSP
                 // leaves the destination intact (not zeroed); never read a host shadow stack pointer.
@@ -445,6 +463,15 @@ internal sealed partial class Cpu(Physical ram)
             else if(second==0x1f){byte spec=Next();if((spec&56)!=0)throw new Unsupported();_=Mod(spec);} // /0: consume SIB/disp; no operand access
             else if(second==0x18&&!shortWord){byte spec=Next();if(spec>=0xc0||(spec&0x20)!=0)throw new Unsupported();_=Mod(spec);} // PREFETCHNTA/T0/T1/T2: hint, not a demand load
             else if(second==0x31&&!shortWord){r[0]=(uint)Count;r[2]=Count>>32;} // virtual instruction clock; not a host timing oracle
+            else if(second==0x01&&!shortWord&&V3Active){byte spec=Next();if(spec!=0xd0||(uint)r[1]!=0)throw new Unsupported();r[0]=(uint)Xcr0;r[2]=(uint)(Xcr0>>32);}
+            else if(second==0x38){byte s3=Next();
+                if(!shortWord&&s3 is >=0xc8 and <=0xcd){byte spec=Next();var rm=Mod(spec);int rg=Ext(spec);int st=ExecShaNi(60+(s3-0xc8),rg,rm.Reg,0,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);if(st==2)ThrowIfMmuFault(M);}
+                else if(V3Active&&s3 is 0xf0 or 0xf1){ExecMovbe(s3==0xf1);}
+                else throw new Unsupported();}
+            else if(second==0x3a){byte s3=Next();
+                if(!shortWord&&s3==0xcc){byte spec=Next();var rm=Mod(spec);byte imm=Next();int rg=Ext(spec);int st=ExecShaNi(66,rg,rm.Reg,imm,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);if(st==2)ThrowIfMmuFault(M);}
+                else if(shortWord&&s3==0x0f&&Ssse3.IsSupported){byte spec=Next();var rm=Mod(spec);byte imm=Next();int rg=Ext(spec);int st=ExecSimdOp(36,rg,rm.Reg,imm,rm.Reg<0?segment+Addr(rm):0,rm.Reg<0);if(st==2)ThrowIfMmuFault(M);}
+                else throw new Unsupported();}
             else if(second==0xa2&&!shortWord)CpuId();
             else if(second==0xae&&!shortWord)FxState();
             else if(second==0xc7&&!shortWord)CompareExchange8();
@@ -745,14 +772,14 @@ internal sealed partial class Cpu(Physical ram)
         return 0;
     }
     static bool IsTerminal(Op op)=>op is Op.Jcc or Op.Jmp or Op.CallRel or Op.CallInd or Op.JmpInd or Op.Ret;
-    static void Decode(Block b,byte[] buf,int availLen,bool allowPopcnt,Dictionary<int,long>? trunc=null){
-        DecodeSlice(buf,0,availLen,allowPopcnt,out var ops,out uint fallDelta,out ulong targetDelta,out bool selfLoop,trunc);
+    static void Decode(Block b,byte[] buf,int availLen,bool allowPopcnt,bool allowV3=false,Dictionary<int,long>? trunc=null){
+        DecodeSlice(buf,0,availLen,allowPopcnt,allowV3,out var ops,out uint fallDelta,out ulong targetDelta,out bool selfLoop,trunc);
         b.Ops=ops;b.FallDelta=fallDelta;b.TargetDelta=targetDelta;b.SelfLoop=selfLoop;b.RawShift=0;b.HasBudget=false;
         b.BackBranch=ops.Length>0&&ops[^1].Op is Op.Jcc or Op.Jmp&&(long)targetDelta<0;
         int keep=ops.Length>0?(int)fallDelta:Math.Min(4,availLen);
         b.RawLen=keep;b.RawWords=keep>0?PackWords(buf,0,keep):null;
     }
-    static void DecodeSlice(byte[] buf,int startOff,int availLen,bool allowPopcnt,out Micro[] outOps,out uint outFallDelta,out ulong outTargetDelta,out bool outSelfLoop,Dictionary<int,long>? trunc=null){
+    static void DecodeSlice(byte[] buf,int startOff,int availLen,bool allowPopcnt,bool allowV3,out Micro[] outOps,out uint outFallDelta,out ulong outTargetDelta,out bool outSelfLoop,Dictionary<int,long>? trunc=null){
         var ops=new List<Micro>(16);int at=0;outOps=[];outFallDelta=0;outTargetDelta=0;outSelfLoop=false;
         void Trunc(int key){if(trunc!=null){trunc.TryGetValue(key,out long c);trunc[key]=c+1;}}
         bool Take(out byte v){if(at>=availLen){v=0;return false;}v=buf[startOff+at++];return true;}
@@ -884,7 +911,7 @@ internal sealed partial class Cpu(Physical ram)
                         byte pw=(rex&8)!=0?(byte)8:p66?(byte)2:(byte)4;sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));
                         if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
                         ops.Add(new(Op.Popcnt,pw,rg,rm,0,eb,ei,ss,uOff,(ushort)at,ed));continue;}
-                    if(!p66&&s2 is 0xbc or 0xbd){
+                    if(!p66&&!allowV3&&s2 is 0xbc or 0xbd){
                         if(!Take(out byte spec)||!ParseEa(spec,rex,out sbyte rm,out sbyte eb,out sbyte ei,out byte es,out ulong ed,out bool rr)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
                         byte bw=(rex&8)!=0?(byte)8:(byte)4;sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));
                         if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
@@ -1027,6 +1054,24 @@ internal sealed partial class Cpu(Physical ram)
                         int sk=(s2,shsub) switch{(0x71,2)=>40,(0x71,4)=>41,(0x71,6)=>42,(0x72,2)=>43,(0x72,4)=>44,(0x72,6)=>45,(0x73,2)=>46,(0x73,6)=>47,(0x73,3)=>48,(0x73,7)=>49,_=>-1};
                         if(sk<0){Finish(insStart,out outOps,out outFallDelta);return;}
                         ops.Add(new(Op.SimdOp,16,rm,-1,(byte)sk,-1,-1,0,uOff,(ushort)at,0,iv));continue;
+                    }
+                    if(!p66&&s2==0x38){
+                        if(!Take(out byte s3)){Finish(insStart,out outOps,out outFallDelta);return;}
+                        if(s3 is >=0xc8 and <=0xcd){
+                            if(!Take(out byte spec)||!ParseEa(spec,rex,out sbyte rm,out sbyte eb,out sbyte ei,out byte es,out ulong ed,out bool rr)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
+                            sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
+                            ops.Add(new(Op.SimdOp,16,rg,rm,(byte)(60+(s3-0xc8)),eb,ei,ss,uOff,(ushort)at,ed));continue;
+                        }
+                        Trunc(0x0f3800|s3);Finish(insStart,out outOps,out outFallDelta);return;
+                    }
+                    if(!p66&&s2==0x3a){
+                        if(!Take(out byte s3)){Finish(insStart,out outOps,out outFallDelta);return;}
+                        if(s3==0xcc){
+                            if(!Take(out byte spec)||!ParseEa(spec,rex,out sbyte rm,out sbyte eb,out sbyte ei,out byte es,out ulong ed,out bool rr)||!Immediate(1,out ulong iv)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
+                            sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
+                            ops.Add(new(Op.SimdOp,16,rg,rm,66,eb,ei,ss,uOff,(ushort)at,ed,iv));continue;
+                        }
+                        Trunc(0x0f3a00|s3);Finish(insStart,out outOps,out outFallDelta);return;
                     }
                     if(p66&&allowPopcnt&&s2==0x38){
                         if(!Take(out byte s3)){Finish(insStart,out outOps,out outFallDelta);return;}
@@ -1249,7 +1294,7 @@ internal sealed partial class Cpu(Physical ram)
                         long td=diag?Stopwatch.GetTimestamp():0;
                         int availBytes=Math.Min(decodeBuf.Length,4096-(int)(paddr&4095));
                         mmu.Ram.CopyBytes(paddr,decodeBuf,availBytes);
-                        Decode(b,decodeBuf,availBytes,PairedMath,diag?truncReasons:null);
+                        Decode(b,decodeBuf,availBytes,PairedMath||V3Active,V3Active,diag?truncReasons:null);
                         if(b.Ops!.Length>0)mmu.MarkCodeFrame(frame);
                         b.Slice=curSlice;b.FrameGen=fgen;
                         if(diag){decodeTicks+=Stopwatch.GetTimestamp()-td;decodeCount++;if(b.Ops!.Length==0)decodeZeroOps++;}

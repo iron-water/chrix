@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Verification suite for SHA-NI (all 7 instructions vs FIPS 180-4 / RFC 3174) and
+// x86-64-v3 (XFP4/XSAVE CPUID gating & non-AVX2 downgrade, XGETBV, MOVBE, LZCNT/TZCNT,
+// BMI1, BMI2, F16C, FMA3, AVX/AVX2 128/256-bit, VZEROUPPER/VZEROALL, and real GCC -march=x86-64-v3 ELF).
+using System.Buffers.Binary;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using System.Security.Cryptography;
+using System.Text;
+using Chrix.G2;
+using Chrix.X64;
+
+internal static class V3Cases
+{
+    static void Need(bool ok,string why){if(!ok)throw new InvalidDataException("v3/sha-ni: "+why);}
+
+    static (byte[] Ram,Cpu Cpu) NewMachine(bool enableIl=false,uint abi=Cpu.XsaveTrapAbi){
+        byte[] ram=new byte[32*4096];
+        var cpu=new Cpu(new Physical(ram)){EnableIl=enableIl};
+        void Map(int page,int slot,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(page*4096+slot*8),value);
+        for(int i=1;i<4;i++)Map(i,0,(ulong)((i+1)<<10)|1);
+        for(int i=4;i<16;i++)Map(4,i,(ulong)((i+1)<<10)|0x5b); // 0x4000..0xffff RX code
+        for(int i=16;i<28;i++)Map(4,i,(ulong)((i+1)<<10)|0xd7); // 0x10000..0x1bfff RW data/stack
+        cpu.M.Context(4096,1);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),abi);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(268),0x1f80);
+        BinaryPrimitives.WriteUInt64LittleEndian(cpu.Packet.AsSpan(248),0x1b000); // RSP
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(264),0x202);
+        return (ram,cpu);
+    }
+
+    static void S64(Cpu cpu,int off,ulong v)=>BinaryPrimitives.WriteUInt64LittleEndian(cpu.Packet.AsSpan(off),v);
+    static ulong G64(Cpu cpu,int off)=>BinaryPrimitives.ReadUInt64LittleEndian(cpu.Packet.AsSpan(off));
+    static void SXmm(Cpu cpu,int reg,uint w0,uint w1,uint w2,uint w3){
+        int off=288+reg*16;
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(off),w0);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(off+4),w1);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(off+8),w2);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(off+12),w3);
+    }
+    static (uint W0,uint W1,uint W2,uint W3) GXmm(Cpu cpu,int reg){
+        int off=288+reg*16;
+        return (BinaryPrimitives.ReadUInt32LittleEndian(cpu.Packet.AsSpan(off)),
+                BinaryPrimitives.ReadUInt32LittleEndian(cpu.Packet.AsSpan(off+4)),
+                BinaryPrimitives.ReadUInt32LittleEndian(cpu.Packet.AsSpan(off+8)),
+                BinaryPrimitives.ReadUInt32LittleEndian(cpu.Packet.AsSpan(off+12)));
+    }
+    static void SYmm(Cpu cpu,int reg,ulong a0,ulong a1,ulong a2,ulong a3){
+        int off=288+reg*16;
+        BinaryPrimitives.WriteUInt64LittleEndian(cpu.Packet.AsSpan(off),a0);
+        BinaryPrimitives.WriteUInt64LittleEndian(cpu.Packet.AsSpan(off+8),a1);
+        cpu.WriteYmmHi(reg,Vector128.Create(a2,a3).AsByte());
+    }
+    static (ulong A0,ulong A1,ulong A2,ulong A3) GYmm(Cpu cpu,int reg){
+        int off=288+reg*16;
+        var hi=cpu.ReadYmmHi(reg).AsUInt64();
+        return (BinaryPrimitives.ReadUInt64LittleEndian(cpu.Packet.AsSpan(off)),
+                BinaryPrimitives.ReadUInt64LittleEndian(cpu.Packet.AsSpan(off+8)),
+                hi.GetElement(0),hi.GetElement(1));
+    }
+
+    static Kind RunBytes(byte[] ram,Cpu cpu,params byte[] code){
+        code.CopyTo(ram,5*4096);
+        S64(cpu,256,0x4000);
+        return cpu.Run(1,0,false,ulong.MaxValue);
+    }
+
+    static void TestShaNi(bool il){
+        // Verify full 64-round SHA-256 block compression using real x86 SHA-NI opcodes
+        // (SHA256RNDS2, SHA256MSG1, SHA256MSG2) against .NET FIPS 180-4 SHA256.HashData("abc").
+        uint[] K=[
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+        byte[] msg=new byte[64];
+        Encoding.ASCII.GetBytes("abc").CopyTo(msg,0);
+        msg[3]=0x80;msg[63]=24; // bit length = 24
+        uint[] w=new uint[16];
+        for(int i=0;i<16;i++)w[i]=BinaryPrimitives.ReadUInt32BigEndian(msg.AsSpan(i*4));
+        var (ram,cpu)=NewMachine(il,0x58465033); // works even on XFP3!
+        // Put K table at 0x10000 (16 x 16 bytes) and message words at 0x10100 (4 x 16 bytes)
+        int dataPage=17*4096; // va 0x10000
+        for(int i=0;i<64;i++)BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(dataPage+i*4),K[i]);
+        for(int i=0;i<16;i++)BinaryPrimitives.WriteUInt32LittleEndian(ram.AsSpan(dataPage+0x100+i*4),w[i]);
+        // Initial SHA-256 state: xmm1 = (F, E, B, A), xmm2 = (H, G, D, C)
+        SXmm(cpu,1,0x9b05688c,0x510e527f,0xbb67ae85,0x6a09e667); // state0 = ABEF
+        SXmm(cpu,2,0x5be0cd19,0x1f83d9ab,0xa54ff53a,0x3c6ef372); // state1 = CDGH
+        // Emit Intel SHA-256 single-block machine code (uses movdqa, paddd, pshufd, sha256rnds2, sha256msg1, sha256msg2)
+        var code=new List<byte>();
+        void Emit(params byte[] b)=>code.AddRange(b);
+        // Load MSG0..3 into xmm3..xmm6 from [rax + disp] (rax = 0x10100)
+        // mov rax, 0x10100; mov rbx, 0x10000
+        Emit(0x48,0xc7,0xc0,0x00,0x01,0x01,0x00); // mov rax, 0x10100
+        Emit(0x48,0xc7,0xc3,0x00,0x00,0x01,0x00); // mov rbx, 0x10000
+        // movdqa xmm3..6, [rax + 0/16/32/48]
+        Emit(0x66,0x0f,0x6f,0x18);             // movdqa xmm3, [rax]
+        Emit(0x66,0x0f,0x6f,0x60,0x10);        // movdqa xmm4, [rax+16]
+        Emit(0x66,0x0f,0x6f,0x68,0x20);        // movdqa xmm5, [rax+32]
+        Emit(0x66,0x0f,0x6f,0x70,0x30);        // movdqa xmm6, [rax+48]
+        // 16 groups of 4 rounds (total 64 rounds):
+        int[] mReg=[3,4,5,6];
+        for(int g=0;g<16;g++){
+            int cur=mReg[g%4],nxt=mReg[(g+1)%4],prev=mReg[(g+3)%4];
+            // xmm0 = cur + K[g*4..g*4+3]
+            Emit(0x66,0x0f,0x6f,0x03); // movdqa xmm0, [rbx] (we advance rbx by 16 each group)
+            Emit(0x66,0x0f,0xfe,(byte)(0xc0|cur)); // paddd xmm0, cur
+            // sha256rnds2 xmm2, xmm1 (0F 38 CB D1)
+            Emit(0x0f,0x38,0xcb,0xd1);
+            // pshufd xmm0, xmm0, 0x0e (shift upper 2 dwords to lower)
+            Emit(0x66,0x0f,0x70,0xc0,0x0e);
+            // sha256rnds2 xmm1, xmm2 (0F 38 CB CA)
+            Emit(0x0f,0x38,0xcb,0xca);
+            // Advance schedule: palignr uses unmodified prev BEFORE sha256msg1 mutates prev!
+            if(g>=3&&g<=14){
+                // For msg2 on mReg[(g-3)%4]: needs palignr(cur, prev, 4) added first, then sha256msg2(target, cur)
+                int tgt=mReg[(g-3)%4];
+                // movdqa xmm7, cur; palignr xmm7, prev, 4; paddd tgt, xmm7; sha256msg2 tgt, cur
+                Emit(0x66,0x0f,0x6f,(byte)(0xf8|cur));
+                Emit(0x66,0x0f,0x3a,0x0f,(byte)(0xf8|prev),0x04);
+                Emit(0x66,0x0f,0xfe,(byte)(0xc0|(tgt<<3)|7));
+                Emit(0x0f,0x38,0xcd,(byte)(0xc0|(tgt<<3)|cur));
+            }
+            if(g>=1&&g<=12){
+                // sha256msg1 prev, cur
+                Emit(0x0f,0x38,0xcc,(byte)(0xc0|(prev<<3)|cur));
+            }
+            Emit(0x48,0x83,0xc3,0x10); // add rbx, 16
+        }
+        Emit(0x0f,0x05); // syscall (terminates cleanly!)
+        code.ToArray().CopyTo(ram,5*4096);
+        S64(cpu,256,0x4000);
+        var ev=cpu.Run(10000,0,false,ulong.MaxValue);
+        Need(ev==Kind.Syscall,"sha256 sha-ni run exited cleanly: "+ev);
+        var (f2,e2,b2,a2)=GXmm(cpu,1);
+        var (h2,g2,d2,c2)=GXmm(cpu,2);
+        uint[] finalH=[
+            unchecked(0x6a09e667u+a2),unchecked(0xbb67ae85u+b2),unchecked(0x3c6ef372u+c2),unchecked(0xa54ff53au+d2),
+            unchecked(0x510e527fu+e2),unchecked(0x9b05688cu+f2),unchecked(0x1f83d9abu+g2),unchecked(0x5be0cd19u+h2)];
+        byte[] actual=new byte[32];
+        for(int i=0;i<8;i++)BinaryPrimitives.WriteUInt32BigEndian(actual.AsSpan(i*4),finalH[i]);
+        byte[] expected=SHA256.HashData("abc"u8);
+        Need(actual.SequenceEqual(expected),$"SHA-256 SHA-NI mismatch (il={il}): got {Convert.ToHexStringLower(actual)} expected {Convert.ToHexStringLower(expected)}");
+
+        // Verify full 80-round SHA-1 block compression using SHA1RNDS4/SHA1NEXTE/SHA1MSG1/SHA1MSG2 vs SHA1.HashData("abc")!
+        var (ram1,cpu1)=NewMachine(il,0x58465033);
+        byte[] m1=new byte[64];Encoding.ASCII.GetBytes("abc").CopyTo(m1,0);m1[3]=0x80;m1[63]=24;
+        // SHA-1 word order in XMM for Intel SHA1RNDS4: [3]=W0, [2]=W1, [1]=W2, [0]=W3
+        int dp1=17*4096;
+        for(int g=0;g<4;g++){
+            for(int j=0;j<4;j++){
+                uint wv=BinaryPrimitives.ReadUInt32BigEndian(m1.AsSpan((g*4+j)*4));
+                BinaryPrimitives.WriteUInt32LittleEndian(ram1.AsSpan(dp1+g*16+(3-j)*4),wv);
+            }
+        }
+        // Initial SHA-1 state: xmm1 = (D, C, B, A), xmm2 = (0, 0, 0, E)
+        SXmm(cpu1,1,0x10325476u,0x98badcfeu,0xefcdab89u,0x67452301u); // ABCD
+        SXmm(cpu1,2,0,0,0,0xc3d2e1f0u); // E0 in element [3]
+        var c1=new List<byte>();
+        void E1(params byte[] b)=>c1.AddRange(b);
+        E1(0x48,0xc7,0xc0,0x00,0x00,0x01,0x00); // mov rax, 0x10000
+        E1(0x66,0x0f,0x6f,0x18);          // movdqa xmm3, [rax]    (MSG0)
+        E1(0x66,0x0f,0x6f,0x60,0x10);     // movdqa xmm4, [rax+16] (MSG1)
+        E1(0x66,0x0f,0x6f,0x68,0x20);     // movdqa xmm5, [rax+32] (MSG2)
+        E1(0x66,0x0f,0x6f,0x70,0x30);     // movdqa xmm6, [rax+48] (MSG3)
+        // Round 0..3: E0 = E0 + MSG0; save ABCD in xmm7; sha1rnds4 xmm1, xmm2, 0
+        E1(0x66,0x0f,0xfe,0xd3);          // paddd xmm2, xmm3 (E0 + MSG0)
+        E1(0x66,0x0f,0x6f,0xf9);          // movdqa xmm7, xmm1 (save prev ABCD)
+        E1(0x0f,0x3a,0xcc,0xca,0x00);     // sha1rnds4 xmm1, xmm2, 0
+        int[] mr=[3,4,5,6];
+        for(int r=1;r<20;r++){
+            int cur=mr[r%4];
+            if(r>=4){
+                // cur = sha1msg2(sha1msg1(m[r-4], m[r-3]) ^ m[r-2], m[r-1])
+                int m3=mr[(r-3)%4],m2=mr[(r-2)%4],m1r=mr[(r-1)%4];
+                E1(0x0f,0x38,0xc9,(byte)(0xc0|(cur<<3)|m3));     // sha1msg1 cur, m3
+                E1(0x66,0x0f,0xef,(byte)(0xc0|(cur<<3)|m2));     // pxor cur, m2
+                E1(0x0f,0x38,0xca,(byte)(0xc0|(cur<<3)|m1r));    // sha1msg2 cur, m1r
+            }
+            // xmm2 = sha1nexte(xmm7(prev ABCD), cur); xmm7 = xmm1; sha1rnds4 xmm1, xmm2, r/5
+            E1(0x66,0x0f,0x6f,0xd7);                             // movdqa xmm2, xmm7
+            E1(0x0f,0x38,0xc8,(byte)(0xd0|cur));                 // sha1nexte xmm2, cur
+            E1(0x66,0x0f,0x6f,0xf9);                             // movdqa xmm7, xmm1
+            E1(0x0f,0x3a,0xcc,0xca,(byte)(r/5));                 // sha1rnds4 xmm1, xmm2, fn
+        }
+        // Final E = ROL30(prev_A = xmm7[3]): sha1nexte xmm7, xmm0(0)
+        E1(0x66,0x0f,0xef,0xc0); // pxor xmm0, xmm0
+        E1(0x0f,0x38,0xc8,0xf8); // sha1nexte xmm7, xmm0 -> xmm7[3] = ROL30(prev_A) = E_final
+        E1(0x0f,0x05);           // syscall
+        c1.ToArray().CopyTo(ram1,5*4096);
+        S64(cpu1,256,0x4000);
+        Need(cpu1.Run(10000,0,false,ulong.MaxValue)==Kind.Syscall,"sha1 sha-ni run exited cleanly");
+        var (d1,c1v,b1,a1)=GXmm(cpu1,1);
+        var (_,_,_,e1)=GXmm(cpu1,7);
+        uint[] sh1=[unchecked(0x67452301u+a1),unchecked(0xefcdab89u+b1),unchecked(0x98badcfeu+c1v),unchecked(0x10325476u+d1),unchecked(0xc3d2e1f0u+e1)];
+        byte[] act1=new byte[20];for(int i=0;i<5;i++)BinaryPrimitives.WriteUInt32BigEndian(act1.AsSpan(i*4),sh1[i]);
+        byte[] exp1=SHA1.HashData("abc"u8);
+        Need(act1.SequenceEqual(exp1),$"SHA-1 SHA-NI mismatch (il={il}): got {Convert.ToHexStringLower(act1)} expected {Convert.ToHexStringLower(exp1)}");
+
+        // Unaligned memory operand to SHA256MSG1 must trap with #GP (Address alignment)
+        var (ramA,cpuA)=NewMachine(il,0x58465033);
+        S64(cpuA,0,0x10004); // unaligned!
+        Need(RunBytes(ramA,cpuA,0x0f,0x38,0xcc,0x08)==Kind.Misaligned,"unaligned SHA256MSG1 must fault");
+    }
+
+    static void TestCpuidAndDowngrade(){
+        // 1. XFP4 on AVX2-capable host advertises full x86-64-v3 + SHA-NI + XSAVE leaf 0xD
+        var (ram,cpu)=NewMachine(false,Cpu.XsaveTrapAbi);
+        S64(cpu,0,0);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&G64(cpu,0)==0x0d,"XFP4 max leaf 0x0d");
+        S64(cpu,0,1);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget,"XFP4 leaf 1");
+        uint ecx1=(uint)G64(cpu,80);
+        Need((ecx1&((1U<<12)|(1U<<22)|(1U<<26)|(1U<<27)|(1U<<28)|(1U<<29)))==((1U<<12)|(1U<<22)|(1U<<26)|(1U<<27)|(1U<<28)|(1U<<29)),"XFP4 leaf 1 FMA/MOVBE/XSAVE/OSXSAVE/AVX/F16C");
+        S64(cpu,0,7);S64(cpu,80,0);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget,"XFP4 leaf 7");
+        uint ebx7=(uint)G64(cpu,96);
+        Need((ebx7&((1U<<3)|(1U<<5)|(1U<<8)|(1U<<29)))==((1U<<3)|(1U<<5)|(1U<<8)|(1U<<29)),"XFP4 leaf 7 BMI1/AVX2/BMI2/SHA");
+        S64(cpu,0,0x0d);S64(cpu,80,0);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&G64(cpu,0)==7&&G64(cpu,96)==832&&G64(cpu,80)==832,"XFP4 leaf 0xD sub 0");
+        S64(cpu,0,0x0d);S64(cpu,80,2);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&G64(cpu,0)==256&&G64(cpu,96)==576,"XFP4 leaf 0xD sub 2 (YMM_Hi128)");
+        S64(cpu,0,0x80000001);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&((uint)G64(cpu,80)&(1U<<5))!=0,"XFP4 LZCNT");
+        // XGETBV (0F 01 D0) with ECX=0 returns XCR0=7
+        S64(cpu,80,0);Need(RunBytes(ram,cpu,0x0f,0x01,0xd0)==Kind.Budget&&G64(cpu,0)==7&&G64(cpu,88)==0,"XGETBV XCR0=7");
+
+        // 2. Non-AVX2 host cleanly downgrades back to x86-64-v2 (no AVX/XSAVE/AVX2 claims!)
+        cpu.SimulateNoAvx2=true;
+        S64(cpu,0,0);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&G64(cpu,0)==7,"downgraded max leaf 7");
+        S64(cpu,0,1);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&(G64(cpu,80)&0x1c000000)==0,"downgraded leaf 1 hides AVX/XSAVE");
+        S64(cpu,0,7);S64(cpu,80,0);Need(RunBytes(ram,cpu,0x0f,0xa2)==Kind.Budget&&(G64(cpu,96)&((1U<<3)|(1U<<5)|(1U<<8)))==0&&(G64(cpu,96)&(1U<<29))!=0,"downgraded leaf 7 hides BMI/AVX2, keeps SHA");
+    }
+
+    static void TestV3Instructions(){
+        var (ram,cpu)=NewMachine(false,Cpu.XsaveTrapAbi);
+        int dp=17*4096; // va 0x10000
+        // MOVBE load & store (64-bit)
+        BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(dp),0x0123456789abcdefUL);
+        S64(cpu,0,0x10000);
+        // movbe rbx, [rax] -> 48 0f 38 f0 18
+        Need(RunBytes(ram,cpu,0x48,0x0f,0x38,0xf0,0x18)==Kind.Budget&&G64(cpu,96)==0xefcdab8967452301UL,"MOVBE64 load");
+        // movbe [rax+8], rbx -> 48 0f 38 f1 58 08
+        Need(RunBytes(ram,cpu,0x48,0x0f,0x38,0xf1,0x58,0x08)==Kind.Budget&&BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(dp+8))==0x0123456789abcdefUL,"MOVBE64 store");
+
+        // LZCNT & TZCNT (including zero input -> CF=1, res=64)
+        S64(cpu,96,0x0010_0000_0000_0000UL); // rbx: 11 leading zeros, 52 trailing zeros
+        Need(RunBytes(ram,cpu,0xf3,0x48,0x0f,0xbd,0xc3)==Kind.Budget&&G64(cpu,0)==11&&(G64(cpu,264)&65)==0,"LZCNT64");
+        Need(RunBytes(ram,cpu,0xf3,0x48,0x0f,0xbc,0xc3)==Kind.Budget&&G64(cpu,0)==52&&(G64(cpu,264)&65)==0,"TZCNT64");
+        S64(cpu,96,0);
+        Need(RunBytes(ram,cpu,0xf3,0x48,0x0f,0xbd,0xc3)==Kind.Budget&&G64(cpu,0)==64&&(G64(cpu,264)&1)!=0,"LZCNT64 zero");
+
+        // BMI1: ANDN, BLSR, BLSMSK, BLSI, BEXTR
+        S64(cpu,80,0x0f0f0f0fUL);S64(cpu,88,0xff00ff00UL); // rcx, rdx
+        // andn rax, rcx, rdx -> c4 e2 f0 f2 c2 (~rcx & rdx = 0xf000f000)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf0,0xf2,0xc2)==Kind.Budget&&G64(cpu,0)==0xf000f000UL,"BMI1 ANDN64");
+        // blsr rax, rdx -> c4 e2 f8 f3 ca (0xff00ff00 & 0xff00feff = 0xff00fe00)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf8,0xf3,0xca)==Kind.Budget&&G64(cpu,0)==0xff00fe00UL,"BMI1 BLSR64");
+        // blsi rax, rdx -> c4 e2 f8 f3 da (0x100)
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf8,0xf3,0xda)==Kind.Budget&&G64(cpu,0)==0x100UL,"BMI1 BLSI64");
+        // bextr rax, rdx, rcx (start=8, len=8 -> rcx=0x0808) -> c4 e2 f0 f7 c2
+        S64(cpu,80,0x0808UL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf0,0xf7,0xc2)==Kind.Budget&&G64(cpu,0)==0xffUL,"BMI1 BEXTR64");
+
+        // BMI2: BZHI, MULX, PDEP, PEXT, RORX, SHLX/SHRX/SARX
+        S64(cpu,88,0x123456789abcdef0UL);S64(cpu,80,16); // rdx, rcx=16
+        // bzhi rax, rdx, rcx -> c4 e2 f0 f5 c2
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf0,0xf5,0xc2)==Kind.Budget&&G64(cpu,0)==0xdef0UL,"BMI2 BZHI64");
+        // rorx rax, rdx, 8 -> c4 e3 fb f0 c2 08
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0xfb,0xf0,0xc2,0x08)==Kind.Budget&&G64(cpu,0)==0xf0123456789abcdeUL,"BMI2 RORX64");
+        // shlx rax, rdx, rcx (rcx=4) -> c4 e2 f1 f7 c2
+        S64(cpu,80,4);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf1,0xf7,0xc2)==Kind.Budget&&G64(cpu,0)==0x23456789abcdef00UL,"BMI2 SHLX64");
+        // pdep / pext: mask=0x0f0f, src=0xab -> pdep=0x0a0b, pext(0x0a0b, 0x0f0f)=0xab
+        S64(cpu,80,0xabUL);S64(cpu,88,0x0f0fUL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf3,0xf5,0xc2)==Kind.Budget&&G64(cpu,0)==0x0a0bUL,"BMI2 PDEP64");
+        S64(cpu,80,0x0a0bUL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf2,0xf5,0xc2)==Kind.Budget&&G64(cpu,0)==0xabUL,"BMI2 PEXT64");
+        // mulx rbx(hi), rax(lo), rcx (implicit rdx) -> c4 e2 fb f6 d9
+        S64(cpu,88,0x1_0000_0000UL);S64(cpu,80,0x2_0000_0003UL);
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xfb,0xf6,0xd9)==Kind.Budget&&G64(cpu,96)==2&&G64(cpu,0)==0x3_0000_0000UL,"BMI2 MULX64");
+
+        // AVX2 256-bit: VPADDD, VFMADD213PD, F16C VCVTPH2PS/VCVTPS2PH, VZEROUPPER, 32-byte VMOVDQA alignment #GP!
+        SYmm(cpu,1,0x00000002_00000001UL,0x00000004_00000003UL,0x00000006_00000005UL,0x00000008_00000007UL);
+        SYmm(cpu,2,0x0000000a_0000000aUL,0x0000000a_0000000aUL,0x0000000a_0000000aUL,0x0000000a_0000000aUL);
+        // vpaddd ymm0, ymm1, ymm2 -> c5 f5 fe c2
+        Need(RunBytes(ram,cpu,0xc5,0xf5,0xfe,0xc2)==Kind.Budget,"AVX2 VPADDD 256");
+        var (y0,y1,y2,y3)=GYmm(cpu,0);
+        Need(y0==0x0000000c_0000000bUL&&y1==0x0000000e_0000000dUL&&y2==0x00000010_0000000fUL&&y3==0x00000012_00000011UL,"AVX2 VPADDD 256 values");
+
+        // FMA3 256-bit: vfmadd213pd ymm0, ymm1, ymm2 -> ymm0 = ymm1*ymm0 + ymm2
+        SYmm(cpu,0,BitConverter.DoubleToUInt64Bits(2.0),BitConverter.DoubleToUInt64Bits(3.0),BitConverter.DoubleToUInt64Bits(4.0),BitConverter.DoubleToUInt64Bits(5.0));
+        SYmm(cpu,1,BitConverter.DoubleToUInt64Bits(10.0),BitConverter.DoubleToUInt64Bits(10.0),BitConverter.DoubleToUInt64Bits(10.0),BitConverter.DoubleToUInt64Bits(10.0));
+        SYmm(cpu,2,BitConverter.DoubleToUInt64Bits(0.5),BitConverter.DoubleToUInt64Bits(1.5),BitConverter.DoubleToUInt64Bits(2.5),BitConverter.DoubleToUInt64Bits(3.5));
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0xf5,0xa8,0xc2)==Kind.Budget,"FMA3 VFMADD213PD 256");
+        var (f0,f1,f2,f3)=GYmm(cpu,0);
+        Need(BitConverter.UInt64BitsToDouble(f0)==20.5&&BitConverter.UInt64BitsToDouble(f1)==31.5&&BitConverter.UInt64BitsToDouble(f2)==42.5&&BitConverter.UInt64BitsToDouble(f3)==53.5,"FMA3 VFMADD213PD values");
+
+        // F16C: VCVTPS2PH xmm1, ymm0, 0 -> VCVTPH2PS ymm2, xmm1 (round-trip 8 floats)
+        SYmm(cpu,0,
+            BitConverter.SingleToUInt32Bits(1.5f)|((ulong)BitConverter.SingleToUInt32Bits(-2.25f)<<32),
+            BitConverter.SingleToUInt32Bits(4.0f)|((ulong)BitConverter.SingleToUInt32Bits(0.5f)<<32),
+            BitConverter.SingleToUInt32Bits(8.0f)|((ulong)BitConverter.SingleToUInt32Bits(-0.25f)<<32),
+            BitConverter.SingleToUInt32Bits(16.0f)|((ulong)BitConverter.SingleToUInt32Bits(32.0f)<<32));
+        // vcvtps2ph xmm1, ymm0, 0 -> c4 e3 7d 1d c1 00
+        Need(RunBytes(ram,cpu,0xc4,0xe3,0x7d,0x1d,0xc1,0x00)==Kind.Budget,"F16C VCVTPS2PH 256");
+        // vcvtph2ps ymm2, xmm1 -> c4 e2 7d 13 d1
+        Need(RunBytes(ram,cpu,0xc4,0xe2,0x7d,0x13,0xd1)==Kind.Budget,"F16C VCVTPH2PS 256");
+        var (h0,h1,h2,h3)=GYmm(cpu,2);
+        Need(h0==GYmm(cpu,0).A0&&h1==GYmm(cpu,0).A1&&h2==GYmm(cpu,0).A2&&h3==GYmm(cpu,0).A3,"F16C 256-bit round-trip");
+
+        // VZEROUPPER zeroes high 128 bits while preserving low 128 bits
+        Need(RunBytes(ram,cpu,0xc5,0xf8,0x77)==Kind.Budget,"VZEROUPPER");
+        Need(GYmm(cpu,2).A0==h0&&GYmm(cpu,2).A2==0&&GYmm(cpu,2).A3==0,"VZEROUPPER clears upper 128 bits");
+
+        // 32-byte alignment fault (#GP) on VMOVDQA ymm0, [rax] when rax=0x10010 (16-aligned but not 32-aligned!)
+        S64(cpu,0,0x10010);
+        Need(RunBytes(ram,cpu,0xc5,0xfd,0x6f,0x00)==Kind.Misaligned,"VMOVDQA 256 requires 32-byte alignment");
+        // Split-page VMOVDQU store into unmapped next page must not commit partial bytes!
+        S64(cpu,0,0x1bff0); // 16 bytes in mapped 0x1b000, 16 bytes in unmapped 0x1c000
+        SYmm(cpu,3,0x1111,0x2222,0x3333,0x4444);
+        new byte[]{0xc5,0xfe,0x7f,0x18}.CopyTo(ram,5*4096);
+        var before=ram.ToArray();
+        S64(cpu,256,0x4000);
+        Need(cpu.Run(1,0,false,ulong.MaxValue)==Kind.Fault&&cpu.Address==0x1c000&&ram.SequenceEqual(before),"split VMOVDQU store atomic fault");
+    }
+
+    internal static void Run(){
+        TestShaNi(false);
+        TestShaNi(true);
+        TestCpuidAndDowngrade();
+        TestV3Instructions();
+        Console.WriteLine("PASS SHA-NI (all 7 opcodes, SHA-1 + SHA-256 RFC/FIPS vectors in interp+IL) and x86-64-v3 (XFP4/XSAVE CPUID+downgrade, XGETBV, MOVBE, LZCNT/TZCNT, BMI1, BMI2, F16C, FMA3, AVX/AVX2 256-bit, VZEROUPPER, alignment/split-page precision)");
+    }
+
+    internal static void RunElf(string elfPath,bool enableIl){
+        byte[] elf=File.ReadAllBytes(elfPath);
+        Need(elf.Length>=64&&elf[0]==0x7f&&elf[1]=='E'&&elf[2]=='L'&&elf[3]=='F'&&elf[4]==2&&BinaryPrimitives.ReadUInt16LittleEndian(elf.AsSpan(18))==62,"expected ELF64 x86_64");
+        ulong entry=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(24));
+        ulong phoff=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(32));
+        ushort phentsize=BinaryPrimitives.ReadUInt16LittleEndian(elf.AsSpan(54));
+        ushort phnum=BinaryPrimitives.ReadUInt16LittleEndian(elf.AsSpan(56));
+        byte[] ram=new byte[256*4096];
+        var cpu=new Cpu(new Physical(ram)){EnableIl=enableIl,ReportFirstUnknown=true};
+        void Map(int page,int slot,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(page*4096+slot*8),value);
+        // PML4=1, PDPT=2, PD=3, PT pages start at 4; alloc physical data frames from page 16 upward
+        Map(1,0,(2UL<<10)|1);Map(2,0,(3UL<<10)|1);
+        int nextPt=4,nextFrame=16;
+        var ptForPd=new Dictionary<int,int>();
+        var physByVa=new Dictionary<ulong,int>();
+        int EnsurePage(ulong va,bool exec,bool write){
+            ulong pageVa=va&~4095UL;
+            int pdIdx=(int)((pageVa>>21)&511),ptIdx=(int)((pageVa>>12)&511);
+            if(!ptForPd.TryGetValue(pdIdx,out int ptPage)){ptPage=nextPt++;Map(3,pdIdx,((ulong)ptPage<<10)|1);ptForPd[pdIdx]=ptPage;}
+            if(!physByVa.TryGetValue(pageVa,out int frame)){frame=nextFrame++;physByVa[pageVa]=frame;}
+            ulong perm=0x53UL|(write?0x84UL:0UL)|(exec?0x08UL:0UL);
+            ulong old=BinaryPrimitives.ReadUInt64LittleEndian(ram.AsSpan(ptPage*4096+ptIdx*8));
+            Map(ptPage,ptIdx,((ulong)frame<<10)|((old&0xfff)|perm));
+            return frame;
+        }
+        for(int i=0;i<phnum;i++){
+            int po=(int)phoff+i*phentsize;
+            uint ptype=BinaryPrimitives.ReadUInt32LittleEndian(elf.AsSpan(po));
+            if(ptype!=1)continue; // PT_LOAD
+            uint pflags=BinaryPrimitives.ReadUInt32LittleEndian(elf.AsSpan(po+4));
+            ulong poff=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(po+8));
+            ulong vaddr=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(po+16));
+            ulong filesz=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(po+32));
+            ulong memsz=BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(po+40));
+            bool exec=(pflags&1)!=0,write=(pflags&2)!=0;
+            for(ulong off=0;off<memsz;off+=4096){
+                int frame=EnsurePage(vaddr+off,exec,write);
+                ulong pageStart=(vaddr+off)&~4095UL;
+                ulong copyStart=Math.Max(pageStart,vaddr);
+                ulong copyEnd=Math.Min(pageStart+4096,vaddr+filesz);
+                if(copyEnd>copyStart)
+                    elf.AsSpan((int)(poff+(copyStart-vaddr)),(int)(copyEnd-copyStart)).CopyTo(ram.AsSpan(frame*4096+(int)(copyStart-pageStart)));
+            }
+        }
+        // Map 16 KiB stack at 0x800000..0x804000
+        for(ulong s=0x800000;s<0x804000;s+=4096)EnsurePage(s,false,true);
+        cpu.M.Context(4096,1);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(276),Cpu.XsaveTrapAbi);
+        BinaryPrimitives.WriteUInt32LittleEndian(cpu.Packet.AsSpan(268),0x1f80);
+        S64(cpu,248,0x803ff0); // RSP
+        S64(cpu,256,entry);
+        S64(cpu,264,0x202);
+        for(int iter=0;iter<200;iter++){
+            var ev=cpu.Run(100000,0,false,ulong.MaxValue);
+            if(ev==Kind.Budget)continue;
+            Need(ev==Kind.Syscall,$"v3 ELF unexpected trap {ev} at rip=0x{G64(cpu,256):x}");
+            ulong nr=G64(cpu,64),arg0=G64(cpu,0);
+            Need(nr is 60 or 231,$"unexpected syscall {nr}");
+            Need(arg0==0,$"v3 ELF exited with non-zero code {arg0}");
+            Console.WriteLine($"PASS -march=x86-64-v3 ELF gate (il={enableIl}): entry=0x{entry:x} steps={cpu.Steps} ilSteps={cpu.IlSteps} exit=0");
+            return;
+        }
+        Need(false,"v3 ELF did not exit within budget");
+    }
+}

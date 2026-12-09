@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using Chrix.G2;
 using Chrix.X64;
+if(args is ["--v3-elf",var elfPath]){V3Cases.RunElf(elfPath,false);V3Cases.RunElf(elfPath,true);return;}
 if(args is ["--host-math",var fixture]){XmmCases.Run(Path.ChangeExtension(fixture,"xmm.tsv"),true);foreach(var bk in new[]{"mmx","sse2i","x87env"})PackedCases.Run(Path.ChangeExtension(fixture,bk+".tsv"),bk,true);PortableFpCases.Run(Path.ChangeExtension(fixture,"fp64.tsv"),true);HostMathCases.Run();Console.WriteLine("PASS fixed-leaf native arithmetic and architectural state");return;}
 byte[] ram=new byte[12*4096];var cpu=new Cpu(new Physical(ram));
 void Pte(int frame,int entry,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(ram.AsSpan(frame*4096+entry*8),value);
@@ -26,3 +27,4 @@ foreach(string bank in new[]{"mmx","sse2i","x87env"})PackedCases.Run(Path.Change
 var fp=args.Length>1?args[1]:Path.ChangeExtension(args[0],"fp64.tsv");PortableFpCases.Run(fp);
 Console.WriteLine("PASS 288 native scalar binary64 vectors; oracle.fp64.tsv sha256="+Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(fp))));
 var rot=args.Length>2?args[2]:Path.ChangeExtension(args[0],"rotate.tsv");RotateCases.Run(rot);
+V3Cases.Run();

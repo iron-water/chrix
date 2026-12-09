@@ -2,8 +2,9 @@
 Never dispatch an unverified struct-bearing syscall through the arm64 table.
 """
 from pathlib import Path
-import subprocess,sys
+import os,subprocess,sys
 k=Path(sys.argv[1])
+xfp4=os.environ.get('CHRIX_X64_XFP4','0')=='1'
 def orig(f):return subprocess.check_output(['git','-C',str(k),'show','HEAD:'+f]).decode()
 def put(f,s):
     p=k/f
@@ -16,12 +17,12 @@ def sub(f,*pairs,prepared=False):
     put(f,s)
 sub('arch/wasm/Makefile',('UTS_MACHINE := aarch64','UTS_MACHINE := x86_64'),prepared=True)
 sub('arch/wasm/include/asm/processor.h',('<< 48','<< 47'))
-sub('arch/wasm/include/asm/processor.h',('struct thread_struct {','struct thread_struct {\n\tunsigned int chrix_simd_fault; /* synchronous SIMD signal frame */'),prepared=True)
+sub('arch/wasm/include/asm/processor.h',('struct thread_struct {','struct thread_struct {\n\tunsigned int chrix_simd_fault; /* synchronous SIMD signal frame */\n\tu64 chrix_xcr0;\n\tu64 chrix_ymmh[16][2]; /* XFP4: YMM0..15 high 128-bit state for XSAVE */'),prepared=True)
 sub('arch/wasm/include/asm/elf.h',('EM_AARCH64','EM_X86_64'),('("aarch64")','("x86_64")'),('(kw_elf_hwcap)','(0UL)'))
 sub('arch/wasm/include/asm/syscall.h',('AUDIT_ARCH_AARCH64','AUDIT_ARCH_X86_64'))
-sub('arch/wasm/kernel/process.c',('regs->user.pc = pc;','regs->user.nzcv = 0x202; regs->user.fpcr = 0x1f80; regs->user.v[16][0] = 0x37f; regs->user.pc = pc;'))
+sub('arch/wasm/kernel/process.c',('regs->user.pc = pc;','regs->user.nzcv = 0x202; regs->user.fpcr = 0x1f80; regs->user.v[16][0] = 0x37f; current->thread.chrix_xcr0 = 7; memset(current->thread.chrix_ymmh, 0, sizeof(current->thread.chrix_ymmh)); regs->user.pc = pc;'))
 sub('arch/wasm/kernel/traps.c',('do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);','do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);'), # x64 #GP
-    ('ev = kw_run(cpu, &regs->user);','regs->user._pad = 0x58465033; /* XFP3: tagged x87 #MF, #AC, #SS, SIMD #XM */\n\t\tev = kw_run(cpu, &regs->user);'),
+    ('ev = kw_run(cpu, &regs->user);',f'regs->user._pad = {"0x58465034 /* XFP4: XSAVE/YMM_Hi128 + x86-64-v3 */" if xfp4 else "0x58465033 /* XFP3: tagged x87 #MF, #AC, #SS, SIMD #XM */"};\n\t\tev = kw_run(cpu, &regs->user);'),
     ('case KW_EV_ILLEGAL:\n', '''case KW_EV_ILLEGAL:
 			if (cpu->ev.insn == 0x5844363444450000ULL) { do_user_trap(regs, SIGFPE, FPE_INTDIV, regs->user.pc); break; }
 			if (cpu->ev.insn == 0x5844363441440011ULL) { do_user_trap(regs, SIGBUS, BUS_ADRALN, 0); break; }
