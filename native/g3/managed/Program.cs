@@ -64,9 +64,38 @@ internal static class Program
         long tBoot=stats?System.Diagnostics.Stopwatch.GetTimestamp():0;
         long kernelTicks=0,ioTicks=0,copyTicks=0,runTicks=0;
         Exception? secError=null;
+        static bool SyscallMayTouchCode(Mmu m,long nr,ulong a0,ulong a1,ulong a2,ulong a3,ulong a4)=>nr switch{
+            1 or 2 or 3 or 8 or 10 or 12 or 15 or 18 or 20 or 21 or 24 or 32 or 33 or 39 or 42 or 44 or 46 or 48 or 49 or 50 or 54 or
+            72 or 73 or 74 or 75 or 76 or 77 or 80 or 81 or 82 or 83 or 84 or 85 or 86 or 87 or 88 or 90 or 91 or 92 or 93 or 94 or 95 or
+            102 or 104 or 107 or 108 or 110 or 111 or 112 or 121 or 158 or 186 or 200 or 218 or 233 or 234 or 257 or 258 or 260 or 261 or
+            263 or 264 or 265 or 266 or 268 or 269 or 273 or 280 or 284 or 285 or 290 or 291 or 292 or 316 or 334 or 437 or 439 => false,
+            202 => m.RangeTouchesCodeFrame(a0,4),
+            0 or 17 or 217 or 89 => m.RangeTouchesCodeFrame(a1,a2),
+            4 or 5 or 6 => m.RangeTouchesCodeFrame(a1,144),
+            7 or 271 => a1>4096||m.RangeTouchesCodeFrame(a0,a1*8),
+            13 => a2!=0&&m.RangeTouchesCodeFrame(a2,32),
+            14 => a2!=0&&m.RangeTouchesCodeFrame(a2,16),
+            22 or 293 => m.RangeTouchesCodeFrame(a0,8),
+            35 => a1!=0&&m.RangeTouchesCodeFrame(a1,16),
+            61 => (a1!=0&&m.RangeTouchesCodeFrame(a1,4))||(a3!=0&&m.RangeTouchesCodeFrame(a3,144)),
+            79 => m.RangeTouchesCodeFrame(a0,a1),
+            96 => m.RangeTouchesCodeFrame(a0,16)||(a1!=0&&m.RangeTouchesCodeFrame(a1,8)),
+            97 => m.RangeTouchesCodeFrame(a1,16),
+            98 => m.RangeTouchesCodeFrame(a1,144),
+            137 or 138 => m.RangeTouchesCodeFrame(a1,120),
+            228 or 229 => a1!=0&&m.RangeTouchesCodeFrame(a1,16),
+            230 => a3!=0&&m.RangeTouchesCodeFrame(a3,16),
+            232 or 281 => a2>4096||m.RangeTouchesCodeFrame(a1,a2*12),
+            262 => m.RangeTouchesCodeFrame(a2,144),
+            267 => m.RangeTouchesCodeFrame(a2,a3),
+            302 => a3!=0&&m.RangeTouchesCodeFrame(a3,16),
+            318 => m.RangeTouchesCodeFrame(a0,a1),
+            332 => m.RangeTouchesCodeFrame(a4,256),
+            _ => true,
+        };
         int RunVcpuLoop(uint vcpuId,int rc){
             Engine? cpu=null;Chrix.X64.Cpu? x64=null;
-            nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong epoch=0,localHandoffs=0;
+            nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong epoch=0,localHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true;
             ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off); uint IO(int off)=>(uint)Marshal.ReadInt32(io,off);
             while(rc is 256 or 257){if(tid!=GetCurrentThreadId())throw new InvalidDataException("rendezvous thread");
                 if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(mib<<20))throw new InvalidDataException("device packet");
@@ -85,8 +114,15 @@ internal static class Program
                     }
                     x64.M.Context(Field(8),Field(16));
                     x64.IrqWordPtr=g2_irq_ptr();
-                    long tr0=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;var trap=x64.RunNative(box+120,Field(24),Field(32),Field(48)!=0,Field(88));
+                    ulong curRsp=(ulong)Marshal.ReadInt64(box,120+248);
+                    bool bumpSlice=needCodeBump||cpus>1||(curRsp!=prevRsp&&x64.M.RangeTouchesCodeFrame(curRsp,2048));
+                    long tr0=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;var trap=x64.RunNative(box+120,Field(24),Field(32),Field(48)!=0,Field(88),bumpSlice);
                     long tk0=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(stats&&vcpuId==0)runTicks+=tk0-tr0;
+                    prevRsp=(ulong)Marshal.ReadInt64(box,120+248);
+                    if(cpus>1)needCodeBump=true;
+                    else if(trap is Kind.Interrupt or Kind.Budget or Kind.Fault)needCodeBump=false;
+                    else if(trap==Kind.Syscall)needCodeBump=SyscallMayTouchCode(x64.M,Marshal.ReadInt64(box,120+64),(ulong)Marshal.ReadInt64(box,120+0),(ulong)Marshal.ReadInt64(box,120+8),(ulong)Marshal.ReadInt64(box,120+16),(ulong)Marshal.ReadInt64(box,120+24),(ulong)Marshal.ReadInt64(box,120+32));
+                    else needCodeBump=true;
                     localHandoffs++;if(observe!=null)Sample(trap);
                     rc=g2_resume(trap,x64.Direction,x64.Address,x64.Instruction,x64.Left,x64.Count);
                     if(stats&&vcpuId==0)kernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk0;continue;

@@ -25,7 +25,8 @@ internal sealed partial class Cpu
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void EnsureYmm(bool dirty){
-        if(!ymmLoaded){
+        if(aotYmmPending)PullAotYmm();
+        else if(!ymmLoaded){
             nint nb=nativeBox;
             if(nb!=IntPtr.Zero&&trapAbi==XsaveTrapAbi){
                 Xcr0=(ulong)Marshal.ReadInt64(nb,800);
@@ -34,7 +35,7 @@ internal sealed partial class Cpu
             }
             ymmLoaded=true;
         }
-        if(dirty)ymmDirty=true;
+        if(dirty){ymmDirty=true;aotYmmSynced=false;}
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -58,8 +59,170 @@ internal sealed partial class Cpu
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void SetXmmVex(int idx,Vector128<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v;ymmHi[idx]=Vector128<byte>.Zero;xmmDirty=true;}
 
-    internal Vector128<byte> ReadYmmHi(int idx)=>ymmHi[idx];
-    internal void WriteYmmHi(int idx,Vector128<byte> v)=>ymmHi[idx]=v;
+    internal Vector128<byte> ReadYmmHi(int idx){if(aotYmmPending)PullAotYmm();return ymmHi[idx];}
+    internal void WriteYmmHi(int idx,Vector128<byte> v){if(aotYmmPending)PullAotYmm();ymmHi[idx]=v;aotYmmSynced=false;}
+
+    // Zero-exception VEX fast executor for Block/BlockIL (matches ExecVex/TryExecBmi/ExecVex0F 1:1).
+    // Returns: 0 = ok, 1 = SMC on store, 2 = page/alignment fault (M.Faulted / M.Misaligned set).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal int ExecVexFast(int kind,int w,int dst,int src,uint meta,ulong ea,bool isMem){
+        int vvvv=(int)(meta&15U);
+        bool is256=(meta&16U)!=0;
+        byte imm=(byte)(meta>>8);
+        if(kind is 36 or 37){ // VZEROUPPER / VZEROALL
+            if(kind==37)EnsureXmm(true);
+            EnsureYmm(true);
+            for(int i=0;i<16;i++){ymmHi[i]=Vector128<byte>.Zero;if(kind==37)xmm[i]=Vector128<byte>.Zero;}
+            return 0;
+        }
+        if(kind is >=16 and <=23){ // BMI1 / BMI2
+            bool w64=w==8;
+            ulong sv=isMem?(w64?M.TryRead8(ea):M.TryRead4(ea)):(w64?r[src]:(uint)r[src]);
+            if(isMem&&M.Faulted)return 2;
+            switch(kind){
+                case 16:{ // ANDN
+                    ulong a=w64?r[vvvv]:(uint)r[vvvv];
+                    ulong res=w64?Bmi1.X64.AndNot(a,sv):Bmi1.AndNot((uint)a,(uint)sv);
+                    r[dst]=w64?res:(uint)res;
+                    flags=(flags&~(CF|OF|ZF|SF|AF|PF))|(res==0?ZF:0)|((res&(w64?1UL<<63:1UL<<31))!=0?SF:0);
+                    return 0;
+                }
+                case 17:case 18:case 19:{ // BLSR / BLSMSK / BLSI
+                    ulong res=kind switch{
+                        17=>w64?Bmi1.X64.ResetLowestSetBit(sv):Bmi1.ResetLowestSetBit((uint)sv),
+                        18=>w64?Bmi1.X64.GetMaskUpToLowestSetBit(sv):Bmi1.GetMaskUpToLowestSetBit((uint)sv),
+                        _=>w64?Bmi1.X64.ExtractLowestSetBit(sv):Bmi1.ExtractLowestSetBit((uint)sv),
+                    };
+                    r[dst]=w64?res:(uint)res;
+                    uint cf=kind==19?(sv!=0?CF:0):(sv==0?CF:0);
+                    flags=(flags&~(CF|OF|ZF|SF|AF|PF))|cf|(res==0?ZF:0)|((res&(w64?1UL<<63:1UL<<31))!=0?SF:0);
+                    return 0;
+                }
+                case 20:case 21:case 22:{ // SHLX / SARX / SHRX
+                    int cnt=(int)(r[vvvv]&(w64?63UL:31UL));
+                    ulong res=kind switch{
+                        20=>w64?(sv<<cnt):(uint)((uint)sv<<cnt),
+                        21=>w64?(ulong)((long)sv>>cnt):(uint)((int)(uint)sv>>cnt),
+                        _=>w64?(sv>>cnt):(uint)((uint)sv>>cnt),
+                    };
+                    r[dst]=w64?res:(uint)res;return 0;
+                }
+                default:{ // 23: RORX
+                    ulong res=w64?BitOperations.RotateRight(sv,imm&63):BitOperations.RotateRight((uint)sv,imm&31);
+                    r[dst]=w64?res:(uint)res;return 0;
+                }
+            }
+        }
+        EnsureXmm(false);EnsureYmm(false);
+        if(kind<=3){ // VMOVUPS/D/APS/D/DQU/DQA (0=ld_u,1=st_u,2=ld_a,3=st_a)
+            bool store=(kind&1)!=0,aligned=(kind&2)!=0;
+            if(is256){
+                if(store){
+                    var v=GetYmm(src);
+                    if(isMem){if(aligned&&(ea&31)!=0)return M.SetMisaligned(ea,Access.Write);return M.TryWrite32(ea,v);}
+                    SetYmm(dst,v);return 0;
+                }
+                Vector256<byte> lv;
+                if(isMem){if(aligned&&(ea&31)!=0)return M.SetMisaligned(ea,Access.Read);lv=M.TryRead32(ea);if(M.Faulted)return 2;}
+                else lv=GetYmm(src);
+                SetYmm(dst,lv);return 0;
+            }
+            if(store){
+                var v=xmm[src];
+                if(isMem){if(aligned&&(ea&15)!=0)return M.SetMisaligned(ea,Access.Write);return M.TryWrite16(ea,v);}
+                SetXmmVex(dst,v);return 0;
+            }
+            Vector128<byte> l128;
+            if(isMem){if(aligned&&(ea&15)!=0)return M.SetMisaligned(ea,Access.Read);l128=M.TryRead16(ea);if(M.Faulted)return 2;}
+            else l128=xmm[src];
+            SetXmmVex(dst,l128);return 0;
+        }
+        if(kind<=7){ // VMOVSS/SD (4=ss_ld,5=ss_st,6=sd_ld,7=sd_st)
+            bool isD=kind>=6,store=(kind&1)!=0;
+            if(!store){
+                if(isMem){
+                    if(isD){ulong v=M.TryRead8(ea);if(M.Faulted)return 2;SetXmmVex(dst,Vector128.Create(v,0UL).AsByte());}
+                    else{uint v=(uint)M.TryRead4(ea);if(M.Faulted)return 2;SetXmmVex(dst,Vector128.Create(v,0U,0U,0U).AsByte());}
+                }else{
+                    if(isD)SetXmmVex(dst,Vector128.Create(xmm[src].AsUInt64().GetElement(0),xmm[vvvv].AsUInt64().GetElement(1)).AsByte());
+                    else SetXmmVex(dst,xmm[vvvv].AsUInt32().WithElement(0,xmm[src].AsUInt32().GetElement(0)).AsByte());
+                }
+                return 0;
+            }
+            if(isMem){
+                return isD?M.TryWrite8(ea,xmm[src].AsUInt64().GetElement(0)):M.TryWrite4(ea,xmm[src].AsUInt32().GetElement(0));
+            }
+            if(isD)SetXmmVex(dst,Vector128.Create(xmm[src].AsUInt64().GetElement(0),xmm[vvvv].AsUInt64().GetElement(1)).AsByte());
+            else SetXmmVex(dst,xmm[vvvv].AsUInt32().WithElement(0,xmm[src].AsUInt32().GetElement(0)).AsByte());
+            return 0;
+        }
+        if(kind<=11){ // VMOVQ/D (8=q_ld,9=q_st,10=gpr2xmm,11=xmm2gpr)
+            if(kind==8){
+                ulong v=isMem?M.TryRead8(ea):xmm[src].AsUInt64().GetElement(0);
+                if(isMem&&M.Faulted)return 2;
+                SetXmmVex(dst,Vector128.Create(v,0UL).AsByte());return 0;
+            }
+            if(kind==9){
+                ulong v=xmm[src].AsUInt64().GetElement(0);
+                if(isMem)return M.TryWrite8(ea,v);
+                SetXmmVex(dst,Vector128.Create(v,0UL).AsByte());return 0;
+            }
+            if(kind==10){
+                ulong v=isMem?(w==8?M.TryRead8(ea):M.TryRead4(ea)):(w==8?r[src]:(uint)r[src]);
+                if(isMem&&M.Faulted)return 2;
+                SetXmmVex(dst,Vector128.Create(v,0UL).AsByte());return 0;
+            }
+            ulong q=xmm[src].AsUInt64().GetElement(0);
+            if(isMem)return w==8?M.TryWrite8(ea,q):M.TryWrite4(ea,(uint)q);
+            r[dst]=w==8?q:(uint)q;return 0;
+        }
+        if(kind<=15){ // VAND/VANDN/VOR/VXOR (12..15)
+            if(is256){
+                var a=GetYmm(vvvv);
+                var b=isMem?M.TryRead32(ea):GetYmm(src);
+                if(isMem&&M.Faulted)return 2;
+                var res=kind switch{12=>Vector256.BitwiseAnd(a,b),13=>Avx2.AndNot(a,b),14=>Vector256.BitwiseOr(a,b),_=>Vector256.Xor(a,b)};
+                SetYmm(dst,res);return 0;
+            }
+            {
+                var a=xmm[vvvv];
+                var b=isMem?M.TryRead16(ea):xmm[src];
+                if(isMem&&M.Faulted)return 2;
+                var res=kind switch{12=>Vector128.BitwiseAnd(a,b),13=>Sse2.AndNot(a,b),14=>Vector128.BitwiseOr(a,b),_=>Vector128.Xor(a,b)};
+                SetXmmVex(dst,res);return 0;
+            }
+        }
+        if(kind==24){ // VCVTSI2SD (w=4 or 8)
+            ulong raw=isMem?(w==8?M.TryRead8(ea):M.TryRead4(ea)):(w==8?r[src]:(uint)r[src]);
+            if(isMem&&M.Faulted)return 2;
+            double dv=w==8?(double)(long)raw:(double)(int)raw;
+            SetXmmVex(dst,Vector128.Create(dv,xmm[vvvv].AsDouble().GetElement(1)).AsByte());return 0;
+        }
+        if(kind==25){ // VCVTTSD2SI (w=4 or 8)
+            ulong raw=isMem?M.TryRead8(ea):xmm[src].AsUInt64().GetElement(0);
+            if(isMem&&M.Faulted)return 2;
+            double d=BitConverter.UInt64BitsToDouble(raw),y=Math.Truncate(d);
+            double lim=w==8?9223372036854775808.0:2147483648.0;
+            ulong v=double.IsFinite(y)&&y>=-lim&&y<lim?(w==8?(ulong)(long)y:(uint)(int)y):(w==8?0x8000_0000_0000_0000UL:0x8000_0000UL);
+            r[dst]=w==8?v:(uint)v;return 0;
+        }
+        if(kind<=30){ // VADD/VSUB/VMUL/VDIV/VSQRT SD (26..30)
+            var a=xmm[vvvv].AsDouble();
+            Vector128<double> b;
+            if(isMem){ulong raw=M.TryRead8(ea);if(M.Faulted)return 2;b=Vector128.CreateScalar(BitConverter.UInt64BitsToDouble(raw));}
+            else b=xmm[src].AsDouble();
+            var res=kind switch{26=>Sse2.AddScalar(a,b),27=>Sse2.SubtractScalar(a,b),28=>Sse2.MultiplyScalar(a,b),29=>Sse2.DivideScalar(a,b),_=>Sse2.SqrtScalar(a,b)};
+            SetXmmVex(dst,res.AsByte());return 0;
+        }
+        { // VADD/VSUB/VMUL/VDIV/VSQRT SS (31..35)
+            var a=xmm[vvvv].AsSingle();
+            Vector128<float> b;
+            if(isMem){uint raw=(uint)M.TryRead4(ea);if(M.Faulted)return 2;b=Vector128.CreateScalar(BitConverter.UInt32BitsToSingle(raw));}
+            else b=xmm[src].AsSingle();
+            var res=kind switch{31=>Sse.AddScalar(a,b),32=>Sse.SubtractScalar(a,b),33=>Sse.MultiplyScalar(a,b),34=>Sse.DivideScalar(a,b),_=>Sse.SqrtScalar(a,b)};
+            SetXmmVex(dst,res.AsByte());return 0;
+        }
+    }
 
     // XSAVE (0F AE /4), XRSTOR (0F AE /5), XSAVEOPT (0F AE /6) for XCR0={x87,SSE,AVX}.
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -231,7 +394,7 @@ internal sealed partial class Cpu
                 break;
             }
         }
-        xmm[dst]=res.AsByte();xmmDirty=true;return 0;
+        xmm[dst]=res.AsByte();MarkXmmDirty();return 0;
     }
 
     // MOVBE load (0F 38 F0) / store (0F 38 F1), 16/32/64-bit

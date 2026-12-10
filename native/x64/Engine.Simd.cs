@@ -17,9 +17,13 @@ internal sealed partial class Cpu
     bool xmmLoaded,xmmDirty;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    void MarkXmmDirty(){xmmDirty=true;aotXmmSynced=false;}
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void EnsureXmm(bool dirty){
-        if(!xmmLoaded)LoadXmm();
-        if(dirty)xmmDirty=true;
+        if(aotXmmPending)PullAotXmm();
+        else if(!xmmLoaded)LoadXmm();
+        if(dirty){xmmDirty=true;aotXmmSynced=false;}
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -98,7 +102,7 @@ internal sealed partial class Cpu
                     if(kind==2&&(ea&15)!=0)return M.SetMisaligned(ea,Access.Read);
                     v=M.TryRead16(ea);if(M.Faulted)return 2;
                 }else v=xmm[src];
-                xmm[dst]=v;xmmDirty=true;return 0;
+                xmm[dst]=v;MarkXmmDirty();return 0;
             }
             case 1:case 3:{
                 var v=xmm[src];
@@ -106,54 +110,54 @@ internal sealed partial class Cpu
                     if(kind==3&&(ea&15)!=0)return M.SetMisaligned(ea,Access.Write);
                     return M.TryWrite16(ea,v);
                 }
-                xmm[dst]=v;xmmDirty=true;return 0;
+                xmm[dst]=v;MarkXmmDirty();return 0;
             }
             case 4:{
                 ulong v=isMem?M.TryRead8(ea):xmm[src].AsUInt64().GetElement(0);
                 if(isMem&&M.Faulted)return 2;
-                xmm[dst]=Vector128.Create(v,0UL).AsByte();xmmDirty=true;return 0;
+                xmm[dst]=Vector128.Create(v,0UL).AsByte();MarkXmmDirty();return 0;
             }
             case 5:{
                 ulong v=xmm[src].AsUInt64().GetElement(0);
                 if(isMem)return M.TryWrite8(ea,v);
-                xmm[dst]=Vector128.Create(v,0UL).AsByte();xmmDirty=true;return 0;
+                xmm[dst]=Vector128.Create(v,0UL).AsByte();MarkXmmDirty();return 0;
             }
             case 6:{
                 if(isMem){ulong v=M.TryRead8(ea);if(M.Faulted)return 2;xmm[dst]=Vector128.Create(v,0UL).AsByte();}
                 else{ulong lo=xmm[src].AsUInt64().GetElement(0),hi=xmm[dst].AsUInt64().GetElement(1);xmm[dst]=Vector128.Create(lo,hi).AsByte();}
-                xmmDirty=true;return 0;
+                MarkXmmDirty();return 0;
             }
             case 7:{
                 ulong lo=xmm[src].AsUInt64().GetElement(0);
                 if(isMem)return M.TryWrite8(ea,lo);
-                ulong hi=xmm[dst].AsUInt64().GetElement(1);xmm[dst]=Vector128.Create(lo,hi).AsByte();xmmDirty=true;return 0;
+                ulong hi=xmm[dst].AsUInt64().GetElement(1);xmm[dst]=Vector128.Create(lo,hi).AsByte();MarkXmmDirty();return 0;
             }
             case 8:{
                 if(isMem){uint v=(uint)M.TryRead4(ea);if(M.Faulted)return 2;xmm[dst]=Vector128.Create(v,0U,0U,0U).AsByte();}
                 else{uint lo=xmm[src].AsUInt32().GetElement(0);xmm[dst]=xmm[dst].AsUInt32().WithElement(0,lo).AsByte();}
-                xmmDirty=true;return 0;
+                MarkXmmDirty();return 0;
             }
             case 9:{
                 uint lo=xmm[src].AsUInt32().GetElement(0);
                 if(isMem)return M.TryWrite4(ea,lo);
-                xmm[dst]=xmm[dst].AsUInt32().WithElement(0,lo).AsByte();xmmDirty=true;return 0;
+                xmm[dst]=xmm[dst].AsUInt32().WithElement(0,lo).AsByte();MarkXmmDirty();return 0;
             }
             case 10:{
                 ulong v=isMem?(w==8?M.TryRead8(ea):M.TryRead4(ea)):(w==8?r[src]:(uint)r[src]);
                 if(isMem&&M.Faulted)return 2;
-                xmm[dst]=Vector128.Create(v,0UL).AsByte();xmmDirty=true;return 0;
+                xmm[dst]=Vector128.Create(v,0UL).AsByte();MarkXmmDirty();return 0;
             }
             case 11:{
                 ulong v=xmm[src].AsUInt64().GetElement(0);
                 if(isMem)return w==8?M.TryWrite8(ea,v):M.TryWrite4(ea,(uint)v);
                 r[dst]=w==8?v:(uint)v;return 0;
             }
-            case 12:{ulong lo=M.TryRead8(ea);if(M.Faulted)return 2;xmm[dst]=xmm[dst].AsUInt64().WithElement(0,lo).AsByte();xmmDirty=true;return 0;}
+            case 12:{ulong lo=M.TryRead8(ea);if(M.Faulted)return 2;xmm[dst]=xmm[dst].AsUInt64().WithElement(0,lo).AsByte();MarkXmmDirty();return 0;}
             case 13:return M.TryWrite8(ea,xmm[src].AsUInt64().GetElement(0));
-            case 14:{ulong hi=M.TryRead8(ea);if(M.Faulted)return 2;xmm[dst]=xmm[dst].AsUInt64().WithElement(1,hi).AsByte();xmmDirty=true;return 0;}
+            case 14:{ulong hi=M.TryRead8(ea);if(M.Faulted)return 2;xmm[dst]=xmm[dst].AsUInt64().WithElement(1,hi).AsByte();MarkXmmDirty();return 0;}
             case 15:return M.TryWrite8(ea,xmm[src].AsUInt64().GetElement(1));
-            case 16:{ulong hi=xmm[src].AsUInt64().GetElement(1);xmm[dst]=xmm[dst].AsUInt64().WithElement(0,hi).AsByte();xmmDirty=true;return 0;}
-            case 17:{ulong lo=xmm[src].AsUInt64().GetElement(0);xmm[dst]=xmm[dst].AsUInt64().WithElement(1,lo).AsByte();xmmDirty=true;return 0;}
+            case 16:{ulong hi=xmm[src].AsUInt64().GetElement(1);xmm[dst]=xmm[dst].AsUInt64().WithElement(0,hi).AsByte();MarkXmmDirty();return 0;}
+            case 17:{ulong lo=xmm[src].AsUInt64().GetElement(0);xmm[dst]=xmm[dst].AsUInt64().WithElement(1,lo).AsByte();MarkXmmDirty();return 0;}
             default:return 0;
         }
     }
@@ -200,7 +204,7 @@ internal sealed partial class Cpu
                 48=>imm>=16?Vector128<byte>.Zero:ShiftRightBytes(a,imm),
                 _=>imm>=16?Vector128<byte>.Zero:ShiftLeftBytes(a,imm),
             };
-            xmmDirty=true;return 0;
+            MarkXmmDirty();return 0;
         }
         Vector128<byte> b;
         if(isMem){
@@ -274,7 +278,7 @@ internal sealed partial class Cpu
             },
         };
 #pragma warning restore CA1857
-        xmm[dst]=res;xmmDirty=true;return 0;
+        xmm[dst]=res;MarkXmmDirty();return 0;
     }
 
     static Vector128<byte> ShiftRightBytes(Vector128<byte> a,byte n)=>n switch{
@@ -347,7 +351,7 @@ internal sealed partial class Cpu
                 if((v<-(1L<<53)||v>(1L<<53))&&(d>=9223372036854775808.0||(long)d!=v))Sticky(32);
             }
             ulong hi=xmm[dst].AsUInt64().GetElement(1);
-            xmm[dst]=Vector128.Create(BitConverter.DoubleToUInt64Bits(d),hi).AsByte();xmmDirty=true;
+            xmm[dst]=Vector128.Create(BitConverter.DoubleToUInt64Bits(d),hi).AsByte();MarkXmmDirty();
             return 0;
         }
         { // kind==5: CVTTSD2SI (w=4 or 8)

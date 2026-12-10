@@ -22,6 +22,49 @@ struct OwnedStage {
     GUID id{};std::wstring owner,reader,name;fs::path path;PSID sid=nullptr;bool ownsProfile=false,createdStage=false;
     H stage,profileDir;std::vector<std::unique_ptr<File>> files;
     ~OwnedStage(){if(sid)FreeSid(sid);} // no blind destructor retry or sweeping of an old path
+    static bool has_ac_rx(const fs::path &p){
+        PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;std::wstring s=p.wstring();
+        if(GetNamedSecurityInfoW(s.data(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,&dacl,nullptr,&sd)!=ERROR_SUCCESS)return false;
+        bool ok=false;PSID acSid=nullptr;
+        if(dacl&&ConvertStringSidToSidW(L"S-1-15-2-1",&acSid)){
+            ACL_SIZE_INFORMATION info{};
+            if(GetAclInformation(dacl,&info,sizeof(info),AclSizeInformation)){
+                const DWORD need=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;
+                for(DWORD i=0;i<info.AceCount;i++){
+                    PACE_HEADER hdr=nullptr;
+                    if(GetAce(dacl,i,(LPVOID*)&hdr)&&hdr->AceType==ACCESS_ALLOWED_ACE_TYPE){
+                        auto *ace=(ACCESS_ALLOWED_ACE*)hdr;
+                        if(EqualSid(&ace->SidStart,acSid)&&((ace->Mask&need)==need)){ok=true;break;}
+                    }
+                }
+            }
+            LocalFree(acSid);
+        }
+        if(sd)LocalFree(sd);return ok;
+    }
+    void write_text(const wchar_t *leaf,const std::string &content){
+        H out;auto entry=std::make_unique<File>();entry->name=path/leaf;
+        open_file(out,entry->name,GENERIC_WRITE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,CREATE_NEW,FILE_ATTRIBUTE_NORMAL);
+        entry->id=identity(out.v,false);files.push_back(std::move(entry));auto &f=*files.back();
+        DWORD w=0;check(!!WriteFile(out.v,content.data(),(DWORD)content.size(),&w,nullptr)&&w==content.size(),"write stage text");
+        acl(f.name,owner,reader);out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        check(same(f.id,identity(f.pin.v,false)),"stage text changed");
+    }
+    void stage_aot(const fs::path &aot){
+        // Zero-copy read-execute sharing for immutable chrix-aot.dll: avoids copying 50-170 MiB on every
+        // lightweight boot while keeping AppContainer strictly read-execute-only and non-reparse verified.
+        H in;open_file(in,aot,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        identity(in.v,false);in.close();
+        if(!has_ac_rx(aot)){try{acl(aot,owner,L"AC");}catch(...){}}
+        if(has_ac_rx(aot)){
+            std::wstring ws=fs::canonical(aot).wstring();
+            int need=WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),nullptr,0,nullptr,nullptr);
+            if(need>0){std::string utf8((size_t)need,'\0');
+                if(WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),utf8.data(),need,nullptr,nullptr)==need){
+                    write_text(L"aot.path",utf8);return;}}
+        }
+        copy(aot,L"chrix-aot.dll");
+    }
     void copy(const fs::path &src,const wchar_t *leaf){
         H in,out;open_file(in,src,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN);
         auto entry=std::make_unique<File>();entry->name=path/leaf;
@@ -50,7 +93,7 @@ struct OwnedStage {
         if(!fs::exists(base/L"self-contained-v1"))for(auto f:{L"Chrix.Worker.dll",L"Chrix.Worker.runtimeconfig.json",L"Chrix.Worker.deps.json"})copy(base/f,f);
         if(kernelOverride&&*kernelOverride)copy(fs::path(kernelOverride),L"chrix-kernel.dll");
         else copy((machine==62?base.parent_path()/L"x64":base)/L"chrix-kernel.dll",L"chrix-kernel.dll");
-        if(machine==62){auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))copy(aot,L"chrix-aot.dll");}
+        if(machine==62){auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_aot(aot);}
         copy(initrd,L"boot.cpio");
     }
     bool retire(){bool ok=true;auto deadline=GetTickCount64()+10000; // a terminated PE mapping may still be winding down

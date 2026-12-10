@@ -6,6 +6,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Chrix.G2;
 
 namespace Chrix.X64;
@@ -18,7 +19,7 @@ internal sealed partial class Cpu
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint AotU32Fn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotMarkFn(uint vcpuId, uint frame);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotInvFn(uint frame);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotRunFn([In, Out] ulong[] state);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotRunFn(nint state);
 
     sealed class AotLibrary
     {
@@ -36,26 +37,74 @@ internal sealed partial class Cpu
     static bool SharedAotTried;
 
     AotLibrary? aotLib;
-    readonly ulong[] aotState = new ulong[101]; // 808 bytes, 1:1 with AotState in aot_runtime.h
+    bool aotXmmSynced, aotYmmSynced, aotXmmPending, aotYmmPending;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void PullAotXmm()
+    {
+        r.AsSpan(21, 32).CopyTo(MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)));
+        xmmLoaded = true;
+        xmmDirty = true;
+        aotXmmPending = false;
+    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void PullAotYmm()
+    {
+        r.AsSpan(53, 32).CopyTo(MemoryMarshal.Cast<Vector128<byte>, ulong>(ymmHi.AsSpan(0, 16)));
+        ymmLoaded = true;
+        ymmDirty = true;
+        aotYmmPending = false;
+    }
+    GCHandle aotStateHandle;
+    nint aotStatePtr;
     readonly ulong[] aotCodeFrames = new ulong[(1536 * 256 / 64) + 2];
     const int AotRejectSize = 65536, AotRejectMask = AotRejectSize - 1;
     readonly ulong[] aotRejectKeys = new ulong[AotRejectSize];
+    struct NonAotFrameEntry { internal uint Frame, Gen; internal ulong Epoch; }
+    const int NonAotCacheSize = 16384, NonAotCacheMask = NonAotCacheSize - 1;
+    readonly NonAotFrameEntry[] aotNonAotCache = new NonAotFrameEntry[NonAotCacheSize];
+    ~Cpu() { if (aotStateHandle.IsAllocated) aotStateHandle.Free(); }
     internal bool UsingAot => aotLib != null;
     internal bool DiagnoseAotTrace { get; set; }
     ulong aotTraceCounter;
     internal bool IsKnownAotFrame(uint frame) { uint pg = frame >> 12; return (pg >> 6) < (uint)aotCodeFrames.Length && (aotCodeFrames[pg >> 6] & (1UL << (int)(pg & 63))) != 0; }
-    void SetKnownAotFrame(uint frame) { uint pg = frame >> 12; if ((pg >> 6) < (uint)aotCodeFrames.Length) aotCodeFrames[pg >> 6] |= 1UL << (int)(pg & 63); }
+    void SetKnownAotFrame(uint frame)
+    {
+        uint pg = frame >> 12;
+        if ((pg >> 6) < (uint)aotCodeFrames.Length)
+        {
+            ulong bit = 1UL << (int)(pg & 63);
+            if ((aotCodeFrames[pg >> 6] & bit) == 0)
+            {
+                aotCodeFrames[pg >> 6] |= bit;
+                cacheEpoch += 0x100000000UL;
+            }
+        }
+    }
     void ClearKnownAotFrame(uint frame) { uint pg = frame >> 12; if ((pg >> 6) < (uint)aotCodeFrames.Length) aotCodeFrames[pg >> 6] &= ~(1UL << (int)(pg & 63)); }
     static int AotRejectIdx(uint paddr) => (int)(((paddr * 0x9e3779b1U) >> 16) & AotRejectMask);
     static ulong AotRejectTag(uint paddr, uint fgen) => ((ulong)(fgen + 1U) << 32) | paddr;
     internal bool IsAotRejected(uint paddr, uint fgen) => aotRejectKeys[AotRejectIdx(paddr)] == AotRejectTag(paddr, fgen);
     void MarkAotRejected(uint paddr, uint fgen) => aotRejectKeys[AotRejectIdx(paddr)] = AotRejectTag(paddr, fgen);
+    static int NonAotFrameIdx(uint frame) => (int)(((frame >> 12) * 0x9e3779b1U) >> 18) & NonAotCacheMask;
+    bool IsNonAotFrame(uint frame, uint fgen, ulong epoch)
+    {
+        if (frame == 0) return false;
+        ref readonly var e = ref aotNonAotCache[NonAotFrameIdx(frame)];
+        return e.Frame == frame && e.Gen == fgen && e.Epoch == epoch;
+    }
+    void MarkNonAotFrame(uint frame, uint fgen, ulong epoch)
+    {
+        if (frame == 0) return;
+        ref var e = ref aotNonAotCache[NonAotFrameIdx(frame)];
+        e.Frame = frame; e.Gen = fgen; e.Epoch = epoch;
+    }
     internal uint VcpuId { get; set; }
     internal ulong AotSteps;
     internal ulong AotEntries;
     internal ulong AotFallbacks;
     internal ulong AotTlbWalks;
-    long aotRunTicks;
+    long aotRunTicks, aotTryCalls, aotSkipNonAot, aotSkipReject, aotZeroDoneFb, aotPosDoneFb, aotYieldCount;
+    readonly Dictionary<int, long> aotFbOps = [];
 
     static AotLibrary? TryLoadAot(string? explicitPath)
     {
@@ -66,8 +115,20 @@ internal sealed partial class Cpu
         }
         else
         {
+            string? target = null;
             string local = Path.Combine(AppContext.BaseDirectory, "chrix-aot.dll");
-            if (!File.Exists(local) || !NativeLibrary.TryLoad(local, out h)) return null;
+            if (File.Exists(local)) target = local;
+            else
+            {
+                string pathFile = Path.Combine(AppContext.BaseDirectory, "aot.path");
+                if (File.Exists(pathFile))
+                {
+                    string candidate = File.ReadAllText(pathFile).Trim();
+                    if (!string.IsNullOrEmpty(candidate) && Path.IsPathFullyQualified(candidate) && File.Exists(candidate))
+                        target = candidate;
+                }
+            }
+            if (target == null || !NativeLibrary.TryLoad(target, out h)) return null;
         }
         try
         {
@@ -90,6 +151,8 @@ internal sealed partial class Cpu
     internal bool EnableAot(string? explicitPath = null)
     {
         if (!OperatingSystem.IsWindows() || M.RamOrigin == IntPtr.Zero) return false;
+        if (!Avx2.IsSupported || !Fma.IsSupported || !Bmi1.IsSupported || !Bmi2.IsSupported || !Aes.IsSupported || !Pclmulqdq.IsSupported)
+            return false;
         AotLibrary? lib;
         if (explicitPath != null)
         {
@@ -104,56 +167,82 @@ internal sealed partial class Cpu
             }
         }
         if (lib == null) return false;
+        if (!aotStateHandle.IsAllocated)
+        {
+            aotStateHandle = GCHandle.Alloc(r, GCHandleType.Pinned);
+            aotStatePtr = aotStateHandle.AddrOfPinnedObject();
+        }
+        r[92] = (ulong)M.RamOrigin;
+        r[93] = M.Ram.First | ((ulong)M.Ram.End << 32);
         aotLib = lib;
         M.OnMarkCodeFrame = frame => lib.MarkCode(VcpuId, frame);
         M.OnInvalidateCodeFrame = frame => { ClearKnownAotFrame(frame); lib.Invalidate(frame); };
         return true;
     }
 
-    const ulong AotMinBudget = 2048UL;
+    const ulong AotMinBudget = 512UL;
 
     // Attempt to run from current rip inside the verified Clang -O2/-O3 AOT DLL.
     // Returns: 0 = continue in C# (fallback/budget/SMC), 1 = return terminal Kind in outKind.
-    int TryRunAot(out Kind outKind)
+    int TryRunAot(bool fromYield, out Kind outKind)
     {
         outKind = Kind.Budget;
         var lib = aotLib;
         ulong aotPoll = Math.Max(pollAt, AotMinBudget);
         if (lib == null || Left <= aotPoll) return 0;
-        bool hasEntryPa = M.TryPeekExec(rip, out uint entryPa);
-        uint entryFrame = hasEntryPa ? (entryPa & ~4095U) : 0U;
-        uint entryGen = hasEntryPa ? M.FrameGen(entryFrame) : 0U;
-        if (hasEntryPa && IsAotRejected(entryPa, entryGen)) return 0;
+        bool isUp = !M.Ram.IsSmp;
+        ulong curEpoch = M.CurrentEpoch ^ M.CurrentRoot;
+        bool hasEntryPa = false;
+        uint entryPa = 0, entryFrame = 0, entryGen = 0;
+        if (!fromYield)
+        {
+            hasEntryPa = M.TryPeekExec(rip, out entryPa);
+            if (hasEntryPa)
+            {
+                entryFrame = entryPa & ~4095U;
+                entryGen = M.FrameGen(entryFrame);
+                if (isUp && IsNonAotFrame(entryFrame, entryGen, curEpoch)) { if (diagnoseStats) aotSkipNonAot++; return 0; }
+                if (IsAotRejected(entryPa, entryGen)) { if (diagnoseStats) aotSkipReject++; return 0; }
+            }
+        }
+        if (diagnoseStats) aotTryCalls++;
 
-        var s = aotState;
-        EnsureXmm(false);
-        r.AsSpan(0, 16).CopyTo(s.AsSpan(0, 16));
+        var s = r; // Unified r[0..15] + AotState[16..100] in a single pinned array (zero GPR copy!)
+        bool v3 = V3Active;
         s[16] = rip;
         s[17] = fs;
         s[18] = gs;
         s[19] = flags | ((ulong)mxcsr << 32);
         s[20] = trapAbi;
-        MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)).CopyTo(s.AsSpan(21, 32));
+        if (!aotXmmSynced)
+        {
+            EnsureXmm(false);
+            MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)).CopyTo(s.AsSpan(21, 32));
+            aotXmmSynced = true;
+        }
+        if (v3 && !aotYmmSynced)
+        {
+            EnsureYmm(false);
+            MemoryMarshal.Cast<Vector128<byte>, ulong>(ymmHi.AsSpan(0, 16)).CopyTo(s.AsSpan(53, 32));
+            aotYmmSynced = true;
+        }
         s[85] = Left;
         s[86] = aotPoll;
         s[87] = 0; // steps_done
-        s[88] = 0; // fault_va
-        s[89] = 0; // fault_access | misaligned
         s[90] = M.CurrentRoot;
         s[91] = M.CurrentEpoch;
-        s[92] = (ulong)M.RamOrigin;
-        s[93] = M.Ram.First | ((ulong)M.Ram.End << 32);
         s[94] = M.RamZero | ((ulong)(uint)M.WritesToCode << 32);
-        s[95] = (V3Active ? 1UL : 0UL) << 32; // new_code_frame=0 | v3_active
-        s[96] = ((ulong)VcpuId << 32);         // xmm_dirty=0 | vcpu_id
+        s[95] = (v3 ? 1UL : 0UL) << 32; // new_code_frame=0 | v3_active
+        s[96] = ((ulong)VcpuId << 32);  // xmm_dirty=0 | vcpu_id
 
         bool diag = diagnoseStats;
         int rc;
         ulong totalDone = 0;
+        nint statePtr = aotStatePtr;
         while (true)
         {
             long t0 = diag ? Stopwatch.GetTimestamp() : 0;
-            rc = lib.Run(s);
+            rc = lib.Run(statePtr);
             if (diag) aotRunTicks += Stopwatch.GetTimestamp() - t0;
 
             ulong done = s[87];
@@ -172,7 +261,7 @@ internal sealed partial class Cpu
                 uint frame = (uint)s[95];
                 SetKnownAotFrame(frame);
                 M.MarkCodeFrameFromAot(frame);
-                s[95] = (V3Active ? 1UL : 0UL) << 32;
+                s[95] = (v3 ? 1UL : 0UL) << 32;
                 s[85] = Left;
                 aotPoll = Math.Max(pollAt, AotMinBudget);
                 s[86] = aotPoll;
@@ -182,29 +271,63 @@ internal sealed partial class Cpu
             break;
         }
 
-        s.AsSpan(0, 16).CopyTo(r.AsSpan(0, 16));
         rip = s[16];
         flags = (uint)s[19];
         uint newMx = (uint)(s[19] >> 32);
         if (newMx != mxcsr) PutMxcsr(newMx);
-        if ((uint)s[96] != 0) // xmm_dirty
+        uint vecDirtyBits = (uint)s[96];
+        if ((vecDirtyBits & 1u) != 0) aotXmmPending = true;
+        if ((vecDirtyBits & 2u) != 0) aotYmmPending = true;
+        if (diag)
         {
-            s.AsSpan(21, 32).CopyTo(MemoryMarshal.Cast<Vector128<byte>, ulong>(xmm.AsSpan(0, 16)));
-            xmmDirty = true;
+            AotEntries = s[98];
+            AotFallbacks = s[99];
+            AotTlbWalks = s[100];
         }
-        AotEntries = s[98];
-        AotFallbacks = s[99];
-        AotTlbWalks = s[100];
         if (DiagnoseAotTrace && (++aotTraceCounter % 5000 == 0))
-            Console.Error.WriteLine($"[aot-trace] n={aotTraceCounter} rc={rc} rip=0x{rip:x} steps={Steps} aot={AotSteps} ent={AotEntries} fb={AotFallbacks} r0=0x{r[0]:x} r4=0x{r[4]:x}");
+            Console.Error.WriteLine($"[aot-trace] n={aotTraceCounter} rc={rc} rip=0x{rip:x} steps={Steps} aot={AotSteps} ent={s[98]} fb={s[99]} r0=0x{r[0]:x} r4=0x{r[4]:x}");
 
+        if (diag && rc == AotExitFallback)
+        {
+            if (totalDone != 0) aotPosDoneFb++; else aotZeroDoneFb++;
+            if (M.TryPeekExec(rip, out uint fbPa))
+            {
+                uint fbf = fbPa & ~4095U;
+                bool known = IsKnownAotFrame(fbf);
+                int b0 = M.Ram.ReadByteFast(fbPa);
+                int b1 = ((fbPa & 4095U) < 4095U) ? M.Ram.ReadByteFast(fbPa + 1U) : 0;
+                int key = (known ? 0x10000 : 0) | (b0 << 8) | b1;
+                aotFbOps.TryGetValue(key, out long fc); aotFbOps[key] = fc + 1;
+            }
+        }
         if (totalDone != 0)
         {
             if (hasEntryPa) SetKnownAotFrame(entryFrame);
             if (rc == AotExitFallback && M.TryPeekExec(rip, out uint endPa))
-                MarkAotRejected(endPa, M.FrameGen(endPa & ~4095U));
+            {
+                uint ef = endPa & ~4095U;
+                uint eg = M.FrameGen(ef);
+                if (isUp && !IsKnownAotFrame(ef)) MarkNonAotFrame(ef, eg, curEpoch);
+                else MarkAotRejected(endPa, eg);
+            }
         }
-        else if (rc == AotExitFallback || rc == AotExitBudget)
+        else if (rc == AotExitFallback)
+        {
+            if (hasEntryPa)
+            {
+                if (isUp && !IsKnownAotFrame(entryFrame)) MarkNonAotFrame(entryFrame, entryGen, curEpoch);
+                else MarkAotRejected(entryPa, entryGen);
+            }
+            else if (M.TryPeekExec(rip, out uint missPa) || (isUp && M.TryTranslateExec(rip, out missPa)))
+            {
+                M.Faulted = false;
+                uint mf = missPa & ~4095U;
+                uint mg = M.FrameGen(mf);
+                if (isUp && !IsKnownAotFrame(mf)) MarkNonAotFrame(mf, mg, curEpoch);
+                else MarkAotRejected(missPa, mg);
+            }
+        }
+        else if (rc == AotExitBudget)
         {
             if (hasEntryPa) MarkAotRejected(entryPa, entryGen);
             else if (M.TryPeekExec(rip, out uint missPa)) MarkAotRejected(missPa, M.FrameGen(missPa & ~4095U));

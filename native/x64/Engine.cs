@@ -13,7 +13,8 @@ namespace Chrix.X64;
 internal sealed partial class Cpu(Physical ram)
 {
     internal readonly Mmu M=new(ram);internal readonly byte[] Packet=new byte[800];
-    readonly ulong[] r=new ulong[16];ulong rip,cur,fs,gs,segment;uint flags,mxcsr,trapAbi;byte rex,segPrefix;int width;bool hasRex,addr32;
+    readonly ulong[] r=new ulong[101]; // [0..15]=GPRs, [0..100]=808B AotState (zero copy on AOT boundary!)
+    ulong rip,cur,fs,gs,segment;uint flags,mxcsr,trapAbi;byte rex,segPrefix;int width;bool hasRex,addr32;
     nint nativeBox;bool vecSynced,vecDirty;
     internal ulong Left,Count,Steps,Address,Instruction;internal uint Direction;internal nint IrqWordPtr{get;set;}internal bool DiagnoseSyscalls{get;set;}readonly HashSet<long> reportedSyscalls=[];
     // Debugging a trusted image only: translate the bytes *already consumed* by
@@ -27,9 +28,10 @@ internal sealed partial class Cpu(Physical ram)
     ulong Field(int i)=>BinaryPrimitives.ReadUInt64LittleEndian(Packet.AsSpan(i));
     void Put(int i,ulong n)=>BinaryPrimitives.WriteUInt64LittleEndian(Packet.AsSpan(i),n);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]void EnsureVec(bool dirty){
+        if(aotXmmPending)PullAotXmm();
         if(!vecSynced){LoadVec();}
         if(xmmLoaded&&xmmDirty){FlushXmmToPacket();vecDirty=true;}
-        if(dirty){vecDirty=true;xmmLoaded=false;}
+        if(dirty){vecDirty=true;xmmLoaded=false;aotXmmSynced=false;}
     }
     [MethodImpl(MethodImplOptions.NoInlining)]void LoadVec(){
         Marshal.Copy(IntPtr.Add(nativeBox,288),Packet,288,512);
@@ -39,7 +41,7 @@ internal sealed partial class Cpu(Physical ram)
     }
     void Load(){
         nint nb=nativeBox;
-        xmmLoaded=false;xmmDirty=false;ymmLoaded=false;ymmDirty=false;
+        xmmLoaded=false;xmmDirty=false;ymmLoaded=false;ymmDirty=false;aotXmmSynced=false;aotYmmSynced=false;aotXmmPending=false;aotYmmPending=false;aotYield=false;
         if(nb!=IntPtr.Zero){
             r[0]=(ulong)Marshal.ReadInt64(nb,0);
             r[1]=(ulong)Marshal.ReadInt64(nb,80);r[2]=(ulong)Marshal.ReadInt64(nb,88);r[3]=(ulong)Marshal.ReadInt64(nb,96);
@@ -58,6 +60,8 @@ internal sealed partial class Cpu(Physical ram)
         fs=Field(280);gs=Field(27*8);vecSynced=true;vecDirty=false;
     }
     void Store(){
+        if(aotXmmPending)PullAotXmm();
+        if(aotYmmPending)PullAotYmm();
         nint nb=nativeBox;
         if(nb!=IntPtr.Zero){
             Marshal.WriteInt64(nb,0,(long)r[0]);
@@ -546,11 +550,11 @@ internal sealed partial class Cpu(Physical ram)
     // Every memory operand goes through checked Mmu.Read/Write with exact fault RIP/count
     // and immediate self-modifying-code exit via M.WritesToCode.
     enum Op:byte {
-        Nop,Mov,Imm,Lea,Load,Movzx,Movsx,Store,StoreImm,Push,PushImm,PushMem,Pop,Leave,
+        Nop,Mov,Imm,Lea,Load,Movzx,Movsx,Store,StoreImm,Push,PushImm,PushMem,Pop,PopMem,Leave,
         AluReg,AluImm,AluLoad,AluMemReg,AluMemImm,CmpMemReg,CmpMemImm,TestReg,TestImm,TestMemReg,TestMemImm,
         Shift,ShiftCl,Neg,Not,Inc,Dec,IncDecMem,ImulReg,ImulImm,MulDiv,Cmov,Setcc,
         BtReg,BtMem,BsfBsr,Bswap,SignExt,XchgReg,XchgMem,Cmpxchg,Xadd,Popcnt,
-        SimdMov,SimdOp,Crc32,ScalarFp,
+        SimdMov,SimdOp,Crc32,ScalarFp,VexOp,
         Jcc,Jmp,CallRel,CallInd,JmpInd,Ret
     }
     readonly record struct Micro(Op Op,byte Width,sbyte Dst,sbyte Src,byte Sub,sbyte Base,sbyte Index,byte ScaleSeg,ushort Off,ushort Next,ulong Val,ulong Imm2=0);
@@ -745,9 +749,17 @@ internal sealed partial class Cpu(Physical ram)
         if(k!=4){ulong mask=1UL<<bit;st=M.TryWriteN(addr,w,k==5?v|mask:k==6?v&~mask:v^mask);if(st==2)return 2;}
         flags=(flags&~CF)|(uint)((v>>bit)&1);return st;
     }
-    void FastBsfBsr(bool rev,int w,int dst,ulong val){
-        val&=Mask(w);flags=(flags&~ZF)|(val==0?ZF:0);
-        if(val!=0)PutReg(dst,w,(uint)(rev?63-BitOperations.LeadingZeroCount(val):BitOperations.TrailingZeroCount(val)));
+    void FastBsfBsr(int sub,int w,int dst,ulong val){
+        val&=Mask(w);
+        if(sub>=2){
+            int bits=w*8;
+            ulong cnt=val==0?(ulong)bits:(sub==3?(ulong)(BitOperations.LeadingZeroCount(val)-(64-bits)):(ulong)BitOperations.TrailingZeroCount(val));
+            PutReg(dst,w,cnt);
+            flags=(flags&~(CF|ZF|SF|OF|PF|AF))|(val==0?CF:0)|(cnt==0?ZF:0);
+            return;
+        }
+        flags=(flags&~ZF)|(val==0?ZF:0);
+        if(val!=0)PutReg(dst,w,(uint)(sub!=0?63-BitOperations.LeadingZeroCount(val):BitOperations.TrailingZeroCount(val)));
     }
     void FastPopcnt(int w,int dst,ulong val){
         val&=Mask(w);PutReg(dst,w,(uint)BitOperations.PopCount(val));flags=(flags&~(CF|OF|SF|AF|ZF|PF))|(val==0?ZF:0);
@@ -996,14 +1008,74 @@ internal sealed partial class Cpu(Physical ram)
                         byte pw=(rex&8)!=0?(byte)8:p66?(byte)2:(byte)4;sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));
                         if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
                         ops.Add(new(Op.Popcnt,pw,rg,rm,0,eb,ei,ss,uOff,(ushort)at,ed));continue;}
-                    if(!p66&&!allowV3&&s2 is 0xbc or 0xbd){
+                    if(s2 is 0xbc or 0xbd){
                         if(!Take(out byte spec)||!ParseEa(spec,rex,out sbyte rm,out sbyte eb,out sbyte ei,out byte es,out ulong ed,out bool rr)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
-                        byte bw=(rex&8)!=0?(byte)8:(byte)4;sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));
+                        byte bw=(rex&8)!=0?(byte)8:p66?(byte)2:(byte)4;sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));
                         if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
-                        ops.Add(new(Op.BsfBsr,bw,rg,rm,(byte)(s2==0xbd?1:0),eb,ei,ss,uOff,(ushort)at,ed));continue;}
+                        ops.Add(new(Op.BsfBsr,bw,rg,rm,(byte)((s2==0xbd?1:0)|(allowV3?2:0)),eb,ei,ss,uOff,(ushort)at,ed));continue;}
                     Trunc(0x30f00|s2);Finish(insStart,out outOps,out outFallDelta);return;
                 }
                 Trunc(0x30000|op);Finish(insStart,out outOps,out outFallDelta);return;
+            }
+            if(allowV3&&!p66&&!repeat66&&!hasRex&&segPrefix is 0 or 0x64 or 0x65&&op is 0xc4 or 0xc5){
+                int vR,vX,vB,vMap,vW,vVvvv,vL,vPp;
+                if(op==0xc5){
+                    if(!Take(out byte b1)){Finish(insStart,out outOps,out outFallDelta);return;}
+                    vR=((b1>>7)^1)&1;vX=0;vB=0;vMap=1;vW=0;vVvvv=(~b1>>3)&15;vL=(b1>>2)&1;vPp=b1&3;
+                }else{
+                    if(!Take(out byte b1)||!Take(out byte b2)){Finish(insStart,out outOps,out outFallDelta);return;}
+                    vR=((b1>>7)^1)&1;vX=((b1>>6)^1)&1;vB=((b1>>5)^1)&1;vMap=b1&31;vW=(b2>>7)&1;vVvvv=(~b2>>3)&15;vL=(b2>>2)&1;vPp=b2&3;
+                }
+                if(vMap is <1 or >3||!Take(out byte vop)){Trunc(0x40000|op);Finish(insStart,out outOps,out outFallDelta);return;}
+                if(vMap==1&&vPp==0&&vop==0x77&&at-insStart<=15){
+                    ops.Add(new(Op.VexOp,16,-1,-1,(byte)(vL!=0?37:36),-1,-1,0,uOff,(ushort)at,0));continue;
+                }
+                byte vrex=(byte)((vW<<3)|(vR<<2)|(vX<<1)|vB);
+                if(!Take(out byte vspec)||!ParseEa(vspec,vrex,out sbyte vrm,out sbyte veb,out sbyte vei,out byte ves,out ulong ved,out bool vrr)){Trunc(0x40000|op);Finish(insStart,out outOps,out outFallDelta);return;}
+                int vsub3=(vspec>>3)&7;sbyte vrg=(sbyte)(vsub3+((vrex&4)<<1));byte vgw=vW!=0?(byte)8:(byte)4;
+                ulong VDisp()=>vrr?unchecked((ulong)at+ved):ved;
+                byte Vss()=>(byte)(ves|(segCode<<2)|(vrm<0?0x10:0));
+                ulong VMeta(byte imm8=0)=>(ulong)(vVvvv|(vL<<4)|(imm8<<8));
+                if(vL==0){
+                    if(vMap==2&&vPp==0&&vop==0xf2&&at-insStart<=15){ops.Add(new(Op.VexOp,vgw,vrg,vrm,16,veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;}
+                    if(vMap==2&&vPp==0&&vop==0xf3&&vsub3 is 1 or 2 or 3&&at-insStart<=15){ops.Add(new(Op.VexOp,vgw,(sbyte)vVvvv,vrm,(byte)(16+vsub3),veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;}
+                    if(vMap==2&&vop==0xf7&&vPp is 1 or 2 or 3&&at-insStart<=15){ops.Add(new(Op.VexOp,vgw,vrg,vrm,(byte)(19+vPp),veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;}
+                    if(vMap==3&&vPp==3&&vop==0xf0){if(Immediate(1,out ulong riv)&&at-insStart<=15){ops.Add(new(Op.VexOp,vgw,vrg,vrm,23,veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta((byte)riv)));continue;}Trunc(0x40000|op);Finish(insStart,out outOps,out outFallDelta);return;}
+                }
+                if(vMap==1&&at-insStart<=15){
+                    if((vPp is 0 or 1&&vop is 0x10 or 0x11 or 0x28 or 0x29)||(vPp is 1 or 2&&vop is 0x6f or 0x7f)){
+                        bool st=vop is 0x11 or 0x29 or 0x7f,al=vop is 0x28 or 0x29||(vPp==1&&vop is 0x6f or 0x7f);
+                        ops.Add(new(Op.VexOp,(byte)(vL!=0?32:16),st?vrm:vrg,st?vrg:vrm,(byte)((st?1:0)|(al?2:0)),veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                    if(vPp is 2 or 3&&vop is 0x10 or 0x11){
+                        bool isD=vPp==3,st=vop==0x11;
+                        ops.Add(new(Op.VexOp,(byte)(isD?8:4),st?vrm:vrg,st?vrg:vrm,(byte)(4+(isD?2:0)+(st?1:0)),veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                    if((vPp==1&&vop is 0x6e or 0x7e or 0xd6)||(vPp==2&&vop==0x7e)){
+                        byte sk,mw;sbyte vd,vs;
+                        if(vPp==2&&vop==0x7e){sk=8;mw=8;vd=vrg;vs=vrm;}
+                        else if(vop==0xd6){sk=9;mw=8;vd=vrm;vs=vrg;}
+                        else if(vop==0x6e){sk=10;mw=vgw;vd=vrg;vs=vrm;}
+                        else{sk=11;mw=vgw;vd=vrm;vs=vrg;}
+                        ops.Add(new(Op.VexOp,mw,vd,vs,sk,veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                    if((vPp is 0 or 1&&vop is 0x54 or 0x55 or 0x56 or 0x57)||(vPp==1&&vop is 0xdb or 0xdf or 0xeb or 0xef)){
+                        byte sk=vop switch{0x54 or 0xdb=>12,0x55 or 0xdf=>13,0x56 or 0xeb=>14,_=>15};
+                        ops.Add(new(Op.VexOp,(byte)(vL!=0?32:16),vrg,vrm,sk,veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                    if(vPp is 0 or 1&&vop is 0x2e or 0x2f){
+                        byte sk=(byte)((vPp==1?0:2)+(vop==0x2f?1:0));
+                        ops.Add(new(Op.ScalarFp,(byte)(vPp==1?8:4),vrg,vrm,sk,veb,vei,Vss(),uOff,(ushort)at,VDisp()));continue;
+                    }
+                    if(vPp==3&&vop is 0x2a or 0x2c){
+                        ops.Add(new(Op.VexOp,vgw,vrg,vrm,(byte)(vop==0x2a?24:25),veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                    if(vPp is 2 or 3&&vop is 0x58 or 0x5c or 0x59 or 0x5e or 0x51){
+                        byte sk=(byte)((vPp==3?26:31)+vop switch{0x58=>0,0x5c=>1,0x59=>2,0x5e=>3,_=>4});
+                        ops.Add(new(Op.VexOp,(byte)(vPp==3?8:4),vrg,vrm,sk,veb,vei,Vss(),uOff,(ushort)at,VDisp(),VMeta()));continue;
+                    }
+                }
+                Trunc(0x40000|op);Finish(insStart,out outOps,out outFallDelta);return;
             }
             if(p66&&((op==0x8d&&(rex&8)!=0)||op==0xe8)){p66=false;repeat66=false;}
             if(op==0x90&&(rex&1)==0&&segPrefix!=0x2e){if(at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}ops.Add(new(Op.Nop,8,-1,-1,0,-1,-1,0,uOff,(ushort)at,0));continue;}
@@ -1111,10 +1183,11 @@ internal sealed partial class Cpu(Physical ram)
                         byte sk=rm>=0?(s2==0x12?(byte)16:(byte)17):s2 switch{0x12=>(byte)12,0x13=>(byte)13,0x16=>(byte)14,_=>(byte)15};
                         bool st=(s2&1)!=0;ops.Add(new(Op.SimdMov,8,st?rm:rg,st?rg:rm,sk,eb,ei,ss,uOff,(ushort)at,ed));continue;
                     }
-                    if(s2 is 0x54 or 0x55 or 0x56 or 0x57 || (p66&&s2 is 0xdb or 0xdf or 0xeb or 0xef or 0x74 or 0x75 or 0x76 or 0x64 or 0x65 or 0x66 or 0xfc or 0xfd or 0xfe or 0xd4 or 0xf8 or 0xf9 or 0xfa or 0xfb or 0xda or 0xde or 0xea or 0xee or 0x60 or 0x61 or 0x62 or 0x6c or 0x68 or 0x69 or 0x6a or 0x6d)){
+                    if(s2 is 0x14 or 0x15 or 0x54 or 0x55 or 0x56 or 0x57 || (p66&&s2 is 0xdb or 0xdf or 0xeb or 0xef or 0x74 or 0x75 or 0x76 or 0x64 or 0x65 or 0x66 or 0xfc or 0xfd or 0xfe or 0xd4 or 0xf8 or 0xf9 or 0xfa or 0xfb or 0xda or 0xde or 0xea or 0xee or 0x60 or 0x61 or 0x62 or 0x6c or 0x68 or 0x69 or 0x6a or 0x6d)){
                         if(!Take(out byte spec)||!ParseEa(spec,rex,out sbyte rm,out sbyte eb,out sbyte ei,out byte es,out ulong ed,out bool rr)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
                         sbyte rg=(sbyte)(((spec>>3)&7)+((rex&4)<<1));if(rr)ed=unchecked((ulong)at+ed);byte ss=(byte)(es|(segCode<<2)|(rm<0?0x10:0));
-                        byte sk=s2 switch{0x54 or 0xdb=>0,0x55 or 0xdf=>1,0x56 or 0xeb=>2,0x57 or 0xef=>3,
+                        byte sk=s2 switch{0x14=>p66?(byte)27:(byte)26,0x15=>p66?(byte)31:(byte)30,
+                            0x54 or 0xdb=>0,0x55 or 0xdf=>1,0x56 or 0xeb=>2,0x57 or 0xef=>3,
                             0x74=>4,0x75=>5,0x76=>6,0x64=>8,0x65=>9,0x66=>10,
                             0xfc=>12,0xfd=>13,0xfe=>14,0xd4=>15,0xf8=>16,0xf9=>17,0xfa=>18,0xfb=>19,
                             0xda=>20,0xde=>21,0xea=>22,0xee=>23,0x60=>24,0x61=>25,0x62=>26,0x6c=>27,
@@ -1189,6 +1262,9 @@ internal sealed partial class Cpu(Physical ram)
             if(op==0x63){if(at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}ops.Add(new(Op.Movsx,w,rg2,rm2,4,eb2,ei2,Ss(rm2<0),uOff,(ushort)at,FinalDisp()));continue;}
             if(op is 0x69 or 0x6b){int ib=op==0x6b?1:Math.Min(4,(int)w);if(!Immediate(ib,out ulong iv)||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}ops.Add(new(Op.ImulImm,w,rg2,rm2,0,eb2,ei2,Ss(rm2<0),uOff,(ushort)at,FinalDisp(),Sign(iv,ib)));continue;}
             if(op==0x8d){if(rm2>=0||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}ops.Add(new(Op.Lea,w,rg2,-1,0,eb2,ei2,es2,uOff,(ushort)at,FinalDisp()));continue;}
+            if(op==0x8f){if(sub!=0||shortWord||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
+                if(rm2>=0)ops.Add(new(Op.Pop,8,rm2,-1,0,-1,-1,0,uOff,(ushort)at,0));
+                else ops.Add(new(Op.PopMem,8,-1,-1,0,eb2,ei2,Ss(true),uOff,(ushort)at,FinalDisp()));continue;}
             if(op is 0x86 or 0x87){byte xw=op==0x86?(byte)1:w;if((xw==1&&(IsHigh(rg2)||(rm2>=0&&IsHigh(rm2))))||at-insStart>15){Finish(insStart,out outOps,out outFallDelta);return;}
                 if(rm2>=0)ops.Add(new(Op.XchgReg,xw,rm2,rg2,0,-1,-1,0,uOff,(ushort)at,0));
                 else ops.Add(new(Op.XchgMem,xw,-1,rg2,0,eb2,ei2,Ss(true),uOff,(ushort)at,FinalDisp()));continue;}
@@ -1281,6 +1357,7 @@ internal sealed partial class Cpu(Physical ram)
                     case Op.PushImm:{ulong a=r[4]-8;int st=mmu.TryWrite8(a,m.Val);if(st==2){rip=pc+m.Off;return -(done+i+1);}r[4]=a;if(st==1){rip=pc+m.Next;return done+i+1;}break;}
                     case Op.PushMem:{ulong v=mmu.TryRead8(Ea(m));if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}ulong a=r[4]-8;int st=mmu.TryWrite8(a,v);if(st==2){rip=pc+m.Off;return -(done+i+1);}r[4]=a;if(st==1){rip=pc+m.Next;return done+i+1;}break;}
                     case Op.Pop:{ulong v=mmu.TryRead8(r[4]);if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}r[4]+=8;r[m.Dst]=v;break;}
+                    case Op.PopMem:{ulong old=r[4],v=mmu.TryRead8(old);if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}r[4]=old+8;int st=mmu.TryWrite8(Ea(m),v);if(st!=0){if(st==2){r[4]=old;rip=pc+m.Off;return -(done+i+1);}rip=pc+m.Next;return done+i+1;}break;}
                     case Op.Leave:{ulong sp=r[5];ulong bp=mmu.TryRead8(sp);if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}r[4]=sp+8;r[5]=bp;break;}
                     case Op.AluReg:{if(m.Sub==7)FastCmpW(m.Width,r[m.Dst],r[m.Src]);else PutReg(m.Dst,m.Width,FastAluW(m.Sub,m.Width,r[m.Dst],r[m.Src]));break;}
                     case Op.AluImm:{if(m.Sub==7)FastCmpW(m.Width,r[m.Dst],m.Val);else PutReg(m.Dst,m.Width,FastAluW(m.Sub,m.Width,r[m.Dst],m.Val));break;}
@@ -1307,7 +1384,7 @@ internal sealed partial class Cpu(Physical ram)
                     case Op.Setcc:r[m.Dst]=(r[m.Dst]&~0xffUL)|(Test(m.Sub)?1UL:0UL);break;
                     case Op.BtReg:{int k=m.Sub&7;ulong idx=(m.Sub&0x80)!=0?m.Val:r[m.Src];ulong res=FastBtReg(k,m.Width,r[m.Dst],idx);if(k!=4)PutReg(m.Dst,m.Width,res);break;}
                     case Op.BtMem:{int k=m.Sub&0x47;bool isImm=(m.Sub&0x80)!=0;ulong idx=isImm?m.Imm2:r[m.Src];int st=FastBtMem(k,m.Width,Ea(m),idx,isImm);if(st!=0){if(st==2){rip=pc+m.Off;return -(done+i+1);}rip=pc+m.Next;return done+i+1;}break;}
-                    case Op.BsfBsr:{ulong v=(m.ScaleSeg&0x10)!=0?ReadWN(Ea(m),m.Width):r[m.Src];if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}FastBsfBsr(m.Sub!=0,m.Width,m.Dst,v);break;}
+                    case Op.BsfBsr:{ulong v=(m.ScaleSeg&0x10)!=0?ReadWN(Ea(m),m.Width):r[m.Src];if(mmu.Faulted){rip=pc+m.Off;return -(done+i+1);}FastBsfBsr(m.Sub,m.Width,m.Dst,v);break;}
                     case Op.Bswap:r[m.Dst]=m.Width==8?BinaryPrimitives.ReverseEndianness(r[m.Dst]):BinaryPrimitives.ReverseEndianness((uint)r[m.Dst]);break;
                     case Op.SignExt:{if(m.Sub==0)PutReg(0,m.Width,Sign(r[0],m.Width/2));else PutReg(2,m.Width,(r[0]&(1UL<<(m.Width*8-1)))!=0?ulong.MaxValue:0);break;}
                     case Op.XchgReg:{ulong a=r[m.Dst],bv=r[m.Src];PutReg(m.Dst,m.Width,bv);PutReg(m.Src,m.Width,a);break;}
@@ -1319,6 +1396,7 @@ internal sealed partial class Cpu(Physical ram)
                     case Op.SimdOp:{bool isMem=(m.ScaleSeg&0x10)!=0;int st=ExecSimdOp(m.Sub,m.Dst,m.Src,(byte)m.Imm2,isMem?Ea(m):0,isMem);if(st!=0){rip=pc+m.Off;return -(done+i+1);}break;}
                     case Op.Crc32:{bool isMem=(m.ScaleSeg&0x10)!=0;int st=ExecCrc32(m.Width,m.Dst,m.Src,isMem?Ea(m):0,isMem);if(st!=0){rip=pc+m.Off;return -(done+i+1);}break;}
                     case Op.ScalarFp:{bool isMem=(m.ScaleSeg&0x10)!=0;int st=ExecScalarFp(m.Sub,m.Width,m.Dst,m.Src,isMem?Ea(m):0,isMem);if(st!=0){rip=pc+m.Off;return -(done+i+1);}break;}
+                    case Op.VexOp:{bool isMem=(m.ScaleSeg&0x10)!=0;int st=ExecVexFast(m.Sub,m.Width,m.Dst,m.Src,(uint)m.Imm2,isMem?Ea(m):0,isMem);if(st!=0){if(st==2){rip=pc+m.Off;return -(done+i+1);}rip=pc+m.Next;return done+i+1;}break;}
                     case Op.Jcc:done+=ops.Length;if(Test(m.Sub)){if(b.SelfLoop&&--rem>0)goto nextIter;rip=pc+b.TargetDelta;}else rip=pc+b.FallDelta;return done;
                     case Op.Jmp:done+=ops.Length;if(b.SelfLoop&&--rem>0)goto nextIter;rip=pc+b.TargetDelta;return done;
                     case Op.CallRel:{ulong a=r[4]-8;int st=mmu.TryWrite8(a,pc+m.Next);if(st==2){rip=pc+m.Off;return -(done+i+1);}r[4]=a;rip=pc+b.TargetDelta;return done+i+1;}
@@ -1331,13 +1409,17 @@ internal sealed partial class Cpu(Physical ram)
             nextIter:;
         }
     }
+    struct PcBlockEntry{internal ulong Pc,Tok;internal Block? B;}
+    const int PcBlockSize=16384,PcBlockMask=PcBlockSize-1;
+    readonly PcBlockEntry[] pcBlockCache=new PcBlockEntry[PcBlockSize];
     bool aotYield;
     void RunBlocks(){
         aotYield=false;
         Block? prev=null;
-        var mmu=M;var bTbl=blocks;var bMap=blockMap;
-        ulong curSlice=mmu.Slice,prevSmc=mmu.WritesToCode;
-        ulong linkTok=(curSlice<<20)^(prevSmc+cacheEpoch);
+        var mmu=M;var bTbl=blocks;var bMap=blockMap;var pcTbl=pcBlockCache;
+        ulong curSlice=mmu.Slice,curEpoch=mmu.CurrentEpoch^mmu.CurrentRoot,prevSmc=mmu.WritesToCode;
+        ulong epochMix=curEpoch*0x9e3779b97f4a7c15UL;
+        ulong linkTok=((curSlice<<20)^(prevSmc+cacheEpoch))^epochMix;
         ulong left=Left,poll=pollAt,steps=0,ilSteps=0;
         bool useIl=EnableIl&&RuntimeFeature.IsDynamicCodeSupported,diag=diagnoseStats,hot=DiagnoseHotPages;
         try{
@@ -1349,49 +1431,60 @@ internal sealed partial class Cpu(Physical ram)
                     else if(prev.Link2Tok==linkTok&&prev.Link2Pc==entryPc)b=prev.Link2;
                 }
                 if(b==null){
-                    if(!mmu.TryTranslateExec(entryPc,out uint paddr))return;
-                    uint frame=paddr&~4095U;
-                    uint fgen=mmu.FrameGen(frame);
-                    if(aotLib!=null&&left>Math.Max(poll,AotMinBudget)&&IsKnownAotFrame(frame)&&!IsAotRejected(paddr,fgen)){aotYield=true;return;}
-                    int idx=(int)((paddr*0x9e3779b1U)>>14);b=bTbl[idx];
-                    if(b==null||b.Paddr!=paddr){
-                        if(!bMap.TryGetValue(paddr,out b)){
-                            if(bMap.Count>=MaxDecodedBlocks){
-                                cacheEpoch+=0x100000000UL;linkTok=(curSlice<<20)^(prevSmc+cacheEpoch);prev=null;
-                                var keep=new List<Block>(Math.Min(bMap.Count,liveIlCount+65536));
-                                foreach(var kv in bMap)if(kv.Value.Code!=null||kv.Value.Hits>=8)keep.Add(kv.Value);
-                                if(keep.Count>(MaxDecodedBlocks*3)/4)keep.RemoveAll(static x=>x.Code==null);
-                                bMap.Clear();Array.Clear(bTbl);
-                                foreach(var kb in keep){bMap[kb.Paddr]=kb;bTbl[(int)((kb.Paddr*0x9e3779b1U)>>14)]=kb;}
+                    int pcIdx=(int)(((entryPc*0x9e3779b1UL)>>16)&PcBlockMask);
+                    ref var pce=ref pcTbl[pcIdx];
+                    if(pce.Tok==linkTok&&pce.Pc==entryPc&&pce.B!=null){
+                        b=pce.B;
+                        if(prev!=null){
+                            if(prev.Link1Tok!=linkTok||prev.Link1Pc==entryPc){prev.Link1=b;prev.Link1Pc=entryPc;prev.Link1Tok=linkTok;}
+                            else{prev.Link2=b;prev.Link2Pc=entryPc;prev.Link2Tok=linkTok;}
+                        }
+                    }else{
+                        if(!mmu.TryTranslateExec(entryPc,out uint paddr))return;
+                        uint frame=paddr&~4095U;
+                        uint fgen=mmu.FrameGen(frame);
+                        if(aotLib!=null&&left>Math.Max(poll,AotMinBudget)&&IsKnownAotFrame(frame)&&!IsAotRejected(paddr,fgen)){if(diag)aotYieldCount++;aotYield=true;return;}
+                        int idx=(int)((paddr*0x9e3779b1U)>>14);b=bTbl[idx];
+                        if(b==null||b.Paddr!=paddr){
+                            if(!bMap.TryGetValue(paddr,out b)){
+                                if(bMap.Count>=MaxDecodedBlocks){
+                                    cacheEpoch+=0x100000000UL;linkTok=((curSlice<<20)^(prevSmc+cacheEpoch))^epochMix;prev=null;
+                                    var keep=new List<Block>(Math.Min(bMap.Count,liveIlCount+65536));
+                                    foreach(var kv in bMap)if(kv.Value.Code!=null||kv.Value.Hits>=8)keep.Add(kv.Value);
+                                    if(keep.Count>(MaxDecodedBlocks*3)/4)keep.RemoveAll(static x=>x.Code==null);
+                                    bMap.Clear();Array.Clear(bTbl);
+                                    foreach(var kb in keep){bMap[kb.Paddr]=kb;bTbl[(int)((kb.Paddr*0x9e3779b1U)>>14)]=kb;}
+                                }
+                                b=new Block{Paddr=paddr,FrameGen=uint.MaxValue};
+                                bMap[paddr]=b;
                             }
-                            b=new Block{Paddr=paddr,FrameGen=uint.MaxValue};
-                            bMap[paddr]=b;
+                            bTbl[idx]=b;
                         }
-                        bTbl[idx]=b;
-                    }
-                    if(b.Ops!=null&&(b.Slice!=curSlice||b.FrameGen!=fgen)){
-                        if(b.RawWords!=null&&mmu.MatchesCode((uint)((int)paddr+b.RawShift),b.RawWords,b.RawLen)){
-                            if(b.Ops.Length>0)mmu.MarkCodeFrame(frame);
+                        if(b.Ops!=null&&(b.Slice!=curSlice||b.FrameGen!=fgen)){
+                            if(b.RawWords!=null&&mmu.MatchesCode((uint)((int)paddr+b.RawShift),b.RawWords,b.RawLen)){
+                                if(b.Ops.Length>0)mmu.MarkCodeFrame(frame);
+                                b.Slice=curSlice;b.FrameGen=fgen;
+                            }else{
+                                if(b.Code!=null){liveIlCount--;b.Code=null;}
+                                b.Ops=null;b.RawWords=null;b.RawLen=0;b.RawShift=0;b.HasBudget=false;b.BackBranch=false;b.Hits=0;
+                            }
+                        }
+                        if(b.Ops==null){
+                            if(++b.Hits<BlockThreshold)return;
+                            long td=diag?Stopwatch.GetTimestamp():0;
+                            int availBytes=Math.Min(decodeBuf.Length,4096-(int)(paddr&4095));
+                            mmu.Ram.CopyBytes(paddr,decodeBuf,availBytes);
+                            Decode(b,decodeBuf,availBytes,PairedMath||V3Active,V3Active,diag?truncReasons:null);
+                            if(b.Ops!.Length>0)mmu.MarkCodeFrame(frame);
                             b.Slice=curSlice;b.FrameGen=fgen;
-                        }else{
-                            if(b.Code!=null){liveIlCount--;b.Code=null;}
-                            b.Ops=null;b.RawWords=null;b.RawLen=0;b.RawShift=0;b.HasBudget=false;b.BackBranch=false;b.Hits=0;
+                            if(diag){decodeTicks+=Stopwatch.GetTimestamp()-td;decodeCount++;if(b.Ops!.Length==0)decodeZeroOps++;}
                         }
-                    }
-                    if(b.Ops==null){
-                        if(++b.Hits<BlockThreshold)return;
-                        long td=diag?Stopwatch.GetTimestamp():0;
-                        int availBytes=Math.Min(decodeBuf.Length,4096-(int)(paddr&4095));
-                        mmu.Ram.CopyBytes(paddr,decodeBuf,availBytes);
-                        Decode(b,decodeBuf,availBytes,PairedMath||V3Active,V3Active,diag?truncReasons:null);
-                        if(b.Ops!.Length>0)mmu.MarkCodeFrame(frame);
-                        b.Slice=curSlice;b.FrameGen=fgen;
-                        if(diag){decodeTicks+=Stopwatch.GetTimestamp()-td;decodeCount++;if(b.Ops!.Length==0)decodeZeroOps++;}
-                    }
-                    if(b.Ops!.Length==0)return;
-                    if(prev!=null){
-                        if(prev.Link1Tok!=linkTok||prev.Link1Pc==entryPc){prev.Link1=b;prev.Link1Pc=entryPc;prev.Link1Tok=linkTok;}
-                        else{prev.Link2=b;prev.Link2Pc=entryPc;prev.Link2Tok=linkTok;}
+                        if(b.Ops!.Length==0)return;
+                        pce.Pc=entryPc;pce.Tok=linkTok;pce.B=b;
+                        if(prev!=null){
+                            if(prev.Link1Tok!=linkTok||prev.Link1Pc==entryPc){prev.Link1=b;prev.Link1Pc=entryPc;prev.Link1Tok=linkTok;}
+                            else{prev.Link2=b;prev.Link2Pc=entryPc;prev.Link2Tok=linkTok;}
+                        }
                     }
                 }
                 var ops=b.Ops!;if((ulong)ops.Length>left)return;
@@ -1399,7 +1492,7 @@ internal sealed partial class Cpu(Physical ram)
                 if(useIl){
                     bool first=false;
                     if(b.Code==null){
-                        int promo=IlPromotion<=4?IlPromotion:b.SelfLoop?16:b.BackBranch?128:Math.Max(384,3072/Math.Max(1,ops.Length));
+                        int promo=IlPromotion<=4?IlPromotion:aotLib!=null?(b.SelfLoop?16:b.BackBranch?512:Math.Max(4096,32768/Math.Max(1,ops.Length))):(b.SelfLoop?16:b.BackBranch?128:Math.Max(384,3072/Math.Max(1,ops.Length)));
                         int target=BlockThreshold+promo;
                         if(b.Hits<target)b.Hits++;
                         if(b.Hits==target){
@@ -1414,7 +1507,7 @@ internal sealed partial class Cpu(Physical ram)
                         if(diag){long dt=Stopwatch.GetTimestamp()-t0;if(first)firstIlTicks+=dt;else ilRunTicks+=dt;}
                         if(n<0){uint d=(uint)(-(n+1));left-=d;steps+=d;ilSteps+=d;return;}
                         uint rn=(uint)n;left-=rn;steps+=rn;ilSteps+=rn;if(hot)RecordHotPage(b.Paddr&~4095U,b.FrameGen,rn);
-                        if(mmu.WritesToCode!=prevSmc){prevSmc=mmu.WritesToCode;linkTok=(curSlice<<20)^(prevSmc+cacheEpoch);prev=null;}else prev=b;
+                        if(mmu.WritesToCode!=prevSmc){prevSmc=mmu.WritesToCode;linkTok=((curSlice<<20)^(prevSmc+cacheEpoch))^epochMix;prev=null;}else prev=b;
                         continue;
                     }
                 }
@@ -1425,20 +1518,20 @@ internal sealed partial class Cpu(Physical ram)
                 if(diag)blkRunTicks+=Stopwatch.GetTimestamp()-tb;
                 if(k<0){uint d=(uint)(-(k+1));left-=d;steps+=d;return;}
                 uint rk=(uint)k;left-=rk;steps+=rk;if(hot)RecordHotPage(b.Paddr&~4095U,b.FrameGen,rk);
-                if(mmu.WritesToCode!=prevSmc){prevSmc=mmu.WritesToCode;linkTok=(curSlice<<20)^(prevSmc+cacheEpoch);prev=null;}else prev=b;
+                if(mmu.WritesToCode!=prevSmc){prevSmc=mmu.WritesToCode;linkTok=((curSlice<<20)^(prevSmc+cacheEpoch))^epochMix;prev=null;}else prev=b;
             }
         }finally{
             Left=left;Count+=steps;Steps+=steps;BlockSteps+=steps;IlSteps+=ilSteps;
         }
     }
-    internal Kind RunNative(nint regBox,ulong budget,ulong count,bool irq,ulong deadline){nativeBox=regBox;try{return RunCore(budget,count,irq,deadline);}finally{nativeBox=IntPtr.Zero;}}
-    internal Kind Run(ulong budget,ulong count,bool irq,ulong deadline){nativeBox=IntPtr.Zero;return RunCore(budget,count,irq,deadline);}
-    Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;Load();Left=budget;Count=count;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice();if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
+    internal Kind RunNative(nint regBox,ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice=true){nativeBox=regBox;try{return RunCore(budget,count,irq,deadline,bumpCodeSlice);}finally{nativeBox=IntPtr.Zero;}}
+    internal Kind Run(ulong budget,ulong count,bool irq,ulong deadline){nativeBox=IntPtr.Zero;return RunCore(budget,count,irq,deadline,true);}
+    Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;Load();Left=budget;Count=count;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice(bumpCodeSlice);if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
         bool hasIrqPtr=M.Ram.IsSmp&&IrqWordPtr!=IntPtr.Zero;
         pollAt=(deadline==ulong.MaxValue&&!hasIrqPtr)?0:budget;try{
-        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?4096UL:(aotLib!=null?65536UL:4096UL);while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
+        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?4096UL:(aotLib!=null?262144UL:4096UL);while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
             if(EnableBlocks){
-                if(aotLib!=null){int ar=TryRunAot(out var aotKind);if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt)continue;}
+                if(aotLib!=null){bool fromY=aotYield;aotYield=false;int ar=TryRunAot(fromY,out var aotKind);if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt)continue;}
                 RunBlocks();if(Left==0)return Kind.Budget;if((Left<=pollAt||aotYield)&&!M.Faulted)continue;
             }
             if(M.Faulted){bool mis=M.Misaligned;M.Faulted=false;M.Misaligned=false;if(diagnoseStats){faultCaught++;faultCatchTicks+=Stopwatch.GetTimestamp()-M.LastFaultTick;}Address=M.FaultVa;Direction=(uint)M.FaultAccess;return mis?Kind.Misaligned:Kind.Fault;}
