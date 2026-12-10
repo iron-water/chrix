@@ -1,15 +1,167 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Included in a private build of the G2 shim. Native Linux calls a native leaf here, never C#.
- * Return code 257 unwinds the ordinary P/Invoke on its original thread/stack. A managed device
- * turn completes before the same UP kernel Fiber resumes (no concurrent DMA into CPU caches).
+ * Included in a private build of the G2 shim. Native Linux calls native leaves here, never C#.
+ * Return code 257 unwinds the ordinary P/Invoke on its original thread/stack.
+ * Supports 1..8 native Windows SMP vCPU threads + XFP4 YMM_Hi128 TLS + checked _Interlocked guest atomics.
  */
+#include <intrin.h>
+#define CHRIX_MAX_CPUS 8U
 struct g3_io_box {uint32_t version,size,slot,off,width,write,value,tag;uint64_t base,first,end;};
 static __declspec(thread) struct g3_io_box io_box;
 static __declspec(thread) void *io_fiber;
 static __declspec(thread) uint64_t io_answer;
 static __declspec(thread) uint32_t io_tag;
 static uint32_t machine;
+static uint32_t smp_cpus=1U;
+static HANDLE sec_start_ev[CHRIX_MAX_CPUS];
+static void * volatile sec_idle[CHRIX_MAX_CPUS];
+static void * volatile sec_entry[CHRIX_MAX_CPUS];
+static volatile unsigned int * volatile wait_addrs[CHRIX_MAX_CPUS];
+static volatile LONG g_halted;
+static volatile LONG g_halt_code;
+static SRWLOCK console_lock=SRWLOCK_INIT;
+
 __declspec(dllexport) int g3_select_machine(uint32_t id){if(machine||(id!=62&&id!=183))return 0;machine=id;return 1;}
+__declspec(dllexport) int g3_set_cpus(uint32_t count){
+    if(count<1U||count>CHRIX_MAX_CPUS)return 0;
+    smp_cpus=count;
+    for(uint32_t i=1U;i<count;i++){
+        if(!sec_start_ev[i]){sec_start_ev[i]=CreateEventW(NULL,TRUE,FALSE,NULL);if(!sec_start_ev[i])return 0;}
+    }
+    return 1;
+}
+static struct chrix_vcpu_tls *host_vcpu_tls(void){return &vcpu_tls;}
+static unsigned int host_cpu_count(void){return smp_cpus;}
+static int host_cpu_start(unsigned int cpu,void *idle_task,void *entry_fn){
+    if(cpu<1U||cpu>=smp_cpus||!sec_start_ev[cpu]||!idle_task||!entry_fn)return -22;
+    sec_idle[cpu]=idle_task;sec_entry[cpu]=entry_fn;
+    MemoryBarrier();
+    return SetEvent(sec_start_ev[cpu])?0:-5;
+}
+static void host_stack_drop(void *task){
+    if(tid!=GetCurrentThreadId())fatal("cross-thread stack drop");
+    reap();
+    fiber **link=&tasks;
+    while(*link&&(*link)->task!=task)link=&(*link)->next;
+    if(!*link)return;
+    fiber *f=*link;*link=f->next;
+    if(f->handle==GetCurrentFiber()){retire=f;}
+    else{DeleteFiber(f->handle);HeapFree(GetProcessHeap(),0,f);}
+}
+static void host_halt_smp(int code){
+    if(InterlockedCompareExchange(&g_halted,1,0)==0)InterlockedExchange(&g_halt_code,code);
+    for(unsigned i=0;i<CHRIX_MAX_CPUS;i++){
+        if(i>0&&sec_start_ev[i])SetEvent(sec_start_ev[i]);
+        volatile unsigned int *wa=wait_addrs[i];
+        if(wa)WakeByAddressAll((PVOID)wa);
+    }
+    reason=(int)g_halt_code;
+    SwitchToFiber(caller);
+    TerminateProcess(GetCurrentProcess(),255);
+}
+static int host_atomic_wait32(volatile unsigned int *addr,unsigned int expected,long long timeout_ns){
+    if(InterlockedCompareExchange(&g_halted,0,0)){
+        if(vcpu_tls.cpu_id!=0)host_halt_smp((int)g_halt_code);
+        return 0;
+    }
+    DWORD ms=INFINITE;
+    if(timeout_ns==0)ms=0;
+    else if(timeout_ns>0){
+        unsigned long long u=(unsigned long long)timeout_ns;
+        unsigned long long m=(u+999999ULL)/1000000ULL;
+        ms=(m>0x7fffffffULL)?0x7fffffffUL:(DWORD)(m==0?1ULL:m);
+    }
+    unsigned cid=vcpu_tls.cpu_id;
+    if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=addr;
+    BOOL ok=WaitOnAddress((volatile VOID*)addr,&expected,4,ms);
+    if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
+    if(InterlockedCompareExchange(&g_halted,0,0)&&cid!=0)host_halt_smp((int)g_halt_code);
+    return ok?0:1;
+}
+static unsigned int host_atomic_notify(volatile unsigned int *addr,unsigned int count){
+    if(count==1U)WakeByAddressSingle((PVOID)addr);
+    else WakeByAddressAll((PVOID)addr);
+    return count;
+}
+static void host_idle_smp(long long ns){
+    if(InterlockedCompareExchange(&g_halted,0,0)){host_halt_smp((int)g_halt_code);return;}
+    if(vcpu_tls.irq_word&&ns!=0){
+        uint32_t zero=0;
+        DWORD ms=(ns<0)?5:(DWORD)(ns>=5000000?5:(ns+999999)/1000000);
+        if(ms==0)ms=1;
+        unsigned cid=vcpu_tls.cpu_id;
+        if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=vcpu_tls.irq_word;
+        WaitOnAddress((volatile VOID*)vcpu_tls.irq_word,&zero,4,ms);
+        if(cid<CHRIX_MAX_CPUS)wait_addrs[cid]=NULL;
+        if(InterlockedCompareExchange(&g_halted,0,0))host_halt_smp((int)g_halt_code);
+        return;
+    }
+    Sleep(ns<0?5:ns==0?0:(DWORD)(ns>=5000000?5:(ns+999999)/1000000));
+}
+static void host_write_smp(const void *p,unsigned n){
+    AcquireSRWLockExclusive(&console_lock);
+    const char *s=p;while(n){DWORD m=0;if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),s,n,&m,NULL)||!m){ReleaseSRWLockExclusive(&console_lock);fatal("console write");}s+=m;n-=m;}
+    ReleaseSRWLockExclusive(&console_lock);
+}
+__declspec(dllexport) int g3_secondary_boot(uint32_t cpu_id){
+    if(cpu_id<1U||cpu_id>=smp_cpus||!sec_start_ev[cpu_id])return 252;
+    WaitForSingleObject(sec_start_ev[cpu_id],INFINITE);
+    if(InterlockedCompareExchange(&g_halted,0,0)||!sec_entry[cpu_id])return 0;
+    tid=GetCurrentThreadId();
+    vcpu_tls.cpu_id=cpu_id;
+    caller=ConvertThreadToFiberEx(NULL,FIBER_FLAG_FLOAT_SWITCH);if(!caller)return 252;
+    void *first=CreateFiberEx(64*1024,1024*1024,FIBER_FLAG_FLOAT_SWITCH,(LPFIBER_START_ROUTINE)sec_entry[cpu_id],sec_idle[cpu_id]);
+    if(!first){ConvertFiberToThread();return 252;}
+    reason=255;SwitchToFiber(first);
+    if(tid==GetCurrentThreadId()&&GetCurrentFiber()==caller){if(parked)return 256;if(io_fiber)return 257;}
+    completed=1;return ConvertFiberToThread()?reason:255;
+}
+/* Checked hardware-atomic guest RAM helpers (zero unsafe in C#, SMP-coherent with Linux futexes). */
+static int ram_ptr_checked(uint32_t paddr,uint32_t width,uintptr_t *out_va){
+    if(!ops.heap_origin||(width!=1U&&width!=2U&&width!=4U&&width!=8U))return 0;
+    uintptr_t va=(uintptr_t)ops.heap_origin+(uintptr_t)paddr;
+    if(va<ram_lo||va>ram_hi||width>ram_hi-va)return 0;
+    if((va&(width-1U))!=0)return 2;
+    *out_va=va;return 1;
+}
+__declspec(dllexport) int g3_ram_cmpxchg(uint32_t paddr,uint32_t width,uint64_t expected,uint64_t desired,uint64_t *old_out){
+    uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
+    uint64_t old=0;
+    if(width==8U)old=(uint64_t)_InterlockedCompareExchange64((volatile long long*)va,(long long)desired,(long long)expected);
+    else if(width==4U)old=(uint32_t)_InterlockedCompareExchange((volatile long*)va,(long)(uint32_t)desired,(long)(uint32_t)expected);
+    else if(width==2U)old=(uint16_t)_InterlockedCompareExchange16((volatile short*)va,(short)(uint16_t)desired,(short)(uint16_t)expected);
+    else old=(uint8_t)_InterlockedCompareExchange8((volatile char*)va,(char)(uint8_t)desired,(char)(uint8_t)expected);
+    *old_out=old;return 1;
+}
+__declspec(dllexport) int g3_ram_xadd(uint32_t paddr,uint32_t width,uint64_t add,uint64_t *old_out){
+    uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
+    if(width==8U){*old_out=(uint64_t)_InterlockedExchangeAdd64((volatile long long*)va,(long long)add);return 1;}
+    if(width==4U){*old_out=(uint32_t)_InterlockedExchangeAdd((volatile long*)va,(long)(uint32_t)add);return 1;}
+    if(width==2U){for(;;){short cur=*(volatile short*)va;short nxt=(short)((uint16_t)cur+(uint16_t)add);if(_InterlockedCompareExchange16((volatile short*)va,nxt,cur)==cur){*old_out=(uint16_t)cur;return 1;}}}
+    for(;;){char cur=*(volatile char*)va;char nxt=(char)((uint8_t)cur+(uint8_t)add);if(_InterlockedCompareExchange8((volatile char*)va,nxt,cur)==cur){*old_out=(uint8_t)cur;return 1;}}
+}
+__declspec(dllexport) int g3_ram_xchg(uint32_t paddr,uint32_t width,uint64_t val,uint64_t *old_out){
+    uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
+    if(width==8U)*old_out=(uint64_t)_InterlockedExchange64((volatile long long*)va,(long long)val);
+    else if(width==4U)*old_out=(uint32_t)_InterlockedExchange((volatile long*)va,(long)(uint32_t)val);
+    else if(width==2U)*old_out=(uint16_t)_InterlockedExchange16((volatile short*)va,(short)(uint16_t)val);
+    else *old_out=(uint8_t)_InterlockedExchange8((volatile char*)va,(char)(uint8_t)val);
+    return 1;
+}
+/* op: 0=ADD,1=OR,4=AND,5=SUB,6=XOR,8=INC,9=DEC,10=NOT,11=NEG,12=BTS,13=BTR,14=BTC */
+static uint64_t rmw_calc(uint32_t op,uint64_t cur,uint64_t arg){
+    switch(op){
+        case 0U:return cur+arg; case 1U:return cur|arg; case 4U:return cur&arg; case 5U:return cur-arg; case 6U:return cur^arg;
+        case 8U:return cur+1ULL; case 9U:return cur-1ULL; case 10U:return ~cur; case 11U:return 0ULL-cur;
+        case 12U:return cur|arg; case 13U:return cur&~arg; case 14U:return cur^arg; default:return cur;
+    }
+}
+__declspec(dllexport) int g3_ram_rmw(uint32_t paddr,uint32_t width,uint32_t op,uint64_t arg,uint64_t *old_out,uint64_t *new_out){
+    uintptr_t va=0;int ok=ram_ptr_checked(paddr,width,&va);if(ok!=1)return ok;
+    if(width==8U){for(;;){long long cur=*(volatile long long*)va;uint64_t nv=rmw_calc(op,(uint64_t)cur,arg);if(_InterlockedCompareExchange64((volatile long long*)va,(long long)nv,cur)==cur){*old_out=(uint64_t)cur;*new_out=nv;return 1;}}}
+    if(width==4U){for(;;){long cur=*(volatile long*)va;uint32_t nv=(uint32_t)rmw_calc(op,(uint32_t)cur,(uint32_t)arg);if(_InterlockedCompareExchange((volatile long*)va,(long)nv,cur)==cur){*old_out=(uint32_t)cur;*new_out=nv;return 1;}}}
+    if(width==2U){for(;;){short cur=*(volatile short*)va;uint16_t nv=(uint16_t)rmw_calc(op,(uint16_t)cur,(uint16_t)arg);if(_InterlockedCompareExchange16((volatile short*)va,(short)nv,cur)==cur){*old_out=(uint16_t)cur;*new_out=nv;return 1;}}}
+    for(;;){char cur=*(volatile char*)va;uint8_t nv=(uint8_t)rmw_calc(op,(uint8_t)cur,(uint8_t)arg);if(_InterlockedCompareExchange8((volatile char*)va,(char)nv,cur)==cur){*old_out=(uint8_t)cur;*new_out=nv;return 1;}}
+}
 static uint64_t g3_access(uint32_t slot,uint32_t off,uint32_t width,uint32_t wr,uint32_t val){
     if(parked||io_fiber||GetCurrentThreadId()!=tid||GetCurrentFiber()==caller)fatal("invalid device rendezvous");
     io_box=(struct g3_io_box){1,sizeof(io_box),slot,off,width,wr,val,++io_tag,ops.heap_origin,ram_lo-ops.heap_origin,ram_hi-ops.heap_origin};
@@ -28,6 +180,6 @@ __declspec(dllexport) int g3_io_resume(uint32_t tag,uint32_t result,uint32_t irq
     io_answer=((uint64_t)irqs<<32)|result;void *f=io_fiber;io_fiber=NULL;SwitchToFiber(f);
     if(GetCurrentThreadId()!=tid||GetCurrentFiber()!=caller)return 255;
     if(parked)return 256;if(io_fiber)return 257;completed=1;
-    fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);
+    if(vcpu_tls.cpu_id==0){fprintf(stderr,"[chrix] returned to original stack; reason=%d switches=%llu\n",reason,switches);fflush(stderr);}
     return ConvertFiberToThread()?reason:255;
 }

@@ -7,12 +7,11 @@ namespace Chrix.Devices;
 // Each private pipe pair belongs to one execution. No GUID is treated as a substitute for pipe ownership.
 internal sealed class ResourceClient:IDisposable
 {
-    const int Max=2*1024*1024;readonly Stream input,output;readonly Guid epoch;uint seq;
+    const int Max=2*1024*1024;readonly Stream input,output;readonly Guid epoch;readonly object callLock=new();uint seq;
     internal ResourceClient(string readHandle,string writeHandle,Guid session){input=new AnonymousPipeClientStream(PipeDirection.In,readHandle);output=new AnonymousPipeClientStream(PipeDirection.Out,writeHandle);epoch=session;}
-    internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null){payload??=[];if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");Span<byte> h=stackalloc byte[48];h.Clear();
+    internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null){lock(callLock){payload??=[];if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");Span<byte> h=stackalloc byte[48];h.Clear();
         BinaryPrimitives.WriteUInt32LittleEndian(h,0x58524843);BinaryPrimitives.WriteUInt16LittleEndian(h[4..],1);BinaryPrimitives.WriteUInt16LittleEndian(h[6..],op);epoch.TryWriteBytes(h[8..24]);uint serial=checked(++seq);BinaryPrimitives.WriteUInt32LittleEndian(h[24..],serial);BinaryPrimitives.WriteUInt32LittleEndian(h[28..],(uint)payload.Length);BinaryPrimitives.WriteUInt64LittleEndian(h[32..],off);BinaryPrimitives.WriteUInt32LittleEndian(h[40..],size);
-        output.Write(h);output.Write(payload);output.Flush();input.ReadExactly(h);if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||new Guid(h[8..24])!=epoch||BinaryPrimitives.ReadUInt16LittleEndian(h[4..])!=1||BinaryPrimitives.ReadUInt16LittleEndian(h[6..])!=op||BinaryPrimitives.ReadUInt32LittleEndian(h[24..])!=serial)throw new IOException("wrong RPC reply");uint len=BinaryPrimitives.ReadUInt32LittleEndian(h[28..]);if(len>Max)throw new IOException("invalid reply length");byte[] response=new byte[len];input.ReadExactly(response);if(BinaryPrimitives.ReadUInt32LittleEndian(h[44..])!=0)throw new IOException("broker denied request");return response;
-    }
+        output.Write(h);output.Write(payload);output.Flush();input.ReadExactly(h);if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||new Guid(h[8..24])!=epoch||BinaryPrimitives.ReadUInt16LittleEndian(h[4..])!=1||BinaryPrimitives.ReadUInt16LittleEndian(h[6..])!=op||BinaryPrimitives.ReadUInt32LittleEndian(h[24..])!=serial)throw new IOException("wrong RPC reply");uint len=BinaryPrimitives.ReadUInt32LittleEndian(h[28..]);if(len>Max)throw new IOException("invalid reply length");byte[] response=new byte[len];input.ReadExactly(response);if(BinaryPrimitives.ReadUInt32LittleEndian(h[44..])!=0)throw new IOException("broker denied request");return response;}}
     public void Dispose(){input.Dispose();output.Dispose();}
 }
 internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IBlock
@@ -22,7 +21,7 @@ internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IB
     public void Write(long at,ReadOnlySpan<byte> b){if(ReadOnly)throw new IOException("read-only disk");client.Call(4,(ulong)at,(uint)b.Length,b.ToArray());}
     public void Flush(){if(!ReadOnly)client.Call(5);}public void Dispose(){}
 }
-internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null)
+internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1)
 {
     const int Max=2*1024*1024;uint seq;internal long Calls,Denied;readonly object grants=new();bool shareRevoked,hostCmdRevoked,shmRevoked;
     int geometry=80|(24<<16);internal void Resize(int cols,int rows){if(cols is <1 or >1024||rows is <1 or >1024)throw new ArgumentException("console size out of range");Volatile.Write(ref geometry,cols|(rows<<16));}
@@ -47,7 +46,7 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
     byte[] DispatchLocked(ushort op,ulong off,uint size,byte[] bytes){
         if(op==10&&off==0&&size==0&&bytes.Length==0){var r=new byte[4];BinaryPrimitives.WriteInt32LittleEndian(r,Volatile.Read(ref geometry));return r;}
         if(op==11&&off==0&&size==0&&bytes.Length==24){var sink=Observe;if(sink==null)return [0];sink(bytes);return [1];}
-        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);return r;}
+        if(op==1&&bytes.Length==0&&off==0&&size==0){var r=new byte[24];BinaryPrimitives.WriteInt64LittleEndian(r,ro?.Length??0);BinaryPrimitives.WriteInt64LittleEndian(r.AsSpan(8),rw?.Length??0);r[16]=(byte)(share==null||shareRevoked?0:1);r[17]=(byte)(network?.Enabled==true?1:0);r[18]=(byte)(Observe==null?0:1);r[19]=(byte)(hostCmd==null||hostCmdRevoked?0:1);r[20]=(byte)(shm==null||shmRevoked?0:1);r[21]=(byte)Math.Clamp(cpus,1U,8U);return r;}
         if(op is 2 or 3 or 4){IBlock d=(op==2?ro:rw)??throw new UnauthorizedAccessException();if(off>(ulong)d.Length||size>(ulong)d.Length-off||off%512!=0||size%512!=0||size>Max||bytes.Length!=(op==4?size:0))throw new UnauthorizedAccessException();if(op==4){d.Write((long)off,bytes);return [];}var r=new byte[size];d.Read((long)off,r);return r;}
         if(op==5&&rw!=null&&bytes.Length==0&&off==0&&size==0){rw.Flush();return [];}
         if(op==6&&share!=null&&off==0&&size==0&&bytes.Length<=65536){if(shareRevoked){if(bytes.Length<7)throw new UnauthorizedAccessException();byte[] err=[11,0,0,0,7,bytes[5],bytes[6],13,0,0,0];Interlocked.Increment(ref Denied);return err;}return share.Serve(bytes);}

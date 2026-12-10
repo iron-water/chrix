@@ -9,11 +9,15 @@
 #define SLOTS 6
 typedef u64 (__attribute__((ms_abi)) *host_mmio_fn)(u32,u32,u32,u32,u32);
 host_mmio_fn chrix_mmio_hook;
+extern unsigned int chrix_atomic_notify(volatile unsigned int *, unsigned int);
 static u32 invoke(u32 slot,u32 off,u32 width,u32 wr,u32 value)
 {
     u64 r=chrix_mmio_hook(slot,off,width,wr,value);
-    /* Only this UP vCPU publishes IRQs; the device thread never edits live kernel state. */
-    WRITE_ONCE(wasm_host_irqs,READ_ONCE(wasm_host_irqs)|((u32)(r>>32)&0x003f0000));
+    u32 irqs=(u32)(r>>32)&0x003f0000U;
+    if(irqs){
+        __atomic_fetch_or(&wasm_host_irqs,irqs,__ATOMIC_RELEASE);
+        chrix_atomic_notify(&wasm_host_irqs,~0U);
+    }
     return r;
 }
 u32 chrix_mmio_access(unsigned long addr,u32 width,u32 wr,u32 value)

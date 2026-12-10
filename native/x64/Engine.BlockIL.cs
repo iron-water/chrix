@@ -9,6 +9,23 @@ internal sealed partial class Cpu
     internal bool EnableIl;internal ulong IlSteps;int liveIlCount,totalIlCount;long compileTicks;
     bool diagnoseStats;
     internal bool DiagnoseStats{get=>diagnoseStats;set{diagnoseStats=value;M.TrackStats=value;}}
+    internal bool DiagnoseHotPages{get;set;}
+    readonly Dictionary<uint,(uint Gen,string Hash)> hotFrameHash=[];
+    readonly Dictionary<string,long> hotPageSteps=[];
+    void RecordHotPage(uint frame,uint fgen,uint steps){
+        if(!hotFrameHash.TryGetValue(frame,out var cur)||cur.Gen!=fgen){
+            M.Ram.ReadPage(frame,pageBuf);
+            string h=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(pageBuf));
+            cur=(fgen,h);hotFrameHash[frame]=cur;
+        }
+        hotPageSteps.TryGetValue(cur.Hash,out long prev);hotPageSteps[cur.Hash]=prev+steps;
+    }
+    internal void DumpHotPages(TextWriter w){
+        long total=0;foreach(var kv in hotPageSteps)total+=kv.Value;
+        w.WriteLine($"[x64-hotpages-summary] uniquePages={hotPageSteps.Count} trackedSteps={total} totalSteps={Steps}");
+        foreach(var kv in hotPageSteps.OrderByDescending(x=>x.Value).Take(3000))
+            w.WriteLine($"[x64-hotpage] {kv.Key} {kv.Value}");
+    }
     long firstIlTicks,ilRunTicks,blkRunTicks,oneTicks,hostMathTicks,sliceSetupTicks,faultCatchTicks,decodeTicks;
     long ilCapSkipped,decodeCount,decodeZeroOps,faultCaught;
     readonly Dictionary<int,long> oneOpcodes=[],truncReasons=[];
@@ -17,7 +34,7 @@ internal sealed partial class Cpu
     internal string StatsLine(){
         double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);
         static string Top(Dictionary<int,long> d,int n)=>string.Join(",",d.OrderByDescending(kv=>kv.Value).Take(n).Select(kv=>$"0x{kv.Key:x}:{kv.Value}"));
-        return $"steps={Steps} block={BlockSteps} il={IlSteps} math={HostMathSteps} liveIl={liveIlCount} totalIl={totalIlCount} ilCapSkipped={ilCapSkipped} " +
+        return $"steps={Steps} block={BlockSteps} il={IlSteps} aot={AotSteps} aotEntries={AotEntries} aotFb={AotFallbacks} aotWalks={AotTlbWalks} aotMs={ms(aotRunTicks)} math={HostMathSteps} liveIl={liveIlCount} totalIl={totalIlCount} ilCapSkipped={ilCapSkipped} " +
                $"decodes={decodeCount} decodeZero={decodeZeroOps} decodeMs={ms(decodeTicks)} emitMs={ms(compileTicks)} jitFirstMs={ms(firstIlTicks)} ilMs={ms(ilRunTicks)} " +
                $"blkMs={ms(blkRunTicks)} oneMs={ms(oneTicks)} hostMathMs={ms(hostMathTicks)} sliceSetupMs={ms(sliceSetupTicks)} " +
                $"walks={M.WalkCount} walkMs={ms(M.WalkTicks)} faults={M.FaultCount}/{faultCaught} faultCatchMs={ms(faultCatchTicks)} " +
@@ -127,7 +144,7 @@ internal sealed partial class Cpu
         or Op.BtMem or Op.XchgMem or Op.MulDiv or Op.ScalarFp or Op.CallRel or Op.CallInd or Op.JmpInd or Op.Ret;
     static bool MayFault(in Micro o)=>CanFault(o.Op)||(o.Op is Op.Movzx or Op.Movsx or Op.Cmov or Op.ImulReg or Op.ImulImm or Op.BsfBsr or Op.Cmpxchg or Op.Xadd or Op.Popcnt or Op.SimdMov or Op.SimdOp or Op.Crc32 && (o.ScaleSeg&0x10)!=0);
     static bool ReadsFlags(in Micro o)=>o.Op is Op.Jcc or Op.Cmov or Op.Setcc
-        ||(o.Op is Op.AluReg or Op.AluImm or Op.AluLoad or Op.AluMemReg or Op.AluMemImm && o.Sub is 2 or 3);
+        ||(o.Op is Op.AluReg or Op.AluImm or Op.AluLoad or Op.AluMemReg or Op.AluMemImm && (o.Sub&7) is 2 or 3);
     static bool DefinesAllFlags(in Micro o)=>o.Op is Op.Neg or Op.TestReg or Op.TestImm
         ||(o.Op is Op.AluReg or Op.AluImm && o.Sub is 0 or 1 or 4 or 5 or 6 or 7)
         ||(o.Op==Op.Popcnt&&(o.ScaleSeg&0x10)==0)
@@ -881,7 +898,7 @@ internal sealed partial class Cpu
                         else il.Emit(OpCodes.Pop);
                         break;}
                     case Op.BtMem:{
-                        int k=o.Sub&7;bool isImm=(o.Sub&0x80)!=0;
+                        int k=o.Sub&0x47;bool isImm=(o.Sub&0x80)!=0;
                         self();integer(k);integer(w);emitEa(o,relOff);if(isImm)imm(o.Imm2);else reg(o.Src);integer(isImm?1:0);
                         il.Emit(OpCodes.Call,mFastBtMem);
                         emitWriteCheck(nk,i,relOff+o.Off,relOff+o.Next);

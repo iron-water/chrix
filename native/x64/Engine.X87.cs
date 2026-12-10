@@ -70,7 +70,7 @@ internal sealed partial class Cpu
         var z=RoundRatio(n,d,sc,neg,p,emin,emax,rc,out exc,out up);if(a.Exp==0&&a.Sig!=0||b.Exp==0&&b.Sig!=0)exc|=2;return z;
     }
     // An older kernel does not understand the distinct SIMD exception tag.
-    void SimdFlags(int raised){uint mx=GetMxcsr(),faults=(uint)raised&~(mx>>7)&63;if(faults!=0&&trapAbi!=SimdTrapAbi)throw new Unsupported();PutMxcsr(mx|(uint)raised);if(faults!=0)throw new SimdFault(faults);}
+    void SimdFlags(int raised){uint mx=GetMxcsr(),faults=(uint)raised&~(mx>>7)&63;if(faults!=0&&trapAbi is not (SimdTrapAbi or XsaveTrapAbi))throw new Unsupported();PutMxcsr(mx|(uint)raised);if(faults!=0)throw new SimdFault(faults);}
     void ScalarFp(byte op,bool single=false){EnsureVec(true);byte spec=Next();var rm=Mod(spec);int dst=XmmSlot(Ext(spec));uint mx=GetMxcsr();int rc=(int)(mx>>13)&3,den=0;
         int n=single?4:8,p=single?24:53,eb=single?8:11,bias=(1<<(eb-1))-1;ulong sign=1UL<<(n*8-1),frac=(1UL<<(p-1))-1,inf=(ulong)((1<<eb)-1)<<(p-1),quiet=1UL<<(p-2);
         ulong Source()=>rm.Reg<0?M.Read(segment+Addr(rm),n):Field(XmmSlot(rm.Reg));

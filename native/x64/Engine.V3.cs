@@ -5,6 +5,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Chrix.G2;
@@ -16,22 +17,136 @@ internal sealed partial class Cpu
     internal const uint XsaveTrapAbi=0x58465034; // XFP4: XSAVE/YMM_Hi128 + x86-64-v3 capable kernel
     readonly Vector128<byte>[] ymmHi=new Vector128<byte>[16];
     internal ulong Xcr0=7UL; // x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
+    bool ymmLoaded,ymmDirty;
     internal bool SimulateNoAvx2{get;set;} // test hook verifying graceful downgrade to x86-64-v2
 
     internal bool HostV3Capable=>!SimulateNoAvx2&&Avx.IsSupported&&Avx2.IsSupported&&Fma.IsSupported&&Bmi1.IsSupported&&Bmi2.IsSupported;
     internal bool V3Active=>trapAbi==XsaveTrapAbi&&HostV3Capable;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    Vector256<byte> GetYmm(int idx)=>Vector256.Create(xmm[idx],ymmHi[idx]);
+    void EnsureYmm(bool dirty){
+        if(!ymmLoaded){
+            nint nb=nativeBox;
+            if(nb!=IntPtr.Zero&&trapAbi==XsaveTrapAbi){
+                Xcr0=(ulong)Marshal.ReadInt64(nb,800);
+                for(int i=0;i<16;i++)
+                    ymmHi[i]=Vector128.Create((ulong)Marshal.ReadInt64(nb,808+i*16),(ulong)Marshal.ReadInt64(nb,816+i*16)).AsByte();
+            }
+            ymmLoaded=true;
+        }
+        if(dirty)ymmDirty=true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void FlushYmmToNative(nint nb){
+        if(trapAbi!=XsaveTrapAbi)return;
+        Marshal.WriteInt64(nb,800,(long)Xcr0);
+        for(int i=0;i<16;i++){
+            var v=ymmHi[i].AsUInt64();
+            Marshal.WriteInt64(nb,808+i*16,(long)v.GetElement(0));
+            Marshal.WriteInt64(nb,816+i*16,(long)v.GetElement(1));
+        }
+        ymmDirty=false;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    void SetYmm(int idx,Vector256<byte> v){xmm[idx]=v.GetLower();ymmHi[idx]=v.GetUpper();xmmDirty=true;}
+    Vector256<byte> GetYmm(int idx){EnsureXmm(false);EnsureYmm(false);return Vector256.Create(xmm[idx],ymmHi[idx]);}
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    void SetXmmVex(int idx,Vector128<byte> v){xmm[idx]=v;ymmHi[idx]=Vector128<byte>.Zero;xmmDirty=true;}
+    void SetYmm(int idx,Vector256<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v.GetLower();ymmHi[idx]=v.GetUpper();xmmDirty=true;}
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    void SetXmmVex(int idx,Vector128<byte> v){EnsureXmm(true);EnsureYmm(true);xmm[idx]=v;ymmHi[idx]=Vector128<byte>.Zero;xmmDirty=true;}
 
     internal Vector128<byte> ReadYmmHi(int idx)=>ymmHi[idx];
     internal void WriteYmmHi(int idx,Vector128<byte> v)=>ymmHi[idx]=v;
+
+    // XSAVE (0F AE /4), XRSTOR (0F AE /5), XSAVEOPT (0F AE /6) for XCR0={x87,SSE,AVX}.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void ExecXsave(int group,ulong a){
+        EnsureYmm(false);
+        ulong mask=(((ulong)(uint)r[2]<<32)|(uint)r[0])&Xcr0;
+        bool save=group!=5;
+        Access access=save?Access.Write:Access.Read;
+        if((a&63)!=0)throw new VectorAlignment(a,access);
+        if(save){
+            EnsureVec(false);
+            uint totalLen=(mask&4)!=0?832U:576U;
+            // Probe write permissions across the full span + read XSTATE_BV before modifying memory.
+            for(uint off=0;off<totalLen;off+=4096)M.Translate(a+off,Access.Write);
+            M.Translate(a+totalLen-1,Access.Write);
+            ulong oldBv=M.Read(a+512,8);
+            if((mask&1)!=0){
+                Span<byte> env=stackalloc byte[24];
+                Packet.AsSpan(FxEnv,24).CopyTo(env);
+                if((rex&8)==0){env.Slice(12,4).Clear();env.Slice(20,4).Clear();}
+                for(int i=0;i<24;i+=8)M.Write(a+(uint)i,8,BinaryPrimitives.ReadUInt64LittleEndian(env[i..]));
+                for(int i=0;i<128;i+=8)M.Write(a+32U+(uint)i,8,BinaryPrimitives.ReadUInt64LittleEndian(Packet.AsSpan(FxStack+i)));
+            }
+            if((mask&2)!=0){
+                M.Write(a+24,4,GetMxcsr());
+                M.Write(a+28,4,MxcsrMask);
+                for(int i=0;i<256;i+=8)M.Write(a+160U+(uint)i,8,BinaryPrimitives.ReadUInt64LittleEndian(Packet.AsSpan(288+i)));
+            }
+            M.Write(a+512,8,(oldBv&~mask)|mask);
+            if((mask&4)!=0){
+                for(int i=0;i<16;i++){
+                    var v=ymmHi[i].AsUInt64();
+                    M.Write(a+576U+(uint)(i*16),8,v.GetElement(0));
+                    M.Write(a+584U+(uint)(i*16),8,v.GetElement(1));
+                }
+            }
+            return;
+        }
+        // XRSTOR: validate header & stage all reads before committing any architectural state.
+        ulong xstateBv=M.Read(a+512,8);
+        ulong xcompBv=M.Read(a+520,8);
+        if((xcompBv&(1UL<<63))!=0||(xstateBv&~Xcr0)!=0)throw new VectorAlignment(a,Access.Read);
+        ulong toLoad=mask&xstateBv,toInit=mask&~xstateBv;
+        Span<byte> x87Env=stackalloc byte[24];
+        Span<byte> x87Stk=stackalloc byte[128];
+        Span<byte> sseBuf=stackalloc byte[256];
+        Span<ulong> ymmBuf=stackalloc ulong[32];
+        uint mx=0;
+        if((toLoad&1)!=0){
+            for(int i=0;i<24;i+=8)BinaryPrimitives.WriteUInt64LittleEndian(x87Env[i..],M.Read(a+(uint)i,8));
+            for(int i=0;i<128;i+=8)BinaryPrimitives.WriteUInt64LittleEndian(x87Stk[i..],M.Read(a+32U+(uint)i,8));
+        }
+        if((toLoad&2)!=0){
+            mx=(uint)M.Read(a+24,4);
+            if((mx&~MxcsrMask)!=0)throw new VectorAlignment(a,Access.Read);
+            for(int i=0;i<256;i+=8)BinaryPrimitives.WriteUInt64LittleEndian(sseBuf[i..],M.Read(a+160U+(uint)i,8));
+        }
+        if((toLoad&4)!=0){
+            for(int i=0;i<32;i++)ymmBuf[i]=M.Read(a+576U+(uint)(i*8),8);
+        }
+        // Commit state cleanly (no faults possible below).
+        EnsureVec((mask&3)!=0);
+        if((mask&4)!=0)EnsureYmm(true);
+        if((toLoad&1)!=0){
+            if((rex&8)==0){x87Env.Slice(12,4).Clear();x87Env.Slice(20,4).Clear();}
+            x87Env[5]=0;
+            for(int i=0;i<8;i++)x87Stk.Slice(i*16+10,6).Clear();
+            x87Env.CopyTo(Packet.AsSpan(FxEnv));
+            x87Stk.CopyTo(Packet.AsSpan(FxStack));
+        }else if((toInit&1)!=0){
+            Packet.AsSpan(FxEnv,24).Clear();
+            Packet[FxEnv]=0x7f;Packet[FxEnv+1]=0x03; // FCW = 0x037f
+            Packet.AsSpan(FxStack,128).Clear();
+        }
+        if((toLoad&2)!=0){
+            sseBuf.CopyTo(Packet.AsSpan(288));
+            PutMxcsr(mx);
+        }else if((toInit&2)!=0){
+            Packet.AsSpan(288,256).Clear();
+            PutMxcsr(0x1f80);
+        }
+        if((toLoad&4)!=0){
+            for(int i=0;i<16;i++)ymmHi[i]=Vector128.Create(ymmBuf[i*2],ymmBuf[i*2+1]).AsByte();
+        }else if((toInit&4)!=0){
+            for(int i=0;i<16;i++)ymmHi[i]=Vector128<byte>.Zero;
+        }
+    }
 
     // SHA-NI exact architectural implementation (Intel SDM Vol. 2: SHA1RNDS4/SHA1NEXTE/SHA1MSG1/SHA1MSG2/SHA256RNDS2/SHA256MSG1/SHA256MSG2).
     // Kind: 60=SHA1NEXTE, 61=SHA1MSG1, 62=SHA1MSG2, 63=SHA256RNDS2, 64=SHA256MSG1, 65=SHA256MSG2, 66=SHA1RNDS4(imm8)
@@ -197,7 +312,7 @@ internal sealed partial class Cpu
 
         // VZEROUPPER (VEX.128.0F.77) / VZEROALL (VEX.256.0F.77)
         if(map==1&&pp==0&&op==0x77){
-            EnsureXmm(true);
+            EnsureXmm(true);EnsureYmm(true);
             for(int i=0;i<16;i++){ymmHi[i]=Vector128<byte>.Zero;if(L!=0)xmm[i]=Vector128<byte>.Zero;}
             return;
         }
@@ -205,7 +320,7 @@ internal sealed partial class Cpu
         // BMI1 & BMI2 (GPR instructions with L==0)
         if(L==0&&TryExecBmi(map,pp,W,vvvv,op))return;
 
-        EnsureXmm(false);
+        EnsureXmm(false);EnsureYmm(false);
         // F16C
         if(map==2&&pp==1&&W==0&&op==0x13){ExecVcvtPh2Ps(L!=0);return;}
         if(map==3&&pp==1&&W==0&&op==0x1d){ExecVcvtPs2Ph(L!=0);return;}
