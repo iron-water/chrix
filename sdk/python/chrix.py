@@ -176,7 +176,7 @@ class Runtime:
             raise ChrixError(r.stderr.decode(errors='replace').strip() or 'CLI refused')
         return r
 
-    def create(self, name, *, distro='default', profile='restricted', arch=None, ram=None, lightweight=False, offline=True):
+    def create(self, name, *, distro='default', profile='restricted', arch=None, ram=None, cpus=None, lightweight=False, offline=True, cache=None):
         opts = ['create', name, 'lightweight' if lightweight else profile]
         if offline and not lightweight:
             opts.append('--offline')
@@ -187,8 +187,71 @@ class Runtime:
             opts.extend(['--distro', distro])
         if ram is not None:
             opts.extend(['--ram', str(ram)])
+        if cpus is not None:
+            opts.extend(['--cpus', str(cpus)])
+        if cache is not None:
+            opts.extend(['--cache', str(Path(cache).resolve())])
         self.cli(*opts)
         return Environment(self, name)
+
+    def kernel_status(self, name):
+        return json.loads(self.cli('kernel', 'status', name).stdout)
+
+    def kernel_stage(self, name, kernel_path, *, label=None, cpus=None, attempts=None):
+        args = ['kernel', 'stage', name, str(Path(kernel_path).resolve())]
+        if label:
+            args.extend(['--label', label])
+        if cpus is not None:
+            args.extend(['--cpus', str(cpus)])
+        if attempts is not None:
+            args.extend(['--attempts', str(attempts)])
+        return json.loads(self.cli(*args).stdout)
+
+    def kernel_swap(self, name, kernel_path=None, *, rebuild=False, cpus=None, mode='jit', verify_cmd=None, timeout=60, label=None):
+        args = ['kernel', 'swap', name]
+        if kernel_path is not None:
+            args.append(str(Path(kernel_path).resolve()))
+        if rebuild:
+            args.append('--rebuild')
+        if cpus is not None:
+            args.extend(['--cpus', str(cpus)])
+        if mode:
+            args.extend(['--mode', mode])
+        if verify_cmd:
+            args.extend(['--verify-cmd', verify_cmd])
+        if timeout is not None:
+            args.extend(['--timeout', str(timeout)])
+        if label:
+            args.extend(['--label', label])
+        r = self.cli(*args, timeout=timeout + 120, check=False)
+        return {'code': r.returncode, **json.loads(r.stdout)}
+
+    def kernel_commit(self, name):
+        return json.loads(self.cli('kernel', 'commit', name).stdout)
+
+    def kernel_rollback(self, name, reason=None):
+        args = ['kernel', 'rollback', name]
+        if reason:
+            args.extend(['--reason', reason])
+        return json.loads(self.cli(*args).stdout)
+
+    def save_template(self, source_env, template_name, *, label=None):
+        args = ['template', 'save', source_env, template_name]
+        if label:
+            args.extend(['--label', label])
+        return json.loads(self.cli(*args).stdout)
+
+    def list_templates(self):
+        return json.loads(self.cli('template', 'list').stdout)
+
+    def fork_template(self, template_name, new_env, *, profile='restricted', cache=None):
+        args = ['template', 'fork', template_name, new_env, profile]
+        if cache is not None:
+            args.extend(['--cache', str(Path(cache).resolve())])
+        return json.loads(self.cli(*args).stdout)
+
+    def delete_template(self, template_name):
+        return json.loads(self.cli('template', 'delete', template_name).stdout)
 
     def range_index(self, image_path, *, name='custom', arch='arm64', fmt='erofs', chunk_size=262144, out_path=None):
         args = ['distro', 'index', str(image_path), '--name', name, '--arch', arch, '--format', fmt, '--chunk-size', str(chunk_size)]
@@ -252,7 +315,7 @@ class Environment:
         self._cb_thread = None
         self.shm = _ShmClient(self)
 
-    def start(self, log_path=None, timeout=330, *, mode='interp', ram=None, safe_mode=False, discard_upper=False, shm=False, host_commands=None):
+    def start(self, log_path=None, timeout=330, *, mode='interp', ram=None, cpus=None, safe_mode=False, discard_upper=False, shm=False, host_commands=None):
         if self.broker is not None or self.channel is not None:
             raise ChrixError('environment already started or attached by this object')
         if log_path is None:
@@ -261,6 +324,8 @@ class Environment:
         start_args = ['start', self.name, mode]
         if ram is not None:
             start_args.extend(['--ram', str(ram)])
+        if cpus is not None:
+            start_args.extend(['--cpus', str(cpus)])
         if safe_mode:
             start_args.append('--safe')
         if discard_upper:

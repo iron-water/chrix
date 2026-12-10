@@ -130,15 +130,72 @@ export class Runtime {
     return { code: result.code, stdout: Buffer.concat(out), stderr: Buffer.concat(err) };
   }
 
-  async create(name, { distro = 'default', profile = 'restricted', arch, ram, lightweight = false, offline = true } = {}) {
+  async create(name, { distro = 'default', profile = 'restricted', arch, ram, cpus, lightweight = false, offline = true, cache } = {}) {
     const useArch = arch ?? (distro !== 'default' ? 'arm64' : undefined);
     const args = ['create', name, lightweight ? 'lightweight' : profile];
     if (offline && !lightweight) args.push('--offline');
     if (useArch) args.push('--arch', useArch);
     if (distro !== 'default') args.push('--distro', distro);
     if (ram != null) args.push('--ram', String(ram));
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (cache) args.push('--cache', resolve(cache));
     await this.cli(args);
     return name;
+  }
+
+  async kernelStatus(name) {
+    return JSON.parse((await this.cli(['kernel', 'status', name])).stdout.toString('utf8'));
+  }
+
+  async kernelStage(name, kernelPath, { label, cpus, attempts } = {}) {
+    const args = ['kernel', 'stage', name, resolve(kernelPath)];
+    if (label) args.push('--label', label);
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (attempts != null) args.push('--attempts', String(attempts));
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async kernelSwap(name, kernelPath, { rebuild = false, cpus, mode = 'jit', verifyCmd, timeout = 60, label } = {}) {
+    const args = ['kernel', 'swap', name];
+    if (kernelPath) args.push(resolve(kernelPath));
+    if (rebuild) args.push('--rebuild');
+    if (cpus != null) args.push('--cpus', String(cpus));
+    if (mode) args.push('--mode', mode);
+    if (verifyCmd) args.push('--verify-cmd', verifyCmd);
+    if (timeout != null) args.push('--timeout', String(timeout));
+    if (label) args.push('--label', label);
+    const r = await this.cli(args, { allowFailure: true, timeout: (timeout + 60) * 1000 });
+    return { code: r.code, ...JSON.parse(r.stdout.toString('utf8')) };
+  }
+
+  async kernelCommit(name) {
+    return JSON.parse((await this.cli(['kernel', 'commit', name])).stdout.toString('utf8'));
+  }
+
+  async kernelRollback(name, reason) {
+    const args = ['kernel', 'rollback', name];
+    if (reason) args.push('--reason', reason);
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async saveTemplate(sourceEnv, templateName, { label } = {}) {
+    const args = ['template', 'save', sourceEnv, templateName];
+    if (label) args.push('--label', label);
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async listTemplates() {
+    return JSON.parse((await this.cli(['template', 'list'])).stdout.toString('utf8'));
+  }
+
+  async forkTemplate(templateName, newEnv, { profile = 'restricted', cache } = {}) {
+    const args = ['template', 'fork', templateName, newEnv, profile];
+    if (cache) args.push('--cache', resolve(cache));
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
+  async deleteTemplate(templateName) {
+    return JSON.parse((await this.cli(['template', 'delete', templateName])).stdout.toString('utf8'));
   }
 
   async buildRangeIndex(imagePath, { name = 'custom', arch = 'arm64', format = 'erofs', chunkSize = 262144, outPath }) {
@@ -157,12 +214,13 @@ export class Runtime {
 
   async connect(name) { return Session.open(this, name); }
 
-  async start(name, { logPath, mode = 'interp', timeout = 330000, ram, safeMode = false, discardUpper = false, shm = false, hostCommands } = {}) {
+  async start(name, { logPath, mode = 'interp', timeout = 330000, ram, cpus, safeMode = false, discardUpper = false, shm = false, hostCommands } = {}) {
     check(['jit', 'interp'].includes(mode), 'mode must be jit or interp');
     const resolvedLog = logPath ?? join(this.home, `${name}-${Date.now()}.boot.log`);
     const log = await open(resolvedLog, 'wx');
     const startArgs = ['start', name, mode];
     if (ram != null) startArgs.push('--ram', String(ram));
+    if (cpus != null) startArgs.push('--cpus', String(cpus));
     if (safeMode) startArgs.push('--safe');
     if (discardUpper) startArgs.push('--discard-upper');
     if (shm) startArgs.push('--shm');

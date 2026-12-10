@@ -13,7 +13,10 @@ internal sealed record SlotSpec(
     uint? Ram,
     string Label,
     bool Verified,
-    string UpdatedUtc);
+    string UpdatedUtc,
+    string? KernelPath = null,
+    string? KernelSha256 = null,
+    uint? Cpus = null);
 
 internal sealed record SlotState(
     int Version,
@@ -32,7 +35,10 @@ internal sealed record BootSlotSelection(
     string InitrdPath,
     string InitrdSha256,
     string CmdlineExtra,
-    uint? RamOverride);
+    uint? RamOverride,
+    string? KernelPath = null,
+    string? KernelSha256 = null,
+    uint? CpusOverride = null);
 
 internal static class SlotManager
 {
@@ -101,10 +107,11 @@ internal static class SlotManager
         };
     }
 
-    internal static object Stage(string envName, string? initrdFile, string? cmdlineExtra, uint? ram, string label, int attempts = 1)
+    internal static object Stage(string envName, string? initrdFile, string? cmdlineExtra, uint? ram, string label, int attempts = 1, string? kernelFile = null, uint? cpus = null)
     {
         if (attempts is < 1 or > 5) throw new ArgumentException("trial attempts must be 1..5");
         if (ram.HasValue && ram.Value is < 48 or > 1536) throw new ArgumentException("slot RAM must be 48..1536 MiB");
+        if (cpus.HasValue && cpus.Value is < 1 or > 8) throw new ArgumentException("slot CPUs must be 1..8");
         if (cmdlineExtra != null && (cmdlineExtra.Length > 200 || cmdlineExtra.Any(c => c < ' ' || c > '~' || c == '"' || c == '\\')))
             throw new ArgumentException("invalid slot cmdlineExtra");
         if (string.IsNullOrWhiteSpace(label) || label.Length > 64)
@@ -132,12 +139,31 @@ internal static class SlotManager
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }
-        var spec = new SlotSpec(target, stagedPath, stagedSha, cmdlineExtra, ram, label, false, DateTime.UtcNow.ToString("O"));
+        string? stagedKernelPath = null;
+        string? stagedKernelSha = null;
+        if (kernelFile != null)
+        {
+            string ksrc = Path.GetFullPath(kernelFile);
+            if (!File.Exists(ksrc)) throw new FileNotFoundException("candidate kernel not found", ksrc);
+            if (File.GetAttributes(ksrc).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("linked candidate kernel refused");
+            Directory.CreateDirectory(SlotsDir(dir)); NotLink(SlotsDir(dir));
+            stagedKernelSha = Program.Hash(ksrc);
+            stagedKernelPath = Path.Combine(SlotsDir(dir), $"slot-{target}-kernel.dll");
+            string tmp = stagedKernelPath + "." + Guid.NewGuid().ToString("N") + ".part";
+            try
+            {
+                File.Copy(ksrc, tmp, false);
+                if (Program.Hash(tmp) != stagedKernelSha) throw new IOException("staged kernel hash mismatch");
+                File.Move(tmp, stagedKernelPath, true);
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+        var spec = new SlotSpec(target, stagedPath, stagedSha, cmdlineExtra, ram, label, false, DateTime.UtcNow.ToString("O"), stagedKernelPath, stagedKernelSha, cpus);
         var next = target == "a"
             ? cur with { SlotA = spec, PendingSlot = target, BootAttemptsLeft = attempts }
             : cur with { SlotB = spec, PendingSlot = target, BootAttemptsLeft = attempts };
         SaveAtomic(SlotsFile(dir), next);
-        return new { environment = envName, stagedSlot = target, activeSlot = next.ActiveSlot, bootAttemptsLeft = attempts, initrdSha256 = stagedSha, label };
+        return new { environment = envName, stagedSlot = target, activeSlot = next.ActiveSlot, bootAttemptsLeft = attempts, initrdSha256 = stagedSha, kernelSha256 = stagedKernelSha, cpus, label };
     }
 
     internal static object Commit(string envName)
@@ -157,13 +183,20 @@ internal static class SlotManager
         return new { environment = envName, activeSlot = next.ActiveSlot, committed = true, label = spec.Label };
     }
 
-    internal static object Rollback(string envName, string reason = "manual rollback")
+    internal static object Rollback(string envName, string reason = "manual rollback", bool switchToPreviousIfCommitted = true)
     {
         using var lease = Workspace.AcquireLease(envName);
         _ = Workspace.Get(envName);
         string dir = Path.Combine(Workspace.Home, Workspace.Name(envName));
         var cur = LoadOrDefault(dir);
-        var next = cur with { PendingSlot = null, BootAttemptsLeft = 0, LastRollbackReason = reason };
+        string nextActive = cur.ActiveSlot;
+        if (cur.PendingSlot == null && switchToPreviousIfCommitted)
+        {
+            string prev = OtherSlot(cur.ActiveSlot);
+            var prevSpec = prev == "a" ? cur.SlotA : cur.SlotB;
+            if (prevSpec != null && prevSpec.Verified) nextActive = prev;
+        }
+        var next = cur with { ActiveSlot = nextActive, PendingSlot = null, BootAttemptsLeft = 0, LastRollbackReason = reason };
         SaveAtomic(SlotsFile(dir), next);
         return new { environment = envName, activeSlot = next.ActiveSlot, rolledBack = true, reason };
     }
@@ -186,7 +219,10 @@ internal static class SlotManager
                     trial.InitrdPath ?? defaultInitrd,
                     trial.InitrdSha256 ?? defaultInitrdSha,
                     trial.CmdlineExtra ?? "",
-                    trial.Ram);
+                    trial.Ram,
+                    trial.KernelPath,
+                    trial.KernelSha256,
+                    trial.Cpus);
             }
             string why = $"trial slot {cur.PendingSlot} unconfirmed after boot attempts exhausted; rolled back to slot {cur.ActiveSlot}";
             var rolled = cur with { PendingSlot = null, BootAttemptsLeft = 0, LastRollbackReason = why };
@@ -198,7 +234,10 @@ internal static class SlotManager
                 activeAfter.InitrdPath ?? defaultInitrd,
                 activeAfter.InitrdSha256 ?? defaultInitrdSha,
                 activeAfter.CmdlineExtra ?? "",
-                activeAfter.Ram);
+                activeAfter.Ram,
+                activeAfter.KernelPath,
+                activeAfter.KernelSha256,
+                activeAfter.Cpus);
         }
         var active = GetSlot(cur, cur.ActiveSlot);
         return new BootSlotSelection(
@@ -206,7 +245,10 @@ internal static class SlotManager
             active.InitrdPath ?? defaultInitrd,
             active.InitrdSha256 ?? defaultInitrdSha,
             active.CmdlineExtra ?? "",
-            active.Ram);
+            active.Ram,
+            active.KernelPath,
+            active.KernelSha256,
+            active.Cpus);
     }
 
     internal static void RecordTrialFailure(string envDir, string failedSlot, int exitCode)

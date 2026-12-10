@@ -11,8 +11,9 @@ using Microsoft.Win32.SafeHandles;
 namespace Chrix.Product;
 
 internal sealed record Assets(int Version,string Initrd,string InitrdSha,string Root,string RootSha,string Blank,string BlankSha,bool ForeignAbis=false,string Architecture="arm64");
-internal sealed record Instance(int Version,string Name,string Id,string Architecture,string RootSha,string Profile,string? Share,bool ShareWrite,bool Network,string[] Forwards,bool Lightweight=false,uint DefaultRam=0);
+internal sealed record Instance(int Version,string Name,string Id,string Architecture,string RootSha,string Profile,string? Share,bool ShareWrite,bool Network,string[] Forwards,bool Lightweight=false,uint DefaultRam=0,uint DefaultCpus=1);
 internal sealed record Snapshot(int Version,string Kind,string Architecture,string RootSha,string UpperSha,long Bytes);
+internal sealed record TemplateRecord(int Version,string Name,string Architecture,string RootSha,string UpperSha,long Bytes,bool Lightweight,uint DefaultRam,string Label,string CreatedUtc);
 internal static class Workspace
 {
     const int MaxRecordBytes=16*1024;
@@ -35,18 +36,20 @@ internal static class Workspace
     internal static FileStream AcquireLease(string name)=>Lock(name);
     internal static List<object> List(){List<object> result=[];if(!Directory.Exists(Home))return result;foreach(string d in Directory.EnumerateDirectories(Home)){var n=Path.GetFileName(d);if(n.StartsWith('.'))continue;try{var x=Get(n);bool idle=true;try{using var l=Lock(n);}catch(IOException){idle=false;}result.Add(new{x.Name,x.Architecture,x.Profile,x.Lightweight,defaultRam=x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u),x.Network,distribution=DistroImages.NameOf(x.RootSha),state=idle?"stopped":"running-or-locked"});}catch(Exception e)when(e is IOException or ArgumentException or JsonException){}}return result;}
     static string Stage(string final){Directory.CreateDirectory(Path.GetDirectoryName(final)!);if(Directory.Exists(final)||File.Exists(final))throw new IOException("destination already exists");string d=Path.Combine(Path.GetDirectoryName(final)!,".creating-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(d);return d;}
-    static void RemoveStage(string d){foreach(string n in new[]{"overlay.ext4","environment.json","snapshot.json"}){string p=Path.Combine(d,n);if(File.Exists(p))File.Delete(p);}Directory.Delete(d,false);} // owned new staging files only
+    static void RemoveStage(string d){foreach(string n in new[]{"overlay.ext4","environment.json","snapshot.json","template.json"}){string p=Path.Combine(d,n);if(File.Exists(p))File.Delete(p);}Directory.Delete(d,false);} // owned new staging files only
     static Instance New(string n,string root,string profile,string? share,bool write,string[] forwards){if(profile is not ("trusted" or "restricted"))throw new ArgumentException("unknown profile");if(profile=="restricted"&&(write||forwards.Length!=0))throw new ArgumentException("restricted profile cannot publish ports or write host shares");if(share!=null&&!Directory.Exists(share))throw new ArgumentException("missing share root");return new(1,Name(n),Guid.NewGuid().ToString("N"),"arm64",root,profile,share==null?null:Path.GetFullPath(share),write,profile=="trusted",forwards);}
     static string Populate(string n,Instance meta,Action<string> fill){string final=Dir(n),s=Stage(final);try{fill(Path.Combine(s,"overlay.ext4"));Write(Path.Combine(s,"environment.json"),meta);Directory.Move(s,final);}catch{RemoveStage(s);throw;}return final;}
     static Instance Offline(Instance x,bool off){if(off&&x.Forwards.Length!=0)throw new ArgumentException("offline cannot publish ports");foreach(string f in x.Forwards){var s=f.StartsWith("udp:",StringComparison.Ordinal)?f[4..]:f;var m=Regex.Match(s,@"^([0-9.]+):([0-9]{1,5})=([0-9]{1,5})$");if(!m.Success||!System.Net.IPAddress.TryParse(m.Groups[1].Value,out var ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork||ip.ToString()!=m.Groups[1].Value||!ushort.TryParse(m.Groups[2].Value,out var h)||h==0||!ushort.TryParse(m.Groups[3].Value,out var g)||g==0)throw new ArgumentException("invalid IPv4 port mapping");}return off?x with{Network=false}:x;}
-    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0){
+    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0,uint defaultCpus=1){
         if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
         if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
-        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u)};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));return new{name=n,profile=meta.Profile,lightweight=meta.Lightweight,defaultRam=meta.DefaultRam,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest)};}
-    internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline,bool? lightweight=null,uint defaultRam=0){
+        if(defaultCpus is <1 or >8)throw new ArgumentException("CPUs must be 1..8");
+        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u),DefaultCpus=defaultCpus};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));return new{name=n,profile=meta.Profile,lightweight=meta.Lightweight,defaultRam=meta.DefaultRam,defaultCpus=meta.DefaultCpus,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest)};}
+    internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline,bool? lightweight=null,uint defaultRam=0,uint defaultCpus=0){
         if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
         if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
-        using var lease=Lock(n);var old=Get(n);var meta=Offline(New(n,old.RootSha,profile,share,write,forwards),offline) with{Id=old.Id,Architecture=old.Architecture,Lightweight=lightweight??old.Lightweight,DefaultRam=defaultRam!=0?defaultRam:old.DefaultRam};var f=Path.Combine(Dir(n),"environment.json");string tmp=f+"."+Guid.NewGuid().ToString("N")+".part";try{Write(tmp,meta);File.Move(tmp,f,true);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{name=n,replacedGrants=true,meta.Profile,meta.Lightweight,meta.DefaultRam,meta.Network};}
+        if(defaultCpus!=0&&defaultCpus is <1 or >8)throw new ArgumentException("CPUs must be 1..8");
+        using var lease=Lock(n);var old=Get(n);uint prevCpus=old.DefaultCpus is >=1 and <=8?old.DefaultCpus:1u;var meta=Offline(New(n,old.RootSha,profile,share,write,forwards),offline) with{Id=old.Id,Architecture=old.Architecture,Lightweight=lightweight??old.Lightweight,DefaultRam=defaultRam!=0?defaultRam:old.DefaultRam,DefaultCpus=defaultCpus!=0?defaultCpus:prevCpus};var f=Path.Combine(Dir(n),"environment.json");string tmp=f+"."+Guid.NewGuid().ToString("N")+".part";try{Write(tmp,meta);File.Move(tmp,f,true);}finally{if(File.Exists(tmp))File.Delete(tmp);}return new{name=n,replacedGrants=true,meta.Profile,meta.Lightweight,meta.DefaultRam,meta.DefaultCpus,meta.Network};}
     internal static object Fork(string source,string n){var x=Get(source);using var lease=Lock(source);var meta=New(n,x.RootSha,"restricted",null,false,[]) with{Architecture=x.Architecture,Lightweight=x.Lightweight,DefaultRam=x.DefaultRam};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(Path.Combine(Dir(source),"overlay.ext4"),d));return new{name=n,from=source,backend,grantsRebound=false};}
     internal static object OverlayStatus(string n){
         var x=Get(n);string dir=Dir(n);string upper=Path.Combine(dir,"overlay.ext4");
@@ -66,17 +69,19 @@ internal static class Workspace
         return new{environment=n,discarded=true,archived=Path.GetFileName(archived),backend};
     }
     internal static string GrantArgs(Instance x){var result=x.Network?" chrix.net=ipv4":"";if(x.Share!=null){string? volume=Path.GetPathRoot(x.Share);string slot=volume?.Length==3&&char.IsAsciiLetter(volume[0])?char.ToLowerInvariant(volume[0]).ToString():"host";result+=$" chrix.share={(x.ShareWrite?"rw":"ro")}:{slot}";}return result;}
-    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false){
+    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false,uint cpus=0){
         // Configure replaces grants under the same lease. Read once after acquiring it and keep it through shutdown.
         using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);var root=DistroImages.Resolve(x.RootSha,a);using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
         try{if(x.Architecture!=a.Architecture||x.Architecture=="amd64"&&root.Erofs&&!root.RangeBacked)throw new InvalidDataException("wrong runtime architecture");if(init!=null&&(x.Architecture!="amd64"||init is not ("chrix" or "systemd")))throw new ArgumentException("--init chrix|systemd requires native amd64 assets");
             string envDir=Dir(n);
             uint effectiveRam=ram!=0?ram:(x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u));
+            uint effectiveCpus=cpus!=0?cpus:(x.DefaultCpus is >=1 and <=8?x.DefaultCpus:1u);
             int RunSlot(BootSlotSelection sel){
                 uint slotRam=sel.RamOverride??effectiveRam;
+                uint slotCpus=sel.CpusOverride??effectiveCpus;
                 string boot=x.Architecture=="amd64"?"console=hvc0 rdinit=/init"+(init=="systemd"&&!x.Lightweight&&!safeMode?" chrix.init=systemd systemd.unit=multi-user.target systemd.getty_auto=no":""):root.Erofs?"console=hvc0 rdinit=/chrix-erofs-init":"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no";
                 string extra=(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+(!Console.IsInputRedirected?" chrix.tty=1":"")+(safeMode?" chrix.safe=1":"")+(discardUpper?" chrix.overlay=discard":"")+(string.IsNullOrEmpty(sel.CmdlineExtra)?"":" "+sel.CmdlineExtra)+GrantArgs(x);
-                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
+                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm,Cpus:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
             }
             var selected=SlotManager.PrepareBoot(envDir,Asset(a,a.Initrd),a.InitrdSha);
             int exitCode=RunSlot(selected);
@@ -146,6 +151,60 @@ internal static class Workspace
             while(left>0){int count=(int)Math.Min(left,buf.Length);src.ReadExactly(buf.AsSpan(0,count));dst.Write(buf,0,count);left-=count;}
             if(src.ReadByte()!=-1)throw new InvalidDataException("extra disk bytes");});
         return new{name=n,imported=true,hostGrants="none"};}
+    static string TemplatesRoot()=>Path.Combine(Home,".templates");
+    static string TemplateDir(string name)=>Path.Combine(TemplatesRoot(),Name(name));
+    static void CheckExt4Superblock(string diskPath){
+        using var f=File.OpenRead(diskPath);
+        if(f.Length<=1160||f.Length%512!=0)throw new InvalidDataException("invalid template disk length");
+        f.Position=1024;Span<byte> sb=stackalloc byte[136];f.ReadExactly(sb);
+        if(sb[56]!=0x53||sb[57]!=0xef||!sb.Slice(120,12).SequenceEqual("chrix-g1-rw\0"u8))throw new InvalidDataException("not a Chrix ext4 upper");
+    }
+    internal static object TemplateSave(string source,string templateName,string label=""){
+        using var lease=Lock(source);var x=Get(source);
+        string srcDisk=Path.Combine(Dir(source),"overlay.ext4");
+        CheckExt4Superblock(srcDisk);
+        string final=TemplateDir(templateName),stage=Stage(final);
+        long t0=System.Diagnostics.Stopwatch.GetTimestamp();
+        string backend,sha;long bytes;
+        try{
+            string dstDisk=Path.Combine(stage,"overlay.ext4");
+            backend=DiskCopy.Copy(srcDisk,dstDisk);
+            sha=Program.Hash(dstDisk);bytes=new FileInfo(dstDisk).Length;
+            uint defRam=x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u);
+            var rec=new TemplateRecord(1,Name(templateName),x.Architecture,x.RootSha,sha,bytes,x.Lightweight,defRam,string.IsNullOrWhiteSpace(label)?source:label,DateTime.UtcNow.ToString("O"));
+            Write(Path.Combine(stage,"template.json"),rec);
+            Directory.Move(stage,final);
+        }catch{RemoveStage(stage);throw;}
+        double ms=Math.Round((System.Diagnostics.Stopwatch.GetTimestamp()-t0)*1000.0/System.Diagnostics.Stopwatch.Frequency,2);
+        return new{template=Name(templateName),source,architecture=x.Architecture,backend,bytes,upperSha=sha,saveMs=ms};
+    }
+    internal static List<object> TemplateList(){
+        List<object> result=[];string root=TemplatesRoot();if(!Directory.Exists(root))return result;
+        foreach(string d in Directory.EnumerateDirectories(root)){
+            string n=Path.GetFileName(d);if(n.StartsWith('.'))continue;
+            try{var t=Read<TemplateRecord>(Path.Combine(d,"template.json"));if(t.Version==1&&t.Name==n)result.Add(t);}
+            catch(Exception e)when(e is IOException or ArgumentException or JsonException){}
+        }
+        return result;
+    }
+    internal static object TemplateFork(string templateName,string newEnv,string profile="restricted",string? cacheDir=null){
+        string dir=TemplateDir(templateName);if(!Directory.Exists(dir)||File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))throw new DirectoryNotFoundException("template not found: "+templateName);
+        var t=Read<TemplateRecord>(Path.Combine(dir,"template.json"));
+        if(t.Version!=1||t.Name!=Name(templateName)||t.Architecture is not ("arm64" or "amd64")||t.Bytes<=0||t.Bytes>MaxDiskBytes||t.Bytes%512!=0)throw new InvalidDataException("incompatible template");
+        string srcDisk=Path.Combine(dir,"overlay.ext4");
+        if(new FileInfo(srcDisk).Length!=t.Bytes)throw new InvalidDataException("template disk length mismatch");
+        string? roShare=cacheDir==null?null:Path.GetFullPath(cacheDir);
+        var meta=Offline(New(newEnv,t.RootSha,profile,roShare,false,[]),profile=="restricted") with{Architecture=t.Architecture,Lightweight=t.Lightweight,DefaultRam=t.DefaultRam};
+        long t0=System.Diagnostics.Stopwatch.GetTimestamp();
+        string backend="";
+        Populate(newEnv,meta,d=>backend=DiskCopy.Copy(srcDisk,d));
+        double ms=Math.Round((System.Diagnostics.Stopwatch.GetTimestamp()-t0)*1000.0/System.Diagnostics.Stopwatch.Frequency,2);
+        return new{name=Name(newEnv),fromTemplate=t.Name,architecture=t.Architecture,profile=meta.Profile,backend,bytes=t.Bytes,forkMs=ms,cacheShare=roShare!=null,grantsRebound=false};
+    }
+    internal static object TemplateDelete(string templateName){
+        string dir=TemplateDir(templateName);if(!Directory.Exists(dir)||File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))throw new DirectoryNotFoundException("template not found: "+templateName);
+        RemoveStage(dir);return new{template=Name(templateName),deleted=true};
+    }
 }
 
 // Bound both the number and the physical span of directory entries *before* feeding the
@@ -180,10 +239,69 @@ internal static class ColdZip
 }
 internal static class DiskCopy
 {
+    const uint FsctlDuplicateExtentsToFile=0x00098344;
+    const uint FsctlSetSparse=0x000900C4;
+    const uint FsctlQueryAllocatedRanges=0x000940CF;
     [StructLayout(LayoutKind.Sequential)]struct Extents{internal nint Source;internal long From,To,Bytes;}
+    [StructLayout(LayoutKind.Sequential)]struct FileRange{internal long Offset,Length;}
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref Extents data,int len,nint output,int outSize,out int got,nint overlapped);
-    internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);var result=Copy(s,d);d.Flush(true);return result;}
-    internal static string Copy(FileStream s,FileStream d){bool cloned=false;
-        if(OperatingSystem.IsWindows()&&s.Length>0&&s.Length%65536==0){d.SetLength(s.Length);cloned=true;for(long off=0;off<s.Length;){long n=Math.Min(1L<<30,s.Length-off);var info=new Extents{Source=s.SafeFileHandle.DangerousGetHandle(),From=off,To=off,Bytes=n};if(!DeviceIoControl(d.SafeFileHandle,0x00098344,ref info,Marshal.SizeOf<Extents>(),0,0,out _,0)){cloned=false;break;}off+=n;}}
-        if(!cloned){d.SetLength(0);d.Position=0;s.Position=0;s.CopyTo(d);}return cloned?"block-clone":"copy";}
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,nint input,int inSize,nint output,int outSize,out int got,nint overlapped);
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref FileRange query,int inSize,[Out] FileRange[] ranges,int outSize,out int got,nint overlapped);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]static extern bool GetDiskFreeSpaceW(string? root,out uint sectorsPerCluster,out uint bytesPerSector,out uint freeClusters,out uint totalClusters);
+    static long QueryClusterSize(string? path){
+        if(!OperatingSystem.IsWindows()||string.IsNullOrEmpty(path))return 65536;
+        string? root=Path.GetPathRoot(Path.GetFullPath(path));
+        if(!string.IsNullOrEmpty(root)&&GetDiskFreeSpaceW(root,out uint spc,out uint bps,out _,out _)){
+            long c=(long)spc*bps;if(c>=4096&&c<=65536&&(c&(c-1))==0)return c;
+        }
+        return 65536;
+    }
+    static void CopyRange(FileStream s,FileStream d,long start,long length,byte[] buf,bool skipZeros){
+        long off=start,end=start+length;s.Position=off;
+        while(off<end){
+            int want=(int)Math.Min(buf.Length,end-off);
+            int got=0;while(got<want){int r=s.Read(buf,got,want-got);if(r==0)break;got+=r;}
+            if(got==0)break;
+            if(!skipZeros||buf.AsSpan(0,got).ContainsAnyExcept((byte)0)){d.Position=off;d.Write(buf,0,got);}
+            off+=got;
+        }
+    }
+    internal static string Copy(string src,string dst){using var s=new FileStream(src,FileMode.Open,FileAccess.Read,FileShare.Read);using var d=new FileStream(dst,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None);var result=Copy(s,d,QueryClusterSize(dst));d.Flush(true);return result;}
+    internal static string Copy(FileStream s,FileStream d,long clusterSize=65536){
+        bool cloned=false;long len=s.Length;
+        bool srcSparse=OperatingSystem.IsWindows()&&File.GetAttributes(s.SafeFileHandle).HasFlag(FileAttributes.SparseFile);
+        if(OperatingSystem.IsWindows()&&len>0&&len%clusterSize==0){
+            if(srcSparse)DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
+            d.SetLength(len);cloned=true;
+            long chunk=(1L<<30)&~(clusterSize-1);
+            for(long off=0;off<len;){
+                long n=Math.Min(chunk,len-off);
+                var info=new Extents{Source=s.SafeFileHandle.DangerousGetHandle(),From=off,To=off,Bytes=n};
+                if(!DeviceIoControl(d.SafeFileHandle,FsctlDuplicateExtentsToFile,ref info,Marshal.SizeOf<Extents>(),0,0,out _,0)){cloned=false;break;}
+                off+=n;
+            }
+        }
+        if(!cloned){
+            d.SetLength(0);d.Position=0;s.Position=0;
+            bool sparse=OperatingSystem.IsWindows()&&len>=1024*1024&&DeviceIoControl(d.SafeFileHandle,FsctlSetSparse,0,0,0,0,out _,0);
+            if(sparse){
+                d.SetLength(len);byte[] buf=new byte[1<<20];
+                if(srcSparse){
+                    var ranges=new FileRange[256];long pos=0;bool usedRanges=true;
+                    while(pos<len){
+                        var q=new FileRange{Offset=pos,Length=len-pos};
+                        bool ok=DeviceIoControl(s.SafeFileHandle,FsctlQueryAllocatedRanges,ref q,Marshal.SizeOf<FileRange>(),ranges,ranges.Length*Marshal.SizeOf<FileRange>(),out int got,0);
+                        int err=ok?0:Marshal.GetLastWin32Error();
+                        if(!ok&&err!=234){usedRanges=false;break;} // 234 = ERROR_MORE_DATA
+                        int cnt=got/Marshal.SizeOf<FileRange>();
+                        if(cnt==0)break;
+                        for(int i=0;i<cnt;i++){CopyRange(s,d,ranges[i].Offset,ranges[i].Length,buf,true);pos=ranges[i].Offset+ranges[i].Length;}
+                        if(ok)break;
+                    }
+                    if(!usedRanges)CopyRange(s,d,0,len,buf,true);
+                }else CopyRange(s,d,0,len,buf,true);
+            }else s.CopyTo(d,1<<20);
+        }
+        return cloned?"block-clone":"copy";
+    }
 }

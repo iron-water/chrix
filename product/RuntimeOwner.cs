@@ -14,16 +14,17 @@ internal sealed class RuntimeOwner(Process child, Guid id,nuint jobHandle):IDisp
     internal SafeProcessHandle Guardian=>child.SafeHandle;
     internal nuint RemoteJob=>jobHandle;
     [DllImport("chrix-job",ExactSpelling=true)]static extern nuint chrix_join_owner(SafeProcessHandle guardian,nuint remoteJob);
-    [DllImport("chrix-job",CharSet=CharSet.Unicode,ExactSpelling=true)]static extern int chrix_runtime_owner(string runtime,string initrd,uint machine);
-    internal static int Serve(string[] a)=>a.Length==4&&Console.IsInputRedirected&&Console.IsOutputRedirected&&uint.TryParse(a[3],out uint m)
-        ?chrix_runtime_owner(a[1],a[2],m):2;
+    [DllImport("chrix-job",CharSet=CharSet.Unicode,ExactSpelling=true)]static extern int chrix_runtime_owner_ex(string runtime,string initrd,uint machine,string? kernelOverride);
+    internal static int Serve(string[] a)=>(a.Length is 4 or 5)&&Console.IsInputRedirected&&Console.IsOutputRedirected&&uint.TryParse(a[3],out uint m)
+        ?chrix_runtime_owner_ex(a[1],a[2],m,a.Length==5&&!string.IsNullOrEmpty(a[4])?a[4]:null):2;
     static string Read(Process p,int seconds)=>p.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds)).GetAwaiter().GetResult()??throw new IOException("runtime owner disconnected");
-    internal static RuntimeOwner Start(string runtime,string initrd,uint machine,string? instance){
+    internal static RuntimeOwner Start(string runtime,string initrd,uint machine,string? instance,string? kernelOverride=null){
         var exe=Environment.ProcessPath??throw new IOException("missing broker executable path");
         var si=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
             StandardInputEncoding=System.Text.Encoding.ASCII,StandardOutputEncoding=System.Text.Encoding.ASCII};
         if(Path.GetFileName(exe).Equals("dotnet.exe",StringComparison.OrdinalIgnoreCase))si.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory,"chrix.dll"));
         foreach(var arg in new[]{"--internal-runtime-owner",runtime,initrd,machine.ToString(CultureInfo.InvariantCulture)})si.ArgumentList.Add(arg);
+        if(!string.IsNullOrEmpty(kernelOverride))si.ArgumentList.Add(Path.GetFullPath(kernelOverride));
         var p=Process.Start(si)??throw new IOException("runtime owner did not start");
         try{
             nuint job=nuint.Parse(Read(p,30),CultureInfo.InvariantCulture),parent=chrix_join_owner(p.SafeHandle,job);

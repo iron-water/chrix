@@ -6,14 +6,14 @@ using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 using Chrix.Devices;
 namespace Chrix.Product;
-internal sealed record BootPlan(string Runtime,string Initrd,string Digest,string Cmdline,uint Ram,string Mode,string? Lower,string? LowerHash,string? Upper,string? Share,bool ShareWrite,bool Network,string[] Forwards,int Timeout,string Arch="arm64",bool Observe=false,string? InstanceId=null,string? RangeManifest=null,string? RangeUrl=null,string[]? AllowHostCmds=null,bool AllowShm=false);
+internal sealed record BootPlan(string Runtime,string Initrd,string Digest,string Cmdline,uint Ram,string Mode,string? Lower,string? LowerHash,string? Upper,string? Share,bool ShareWrite,bool Network,string[] Forwards,int Timeout,string Arch="arm64",bool Observe=false,string? InstanceId=null,string? RangeManifest=null,string? RangeUrl=null,string[]? AllowHostCmds=null,bool AllowShm=false,uint Cpus=1,string? KernelPath=null,string? KernelSha256=null);
 internal static class Broker
 {
     [DllImport("chrix-job",CharSet=CharSet.Unicode,ExactSpelling=true)]static extern nint chrix_launch_owned(in Guid session,SafeProcessHandle guardian,nuint ownerJob,string arguments,uint ram,uint machine,nint input,nint output,nint requests,nint responses);
     [DllImport("chrix-job",ExactSpelling=true)]static extern uint chrix_wait(nint session,uint milliseconds,out uint code);
     [DllImport("chrix-job",ExactSpelling=true)]static extern void chrix_close(nint session);
     internal static int Run(BootPlan p,Stream input,Stream output,Control? control=null,CancellationToken cancel=default){
-        if(p.Mode is not ("interp" or "jit")||p.Ram is <48 or >1536||p.Timeout is <1 or >86400||p.Cmdline.Length>450||p.Cmdline.Any(c=>c<' '||c>'~'||c=='"'||c=='\\')||p.Digest.Length!=64)throw new ArgumentException("invalid launch parameters");
+        if(p.Mode is not ("interp" or "jit")||p.Ram is <48 or >1536||p.Cpus is <1 or >8||p.Timeout is <1 or >86400||p.Cmdline.Length>450||p.Cmdline.Any(c=>c<' '||c>'~'||c=='"'||c=='\\')||p.Digest.Length!=64)throw new ArgumentException("invalid launch parameters");
         if(!OperatingSystem.IsWindows()||RuntimeInformation.ProcessArchitecture!=Architecture.X64)throw new PlatformNotSupportedException("requires Windows x64");
         using var admission=Admission.Take(p.Ram);
         using var init=File.OpenRead(p.Initrd);if(!Convert.ToHexString(SHA256.HashData(init)).Equals(p.Digest,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("initramfs digest mismatch");
@@ -32,13 +32,14 @@ internal static class Broker
         if(p.Upper!=null&&(Path.GetFileName(p.Upper)!="overlay.ext4"||File.GetAttributes(p.Upper).HasFlag(FileAttributes.ReparsePoint)))throw new InvalidDataException("not an owned upper disk");
         using var rw=p.Upper==null?null:new FileStream(p.Upper,FileMode.Open,FileAccess.ReadWrite,FileShare.None);if(rw!=null){Span<byte> sb=stackalloc byte[136];rw.Position=1024;rw.ReadExactly(sb);if(rw.Length%512!=0||sb[56]!=0x53||sb[57]!=0xef||!sb.Slice(120,12).SequenceEqual("chrix-g1-rw\0"u8))throw new InvalidDataException("not a Chrix ext4 upper");}
         uint machine=p.Arch switch{"arm64"=>183u,"amd64"=>62u,_=>throw new ArgumentException("unsupported guest ISA / CPU mode")};
-        using var owner=RuntimeOwner.Start(p.Runtime,p.Initrd,machine,p.InstanceId);
+        if(p.KernelPath!=null){if(p.KernelSha256==null||p.KernelSha256.Length!=64||!Program.Hash(p.KernelPath).Equals(p.KernelSha256,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("staged kernel digest mismatch");}
+        using var owner=RuntimeOwner.Start(p.Runtime,p.Initrd,machine,p.InstanceId,p.KernelPath);
         using var share=p.Share==null?null:new NinePShare(p.Share,p.ShareWrite);using var net=p.Network?new NetworkBackend(Path.Combine(p.Runtime,"chrix-net.exe"),p.Forwards):null;
         using var hostCmd=p.AllowHostCmds!=null?new HostCommandBroker():null;
         if(hostCmd!=null)foreach(var spec in p.AllowHostCmds!)hostCmd.RegisterSpec(spec);
         using var shm=p.AllowShm?new ShmStore():null;
         using var cin=new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable);using var cout=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);using var req=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable);using var rsp=new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable);
-        Guid epoch=Guid.NewGuid();var session=new ResourceSession(roBlock,rw==null?null:new FileBlock(rw,false),share,epoch,control!=null?control.Service:b=>b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8)?b:"DENY"u8.ToArray(),net,hostCmd!=null?hostCmd.DispatchGuest:null,shm!=null?b=>shm.Handle(b,fromGuest:true):null);
+        Guid epoch=Guid.NewGuid();var session=new ResourceSession(roBlock,rw==null?null:new FileBlock(rw,false),share,epoch,control!=null?control.Service:b=>b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8)?b:"DENY"u8.ToArray(),net,hostCmd!=null?hostCmd.DispatchGuest:null,shm!=null?b=>shm.Handle(b,fromGuest:true):null,p.Cpus);
         if(hostCmd!=null)session.OnRevokeHostCmd=hostCmd.RevokeAll;
         if(shm!=null)session.OnRevokeShm=shm.Revoke;
         if(control!=null){control.Revoke=session.Revoke;control.Resize=session.Resize;control.HostCmd=hostCmd;control.Shm=shm;}
