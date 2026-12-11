@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """End-to-end verification of driverless Windows Explorer access via Cloud Files API (cldapi.dll) against a live Chrix Linux VM."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -54,9 +56,22 @@ def main() -> int:
     local_app = Path(os.environ["LOCALAPPDATA"])
     probe_root = local_app / "Chrix" / f"probe-live-{run_id}"
     chrix_home = probe_root / "home"
-    sync_root = probe_root / "sync"
+    backing_dir = probe_root / "backing"
+    junc_dir = probe_root / "junc"
     probe_root.mkdir(parents=True, exist_ok=True)
     chrix_home.mkdir(parents=True, exist_ok=True)
+    backing_dir.mkdir(parents=True, exist_ok=True)
+
+    # Place sync root behind an NTFS Directory Junction so cfbridge canonicalization
+    # (GetFinalPathNameByHandleW + VolumeSerialNumber) is exercised under non-admin Windows.
+    mkj = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junc_dir), str(backing_dir)],
+        capture_output=True, text=True, timeout=15,
+    )
+    if mkj.returncode != 0:
+        raise RuntimeError(f"mklink /J failed: {mkj.stdout} {mkj.stderr}")
+    (backing_dir / "sync").mkdir(parents=True, exist_ok=True)
+    sync_root = junc_dir / "sync"
 
     env = dict(os.environ)
     env["CHRIX_HOME"] = str(chrix_home)
@@ -89,10 +104,12 @@ def main() -> int:
         print(f"[vm] ready in {boot_s:.2f}s (arch={args.arch}, mode={args.mode})")
 
         setup_cmd = (
-            "mkdir -p /root/workspace/nested && "
+            "mkdir -p /root/workspace/nested /root/workspace/busy_mnt && "
             "printf 'hello-from-linux-guest\\n' > /root/workspace/readme.txt && "
             "printf 'nested-content-42\\n' > /root/workspace/nested/note.txt && "
-            "ln -s /etc/passwd /root/workspace/evil_link"
+            "ln -s /etc/passwd /root/workspace/evil_link && "
+            "python3 -c \"open('/root/workspace/guest-big.bin','wb').write(b'G'*65536)\" && "
+            "mount -t tmpfs tmpfs /root/workspace/busy_mnt"
         )
         r = run_cli(chrix_exe, env, "exec", env_name, setup_cmd)
         if r.returncode != 0:
@@ -139,11 +156,13 @@ def main() -> int:
         if sh_res.returncode != 0:
             raise RuntimeError(f"Shell.Application check failed: {sh_res.stderr}")
         items = sh_res.stdout.strip()
-        print(f"[explorer-com] items in sync root: {items!r}")
-        assert items == "nested,readme.txt", f"Expected 'nested,readme.txt' (symlink hidden), got {items!r}"
+        print(f"[explorer-com] items in junction sync root: {items!r}")
+        assert items == "busy_mnt,guest-big.bin,nested,readme.txt", (
+            f"Expected 'busy_mnt,guest-big.bin,nested,readme.txt' (symlink hidden), got {items!r}"
+        )
         assert not (sync_root / "evil_link").exists(), "Symlink should never be exposed into Explorer!"
 
-        # 2. Verify lazy hydration from external Windows child process (nested file & root file)
+        # 2. Verify lazy hydration (small nested file + >40 KiB streaming read)
         nested_win = sync_root / "nested" / "note.txt"
         cmd_read = subprocess.run(
             ["powershell", "-NoProfile", "-Command", f"[IO.File]::ReadAllText('{nested_win}')"],
@@ -152,16 +171,19 @@ def main() -> int:
         assert cmd_read.returncode == 0 and cmd_read.stdout.strip() == "nested-content-42", f"Unexpected nested read: {cmd_read.stdout!r} {cmd_read.stderr!r}"
         print("[win32-read] nested/note.txt hydrated cleanly:", repr(cmd_read.stdout.strip()))
 
-        # 3. Verify edit on Windows writes back into the live Linux guest automatically
+        guest_big_win = sync_root / "guest-big.bin"
+        big_read = guest_big_win.read_bytes()
+        assert big_read == b"G" * 65536, f"Expected 65536 'G' bytes from streaming read, got len={len(big_read)}"
+        print(f"[win32-read] guest-big.bin hydrated cleanly via Named Pipe stream ({len(big_read)} bytes)")
+
+        # 3. Verify edit, create (inline <=20 KiB), and >20 KiB streaming write back to live Linux guest
         readme_win = sync_root / "readme.txt"
-        edited_text = "edited-inside-windows-explorer-syncroot\nline2\n"
         cmd_edit = subprocess.run(
             ["powershell", "-NoProfile", "-Command", f"[IO.File]::WriteAllText('{readme_win}', \"edited-inside-windows-explorer-syncroot`nline2`n\")"],
             capture_output=True, text=True, timeout=20,
         )
         assert cmd_edit.returncode == 0, f"Win32 write failed: {cmd_edit.stderr}"
 
-        # Also create a brand-new file from Windows side!
         created_win = sync_root / "from-windows.txt"
         cmd_create = subprocess.run(
             ["powershell", "-NoProfile", "-Command", f"[IO.File]::WriteAllText('{created_win}', 'created-on-windows-host')"],
@@ -169,18 +191,55 @@ def main() -> int:
         )
         assert cmd_create.returncode == 0, f"Win32 create failed: {cmd_create.stderr}"
 
-        # Poll Linux guest until synced (usually ~100-500 ms)
+        big_win_payload = b"CHRIX-STREAM-WRITE-" * 3200  # 60,800 bytes (>20 KiB inline limit)
+        big_win_sha = hashlib.sha256(big_win_payload).hexdigest()
+        big_win_file = sync_root / "win-big.bin"
+        big_win_file.write_bytes(big_win_payload)
+
         synced = False
         for _ in range(40):
-            chk = run_cli(chrix_exe, env, "exec", env_name, "cat /root/workspace/readme.txt && echo '---' && cat /root/workspace/from-windows.txt")
-            if chk.returncode == 0 and "edited-inside-windows-explorer-syncroot" in chk.stdout and "created-on-windows-host" in chk.stdout:
+            chk = run_cli(
+                chrix_exe, env, "exec", env_name,
+                "cat /root/workspace/readme.txt && echo '---' && cat /root/workspace/from-windows.txt && echo '---' && sha256sum /root/workspace/win-big.bin",
+            )
+            if (
+                chk.returncode == 0
+                and "edited-inside-windows-explorer-syncroot" in chk.stdout
+                and "created-on-windows-host" in chk.stdout
+                and big_win_sha in chk.stdout
+            ):
                 synced = True
                 break
             time.sleep(0.25)
-        assert synced, "Linux guest did not observe Windows edit/create in time!"
-        print("[guest-verify] Linux guest observed Windows edit + new file cleanly!")
+        assert synced, "Linux guest did not observe Windows edit/create/streaming write in time!"
+        print(f"[guest-verify] Linux guest observed Windows edit + create + streaming write ({len(big_win_payload)} B, sha256={big_win_sha[:12]}...)")
 
-        # 4. Verify delete from Windows propagates cleanly to Linux guest
+        # 4. Verify positive Rename + Delete from Windows propagate cleanly to Linux guest
+        rename_src = sync_root / "rename-src.txt"
+        rename_src.write_text("move-me-across-dirs", encoding="utf-8")
+        src_synced = False
+        for _ in range(30):
+            chk = run_cli(chrix_exe, env, "exec", env_name, "test -f /root/workspace/rename-src.txt && echo OK")
+            if chk.returncode == 0 and "OK" in chk.stdout:
+                src_synced = True
+                break
+            time.sleep(0.2)
+        assert src_synced, "rename-src.txt did not sync to Linux guest!"
+
+        mv_cmd = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"Move-Item '{rename_src}' '{sync_root / 'nested' / 'rename-dst.txt'}'"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert mv_cmd.returncode == 0, f"Positive rename failed: {mv_cmd.stderr}"
+        mv_ok = False
+        for _ in range(30):
+            chk = run_cli(chrix_exe, env, "exec", env_name, "test ! -e /root/workspace/rename-src.txt && cat /root/workspace/nested/rename-dst.txt")
+            if chk.returncode == 0 and "move-me-across-dirs" in chk.stdout:
+                mv_ok = True
+                break
+            time.sleep(0.2)
+        assert mv_ok, "Linux guest did not observe renamed file!"
+
         del_cmd = subprocess.run(["powershell", "-NoProfile", "-Command", f"Remove-Item '{created_win}'"], capture_output=True, text=True, timeout=15)
         assert del_cmd.returncode == 0
         deleted_ok = False
@@ -191,7 +250,54 @@ def main() -> int:
                 break
             time.sleep(0.2)
         assert deleted_ok, "Linux guest still saw deleted file!"
-        print("[guest-verify] Delete propagation from Windows -> Linux verified!")
+        print("[guest-verify] Positive Rename + Delete propagation from Windows -> Linux verified!")
+
+        # 5. Negative veto test (Fix #2): busy_mnt is an active tmpfs mountpoint -> guest returns EBUSY (409).
+        # Cloud Files ACK must veto Win32 rename & delete so Windows and Linux remain consistent (zero split-brain).
+        busy_win = sync_root / "busy_mnt"
+        assert busy_win.is_dir(), "busy_mnt placeholder missing in sync root!"
+
+        neg_mv = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"Move-Item '{busy_win}' '{sync_root / 'busy_moved'}'"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert neg_mv.returncode != 0, "Expected Win32 Move-Item on busy guest mountpoint to be VETOED!"
+        assert busy_win.exists() and not (sync_root / "busy_moved").exists(), "Split-brain after vetoed rename on Windows side!"
+
+        neg_del = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"Remove-Item '{busy_win}'"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert neg_del.returncode != 0, "Expected Win32 Remove-Item on busy guest mountpoint to be VETOED!"
+        assert busy_win.exists(), "Split-brain: busy_mnt disappeared on Windows after guest delete failed!"
+
+        chk_busy = run_cli(chrix_exe, env, "exec", env_name, "test -d /root/workspace/busy_mnt && echo STILL_THERE")
+        assert chk_busy.returncode == 0 and "STILL_THERE" in chk_busy.stdout, "Linux guest lost busy_mnt!"
+        print("[veto-verify] Negative Rename + Delete veto prevented split-brain on both Windows and Linux!")
+
+        # 6. Shut down bridge cleanly and assert persistent channel stats (Fix #1)
+        if bridge_proc.stdin:
+            bridge_proc.stdin.write("quit\n")
+            bridge_proc.stdin.flush()
+        bridge_proc.wait(timeout=15)
+        bridge_log = bridge_proc.stdout.read() if bridge_proc.stdout else ""
+        bridge_proc = None
+        print("--- bridge log ---")
+        print(bridge_log)
+
+        m = re.search(
+            r"STATS processSpawns=(\d+) httpCalls=(\d+) streamReads=(\d+) streamWrites=(\d+) writeOps=(\d+) dupSkipped=(\d+)",
+            bridge_log,
+        )
+        assert m is not None, f"Missing STATS line in bridge output!"
+        spawns, http_calls, s_reads, s_writes, w_ops, dup_skip = (int(x) for x in m.groups())
+        print(f"[stats] processSpawns={spawns} httpCalls={http_calls} streamReads={s_reads} streamWrites={s_writes} writeOps={w_ops} dupSkipped={dup_skip}")
+        assert spawns == 0, f"Expected zero child process spawns, got {spawns}"
+        assert http_calls > 0, f"Expected persistent HTTP calls > 0, got {http_calls}"
+        assert s_reads >= 1, f"Expected streamReads >= 1 for >40 KiB read, got {s_reads}"
+        assert s_writes >= 1, f"Expected streamWrites >= 1 for >20 KiB write, got {s_writes}"
+        assert 4 <= w_ops <= 6, f"Expected deduplicated writeOps around 4 (readme, from-windows, win-big, rename-src), got {w_ops}"
+        assert "STOPPED" in bridge_log
         rc_exit = 0
     finally:
         if bridge_proc is not None:
@@ -207,6 +313,10 @@ def main() -> int:
                 print(bridge_proc.stdout.read())
         if vm_proc is not None:
             try:
+                run_cli(chrix_exe, env, "exec", env_name, "umount /root/workspace/busy_mnt || true", timeout=10)
+            except Exception:
+                pass
+            try:
                 run_cli(chrix_exe, env, "stop", env_name, timeout=20)
             except Exception:
                 pass
@@ -214,6 +324,8 @@ def main() -> int:
                 vm_proc.wait(timeout=15)
             except Exception:
                 vm_proc.kill()
+        if junc_dir.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(junc_dir)], capture_output=True)
         shutil.rmtree(probe_root, ignore_errors=True)
     return rc_exit
 

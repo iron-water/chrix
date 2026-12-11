@@ -2,6 +2,8 @@
 
 Standalone non-intrusive prototypes under `probes/explorer-vscode/` verifying Windows 11 desktop integration against a live Chrix Linux VM without kernel drivers, administrator privileges, or modifications to `native/` or `product/`.
 
+> **Productisation (2026-12-10)**: these are evidence-only prototypes now; the shipped path lives in the product tree — Cloud Files backend in `native/cloudfiles/cfbridge.cpp` + `product/CloudFiles.cs`, SSH export/key/`ProxyCommand` in `product/SshTools.cs`, tool disk + `vscode-server` pre-seeding in `product/Storage.cs` / `product/VsCodePrep.cs`, with commands `chrix mount|unmount|workspace|open`, `chrix ssh key|enable|config|proxy`, `chrix storage grow`, `chrix vscode prep`, and the live acceptance script `tests/desktop-live/run.py`. Details: `docs/evidence/2026-12-10-w24-desktop-delivery.md`.
+
 ## Contents
 
 - [cf_probe.cpp](cf_probe.cpp): Minimal non-elevated Win32 `cldapi.dll` probe validating `CfGetPlatformInfo`, `CfRegisterSyncRoot`, `CfConnectSyncRoot`, `FETCH_PLACEHOLDERS`, `FETCH_DATA`, local write/read, and clean teardown.

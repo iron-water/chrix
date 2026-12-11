@@ -14,7 +14,7 @@
 
 static constexpr DWORD kStatusSuccess = 0x00000000u;
 static constexpr DWORD kStatusUnsuccessful = 0xC0000001u;
-static constexpr size_t kCfTransferAlign = 4096;
+static constexpr DWORD kStatusAccessDenied = 0xC0000022u;
 
 struct DirEntryItem {
     std::wstring name;
@@ -32,50 +32,103 @@ struct DataFetchCtx {
     CF_CONNECTION_KEY conn;
     CF_TRANSFER_KEY transferKey;
     LONGLONG fileSize;
-    LONGLONG cursor;
     bool failed;
 };
 
 typedef int (__stdcall *FetchDirFn)(const wchar_t* relPath, void* dirCtx);
 typedef int (__stdcall *FetchDataFn)(const wchar_t* relPath, LONGLONG offset, LONGLONG length, void* dataCtx);
 typedef void (__stdcall *NotifyPathFn)(const wchar_t* relPath, int flags);
-typedef void (__stdcall *NotifyRenameFn)(const wchar_t* oldRelPath, const wchar_t* newRelPath, int flags);
+typedef int (__stdcall *AckPathFn)(const wchar_t* relPath, int flags);
+typedef int (__stdcall *AckRenameFn)(const wchar_t* oldRelPath, const wchar_t* newRelPath, int flags);
 
 struct BridgeState {
     std::wstring syncRoot;
+    std::wstring canonicalRootVolRel; // Forward-slash normalized volume-relative root without leading/trailing slash.
+    DWORD volumeSerial = 0;
     CF_CONNECTION_KEY conn = {};
     FetchDirFn onFetchDir = nullptr;
     FetchDataFn onFetchData = nullptr;
     NotifyPathFn onClose = nullptr;
-    NotifyPathFn onDelete = nullptr;
-    NotifyRenameFn onRename = nullptr;
+    AckPathFn onDelete = nullptr;
+    AckRenameFn onRename = nullptr;
 };
 
-static std::wstring NormalizeRelPath(const CF_CALLBACK_INFO* info, const BridgeState* st) {
-    if (!info->NormalizedPath) return L"";
-    std::wstring full(info->NormalizedPath);
-    std::wstring rootNoDrive = st->syncRoot;
-    if (rootNoDrive.size() >= 2 && rootNoDrive[1] == L':') {
-        rootNoDrive = rootNoDrive.substr(2);
+static std::wstring CanonForwardVolRel(std::wstring s) {
+    if (s.rfind(L"\\\\?\\", 0) == 0) s.erase(0, 4);
+    if (s.size() >= 2 && s[1] == L':' && ((s[0] >= L'A' && s[0] <= L'Z') || (s[0] >= L'a' && s[0] <= L'z'))) {
+        s.erase(0, 2);
     }
-    auto trimSlash = [](std::wstring& s) {
-        while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
-    };
-    trimSlash(full);
-    trimSlash(rootNoDrive);
-
-    std::wstring rel;
-    if (full.size() >= rootNoDrive.size() &&
-        _wcsnicmp(full.c_str(), rootNoDrive.c_str(), rootNoDrive.size()) == 0) {
-        rel = full.substr(rootNoDrive.size());
-    } else {
-        rel = full;
-    }
-    for (auto& ch : rel) {
+    for (auto& ch : s) {
         if (ch == L'\\') ch = L'/';
     }
-    while (!rel.empty() && rel.front() == L'/') rel.erase(rel.begin());
-    return rel;
+    while (!s.empty() && s.front() == L'/') s.erase(s.begin());
+    while (!s.empty() && s.back() == L'/') s.pop_back();
+    return s;
+}
+
+static bool ResolveSyncRootCanonical(const std::wstring& rootPath, std::wstring& outVolRel, DWORD& outVolSerial) {
+    HANDLE h = CreateFileW(
+        rootPath.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    BY_HANDLE_FILE_INFORMATION bhfi = {};
+    BOOL infoOk = GetFileInformationByHandle(h, &bhfi);
+    DWORD needed = GetFinalPathNameByHandleW(h, nullptr, 0, VOLUME_NAME_NONE);
+    if (needed == 0) {
+        CloseHandle(h);
+        return false;
+    }
+    std::wstring finalBuf(needed, L'\0');
+    DWORD got = GetFinalPathNameByHandleW(h, finalBuf.data(), needed, VOLUME_NAME_NONE);
+    CloseHandle(h);
+    if (got == 0 || got >= needed) return false;
+    finalBuf.resize(got);
+
+    outVolRel = CanonForwardVolRel(std::move(finalBuf));
+    outVolSerial = infoOk ? bhfi.dwVolumeSerialNumber : 0;
+    return !outVolRel.empty();
+}
+
+static bool HasDotSegments(const std::wstring& rel) {
+    size_t pos = 0;
+    while (pos <= rel.size()) {
+        size_t next = rel.find(L'/', pos);
+        size_t len = (next == std::wstring::npos) ? (rel.size() - pos) : (next - pos);
+        std::wstring seg = rel.substr(pos, len);
+        if (seg == L"." || seg == L"..") return true;
+        if (next == std::wstring::npos) break;
+        pos = next + 1;
+    }
+    return false;
+}
+
+static bool TryNormalizeCallbackPath(const CF_CALLBACK_INFO* info, const BridgeState* st, const wchar_t* rawPath, std::wstring& outRel) {
+    outRel.clear();
+    if (!info || !st || !rawPath || !rawPath[0]) return false;
+    if (st->volumeSerial != 0 && info->VolumeSerialNumber != 0 && info->VolumeSerialNumber != st->volumeSerial) {
+        return false;
+    }
+    std::wstring norm = CanonForwardVolRel(rawPath);
+    const std::wstring& root = st->canonicalRootVolRel;
+    if (root.empty()) return false;
+
+    if (norm.size() == root.size()) {
+        if (_wcsicmp(norm.c_str(), root.c_str()) != 0) return false;
+        outRel.clear();
+        return true;
+    }
+    if (norm.size() < root.size() + 1) return false;
+    if (_wcsnicmp(norm.c_str(), root.c_str(), root.size()) != 0) return false;
+    if (norm[root.size()] != L'/') return false;
+
+    outRel = norm.substr(root.size() + 1);
+    return !HasDotSegments(outRel);
 }
 
 static void FillBasicMeta(CF_FS_METADATA& meta, bool isDir, LONGLONG size, LONGLONG mtimeFileTime) {
@@ -100,10 +153,11 @@ static void FillBasicMeta(CF_FS_METADATA& meta, bool isDir, LONGLONG size, LONGL
 static void CALLBACK CfCbFetchPlaceholders(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
     (void)params;
     auto* st = static_cast<BridgeState*>(info->CallbackContext);
-    std::wstring rel = NormalizeRelPath(info, st);
+    std::wstring rel;
+    bool pathOk = TryNormalizeCallbackPath(info, st, info->NormalizedPath, rel);
 
     DirFetchCtx ctx;
-    int rc = st->onFetchDir ? st->onFetchDir(rel.c_str(), &ctx) : -1;
+    int rc = (pathOk && st->onFetchDir) ? st->onFetchDir(rel.c_str(), &ctx) : -1;
 
     std::vector<CF_PLACEHOLDER_CREATE_INFO> items(ctx.entries.size());
     for (size_t i = 0; i < ctx.entries.size(); ++i) {
@@ -142,16 +196,16 @@ static void CALLBACK CfCbFetchPlaceholders(const CF_CALLBACK_INFO* info, const C
 
 static void CALLBACK CfCbFetchData(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
     auto* st = static_cast<BridgeState*>(info->CallbackContext);
-    std::wstring rel = NormalizeRelPath(info, st);
+    std::wstring rel;
+    bool pathOk = TryNormalizeCallbackPath(info, st, info->NormalizedPath, rel);
 
     DataFetchCtx ctx = {};
     ctx.conn = info->ConnectionKey;
     ctx.transferKey = info->TransferKey;
     ctx.fileSize = info->FileSize.QuadPart;
-    ctx.cursor = params->FetchData.RequiredFileOffset.QuadPart;
     ctx.failed = false;
 
-    int rc = st->onFetchData
+    int rc = (pathOk && st->onFetchData)
         ? st->onFetchData(rel.c_str(), params->FetchData.RequiredFileOffset.QuadPart, params->FetchData.RequiredLength.QuadPart, &ctx)
         : -1;
 
@@ -176,16 +230,19 @@ static void CALLBACK CfCbCloseCompletion(const CF_CALLBACK_INFO* info, const CF_
     auto* st = static_cast<BridgeState*>(info->CallbackContext);
     if (!st->onClose) return;
     if ((params->CloseCompletion.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) != 0) return;
-    std::wstring rel = NormalizeRelPath(info, st);
+    std::wstring rel;
+    if (!TryNormalizeCallbackPath(info, st, info->NormalizedPath, rel) || rel.empty()) return;
     st->onClose(rel.c_str(), (int)params->CloseCompletion.Flags);
 }
 
 static void CALLBACK CfCbDeleteNotify(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
     auto* st = static_cast<BridgeState*>(info->CallbackContext);
-    if (st->onDelete) {
-        std::wstring rel = NormalizeRelPath(info, st);
-        st->onDelete(rel.c_str(), (int)params->Delete.Flags);
+    std::wstring rel;
+    int rc = -1;
+    if (TryNormalizeCallbackPath(info, st, info->NormalizedPath, rel) && !rel.empty()) {
+        rc = st->onDelete ? st->onDelete(rel.c_str(), (int)params->Delete.Flags) : 0;
     }
+
     CF_OPERATION_INFO op = {};
     op.StructSize = sizeof(op);
     op.Type = CF_OPERATION_TYPE_ACK_DELETE;
@@ -193,25 +250,31 @@ static void CALLBACK CfCbDeleteNotify(const CF_CALLBACK_INFO* info, const CF_CAL
     op.TransferKey = info->TransferKey;
     CF_OPERATION_PARAMETERS p = {};
     p.ParamSize = CF_SIZE_OF_OP_PARAM(AckDelete);
-    p.AckDelete.CompletionStatus = (NTSTATUS)kStatusSuccess;
+    p.AckDelete.CompletionStatus = (NTSTATUS)(rc == 0 ? kStatusSuccess : kStatusAccessDenied);
     CfExecute(&op, &p);
 }
 
 static void CALLBACK CfCbRenameNotify(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
     auto* st = static_cast<BridgeState*>(info->CallbackContext);
-    if (st->onRename && params->Rename.TargetPath) {
-        std::wstring oldRel = NormalizeRelPath(info, st);
-        std::wstring target(params->Rename.TargetPath);
-        std::wstring rootNoDrive = st->syncRoot;
-        if (rootNoDrive.size() >= 2 && rootNoDrive[1] == L':') rootNoDrive = rootNoDrive.substr(2);
-        std::wstring newRel = target;
-        if (target.size() >= rootNoDrive.size() && _wcsnicmp(target.c_str(), rootNoDrive.c_str(), rootNoDrive.size()) == 0) {
-            newRel = target.substr(rootNoDrive.size());
+    const bool srcIn = (params->Rename.Flags & CF_CALLBACK_RENAME_FLAG_SOURCE_IN_SCOPE) != 0;
+    const bool dstIn = (params->Rename.Flags & CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE) != 0;
+
+    int rc = -1;
+    std::wstring oldRel;
+    std::wstring newRel;
+    if (!srcIn) {
+        rc = 0; // Moving into sync root: allow NTFS rename; watcher syncs new file to guest.
+    } else if (TryNormalizeCallbackPath(info, st, info->NormalizedPath, oldRel) && !oldRel.empty()) {
+        if (dstIn) {
+            if (TryNormalizeCallbackPath(info, st, params->Rename.TargetPath, newRel) && !newRel.empty()) {
+                rc = st->onRename ? st->onRename(oldRel.c_str(), newRel.c_str(), (int)params->Rename.Flags) : 0;
+            }
+        } else {
+            // Moving out of sync root: remove from guest only if guest deletion succeeds.
+            rc = st->onDelete ? st->onDelete(oldRel.c_str(), (int)params->Rename.Flags) : 0;
         }
-        for (auto& ch : newRel) if (ch == L'\\') ch = L'/';
-        while (!newRel.empty() && newRel.front() == L'/') newRel.erase(newRel.begin());
-        st->onRename(oldRel.c_str(), newRel.c_str(), (int)params->Rename.Flags);
     }
+
     CF_OPERATION_INFO op = {};
     op.StructSize = sizeof(op);
     op.Type = CF_OPERATION_TYPE_ACK_RENAME;
@@ -219,7 +282,7 @@ static void CALLBACK CfCbRenameNotify(const CF_CALLBACK_INFO* info, const CF_CAL
     op.TransferKey = info->TransferKey;
     CF_OPERATION_PARAMETERS p = {};
     p.ParamSize = CF_SIZE_OF_OP_PARAM(AckRename);
-    p.AckRename.CompletionStatus = (NTSTATUS)kStatusSuccess;
+    p.AckRename.CompletionStatus = (NTSTATUS)(rc == 0 ? kStatusSuccess : kStatusAccessDenied);
     CfExecute(&op, &p);
 }
 
@@ -264,14 +327,18 @@ __declspec(dllexport) int __stdcall chrix_cf_connect(
     FetchDirFn onFetchDir,
     FetchDataFn onFetchData,
     NotifyPathFn onClose,
-    NotifyPathFn onDelete,
-    NotifyRenameFn onRename,
+    AckPathFn onDelete,
+    AckRenameFn onRename,
     void** outHandle
 ) {
     if (!rootPath || !outHandle) return E_INVALIDARG;
     *outHandle = nullptr;
     auto* st = new BridgeState();
     st->syncRoot = rootPath;
+    if (!ResolveSyncRootCanonical(st->syncRoot, st->canonicalRootVolRel, st->volumeSerial)) {
+        delete st;
+        return (int)HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_BAD_PATHNAME);
+    }
     st->onFetchDir = onFetchDir;
     st->onFetchData = onFetchData;
     st->onClose = onClose;
@@ -332,7 +399,6 @@ __declspec(dllexport) int __stdcall chrix_cf_add_dir_entry(
 __declspec(dllexport) int __stdcall chrix_cf_transfer_data(void* dataCtx, const void* buffer, LONGLONG offset, LONGLONG length) {
     if (!dataCtx) return E_INVALIDARG;
     auto* ctx = static_cast<DataFetchCtx*>(dataCtx);
-    (void)kCfTransferAlign;
 
     CF_OPERATION_INFO op = {};
     op.StructSize = sizeof(op);
