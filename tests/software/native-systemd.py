@@ -7,6 +7,13 @@ ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'tests/stora
 SERVICES=('multi-user.target','systemd-journald.service','dbus.service','systemd-udevd.service',
           'systemd-resolved.service','systemd-logind.service','chrony.service','e2scrub_reap.service',
           'systemd-tmpfiles-clean.service','snapd.service','chrix-agent.service','chrix-services.service')
+# Cloud-VM-only units the guest bootstrap masks: no LVM ext4 to scrub, no CONFIG_COREDUMP, no snap seeding.
+# Kept identical to the masked[] table in native/x64/ubuntu-boot.c so drift is a failure, not a new baseline.
+MASKED=('e2scrub_reap.service','e2scrub_all.timer','e2scrub_all.service','apport.service','apport-autoreport.path',
+        'apport-autoreport.service','apport-autoreport.timer','snapd.service','snapd.socket','snapd.seeded.service',
+        'snapd.apparmor.service','snapd.autoimport.service','snapd.core-fixup.service',
+        'snapd.recovery-chooser-trigger.service','snapd.snap-repair.service','snapd.snap-repair.timer',
+        'snapd.system-shutdown.service','snapd.failure.service')
 
 def main(a):
     b=a.bundle.resolve();pin=gs.verify_package(b,a.pin);a.out.mkdir(exist_ok=True,parents=True)
@@ -58,6 +65,13 @@ def main(a):
                 entry['failed']=[line.strip() for line in failed if line.strip()]
                 jobs=cli('run',n,'--','/usr/bin/systemctl','list-jobs','--no-legend','--no-pager',ok=False).stdout.decode(errors='replace').splitlines()
                 entry['pendingJobs']=[line.strip() for line in jobs if line.strip()]
+                masked=cli('run',n,'--','/usr/bin/systemctl','is-enabled',*MASKED,ok=False).stdout.decode(errors='replace').splitlines()
+                entry['masked']=dict(zip(MASKED,masked))
+                entry['systemState']=cli('run',n,'--','/usr/bin/systemctl','is-system-running',ok=False).stdout.decode(errors='replace').strip()
+                gs.need(not entry['pendingJobs'],'boot left pending jobs: '+json.dumps(entry['pendingJobs']))
+                gs.need(not entry['failed'],'failed units after boot: '+json.dumps(entry['failed']))
+                gs.need(all(v=='masked' for v in entry['masked'].values()),'cloud-only unit not masked: '+json.dumps(entry['masked']))
+                gs.need(entry['systemState']=='running','system is not running: '+entry['systemState'])
                 gs.need(entry['units'].get('multi-user.target')=='active','multi-user.target not active: '+json.dumps(entry))
                 for req in ('systemd-journald.service','dbus.service','systemd-udevd.service','systemd-resolved.service','systemd-logind.service','chrix-agent.service','chrix-services.service'):
                     gs.need(entry['units'].get(req)=='active',f'{req} not active: {entry["units"].get(req)}')

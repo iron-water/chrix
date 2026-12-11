@@ -23,6 +23,23 @@ static void dir(const char *s){if(mkdir(s,0755)&&errno!=EEXIST)fail(s);}
 static void mountfs(const char *dev,const char *at,const char *type,unsigned long flags,const char *args){if(mount(dev,at,type,flags,args))fail(at);}
 static void copy(const char *src,const char *dst,int mode){int in=open(src,O_RDONLY|O_CLOEXEC);if(in<0)fail(src);char temp[256];if(snprintf(temp,sizeof(temp),"%s.new",dst)>=(int)sizeof(temp))fail("path");int out=open(temp,O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_CREAT|O_TRUNC,mode);if(out<0)fail(temp);char b[8192];ssize_t n;while((n=read(in,b,sizeof(b)))>0){ssize_t off=0;while(off<n){ssize_t k=write(out,b+off,(size_t)(n-off));if(k<=0)fail("write");off+=k;}}if(n<0||fchmod(out,mode)||close(out)||rename(temp,dst))fail(dst);close(in);}
 static void enable(const char *name){char unit[160],link[192],target[96];snprintf(unit,sizeof(unit),"/newroot/etc/systemd/system/%s.service",name);snprintf(link,sizeof(link),"/newroot/etc/systemd/system/multi-user.target.wants/%s.service",name);snprintf(target,sizeof(target),"../%s.service",name);char src[96];snprintf(src,sizeof(src),"/%s.service",name);copy(src,unit,0644);if(symlink(target,link)&&errno!=EEXIST)fail(link);}
+/* Cloud-only units that cannot work on this machine and must not gate a boot.
+ * Masking is a /dev/null symlink in the guest's own /etc/systemd/system, exactly
+ * like the cloud-init generator shadow above; the guest may unmask any of them.
+ *  - e2scrub*: the root is squashfs + ext4 upper with no LVM volume to scrub, and
+ *    e2scrub_reap.service is a CPUSchedulingPolicy=idle oneshot wanted by
+ *    multi-user.target, so one busy vCPU can starve it forever.
+ *  - apport*: this kernel is built without CONFIG_COREDUMP, so apport's oneshot
+ *    start cannot install its core_pattern handler; it blocks and then fails.
+ *  - snapd*: seeding expects squashfs snap mounts and a working snap store; the
+ *    unbounded restart storm keeps the only vCPU busy. Reported by
+ *    tests/software/native-systemd.py; see docs/evidence/2026-12-10-systemd-boot-fix.md. */
+static const char *const masked[]={"e2scrub_reap.service","e2scrub_all.timer","e2scrub_all.service",
+    "apport.service","apport-autoreport.path","apport-autoreport.service","apport-autoreport.timer",
+    "snapd.service","snapd.socket","snapd.seeded.service","snapd.apparmor.service","snapd.autoimport.service",
+    "snapd.core-fixup.service","snapd.recovery-chooser-trigger.service","snapd.snap-repair.service",
+    "snapd.snap-repair.timer","snapd.system-shutdown.service","snapd.failure.service"};
+static void local_policy(void){dir("/newroot/etc/systemd/system");for(size_t i=0;i<sizeof(masked)/sizeof(masked[0]);i++){char link[192];snprintf(link,sizeof(link),"/newroot/etc/systemd/system/%s",masked[i]);if(symlink("/dev/null",link)&&errno!=EEXIST)fail(link);}}
 static void ipv4(struct sockaddr *p,const char *s){struct sockaddr_in a={.sin_family=AF_INET};if(inet_pton(AF_INET,s,&a.sin_addr)!=1)fail("IPv4");memcpy(p,&a,sizeof(a));}
 static int probe_merged_root(void){
     pid_t pid=fork();
@@ -77,6 +94,7 @@ int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","
     if(access("/chrix-host",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-host","/newroot/usr/local/bin/chrix-host",0755);}
     if(access("/chrix-shm",R_OK)==0){dir("/newroot/usr/local/bin");copy("/chrix-shm","/newroot/usr/local/bin/chrix-shm",0755);}
     if(job)copy("/job","/newroot/usr/local/lib/chrix/job",0600);
+    if(sysinit)local_policy();
     if(sysinit&&!safe_reason){dir("/newroot/etc/systemd/system/multi-user.target.wants");enable("chrix-agent");enable("chrix-services");}
     if(sysinit&&!safe_reason){dir("/newroot/etc/cloud");int disabled=open("/newroot/etc/cloud/cloud-init.disabled",O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_WRONLY,0644);if(disabled<0)fail("local cloud policy");close(disabled);
         dir("/newroot/etc/systemd/system-generators");if(symlink("/dev/null","/newroot/etc/systemd/system-generators/cloud-init-generator")&&errno!=EEXIST)fail("local cloud generator policy");
