@@ -124,7 +124,8 @@ static void FillBasic(PRJ_FILE_BASIC_INFO& bi, bool isDir, INT64 size, INT64 mti
     bi.LastAccessTime = ts;
     bi.LastWriteTime = ts;
     bi.ChangeTime = ts;
-    bi.FileAttributes = isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    // Never combine FILE_ATTRIBUTE_NORMAL with other flags (invalid in Win32/ProjFS).
+    bi.FileAttributes = (isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 }
 
 static HRESULT CALLBACK CbStartEnum(const PRJ_CALLBACK_DATA* data, const GUID* enumId) {
@@ -333,6 +334,10 @@ __declspec(dllexport) int __stdcall chrix_prj_start(
     if (!rootPath || !outHandle) return E_INVALIDARG;
     *outHandle = nullptr;
     CreateDirectoryW(rootPath, nullptr);
+    DWORD rootAttr = GetFileAttributesW(rootPath);
+    if (rootAttr != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(rootPath, rootAttr | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    }
 
     auto* st = new ProjState();
     st->rootPath = rootPath;

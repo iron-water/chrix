@@ -219,8 +219,13 @@ def test_1a_projfs_live_mount(cli: Path, env: dict, host_info: dict, work_dir: P
                     break
                 except json.JSONDecodeError:
                     continue
+            if mounted_json is None:
+                try:
+                    mnt_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    mnt_proc.terminate()
             assert mounted_json is not None and mounted_json.get("mounted") is True and mounted_json.get("backend") == "projfs", (
-                f"projfs mount failed: out={buf} err={mnt_proc.stderr.read() if mnt_proc.poll() is not None else ''}"
+                f"projfs mount failed: rc={mnt_proc.poll()} out={buf!r} err={mnt_proc.stderr.read()!r}"
             )
 
             # 1. Directory enumeration + symlink filtering
@@ -231,6 +236,7 @@ def test_1a_projfs_live_mount(cli: Path, env: dict, host_info: dict, work_dir: P
             assert not (mount_dir / "evil_link").exists(), "Linux symlink leaked through ProjFS!"
 
             # 2. Shell.Application COM (real Windows Explorer shell namespace) enumeration
+            t_com = time.perf_counter()
             ps_enum = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-Command",
@@ -238,6 +244,7 @@ def test_1a_projfs_live_mount(cli: Path, env: dict, host_info: dict, work_dir: P
                 ],
                 capture_output=True, text=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            com_ms = round((time.perf_counter() - t_com) * 1000.0, 2)
             assert ps_enum.returncode == 0 and ps_enum.stdout.strip() == "hello.txt,sub", f"Explorer COM failed: {ps_enum.stdout} {ps_enum.stderr}"
 
             # 3. On-demand file hydration read (top-level + nested)
@@ -275,6 +282,7 @@ def test_1a_projfs_live_mount(cli: Path, env: dict, host_info: dict, work_dir: P
             report["path1a_projfsMount"] = {
                 "backend": "projfs",
                 "enumMs": enum_ms,
+                "explorerComMs": com_ms,
                 "hydrateReadMs": hydrate_ms,
                 "explorerComItems": ps_enum.stdout.strip(),
                 "symlinkBlocked": True,
@@ -282,7 +290,7 @@ def test_1a_projfs_live_mount(cli: Path, env: dict, host_info: dict, work_dir: P
                 "deleteSynced": True,
                 "ok": True,
             }
-            print(f"[PASS] Path 1A ProjFS live Explorer mount: enum={enum_ms}ms hydrate={hydrate_ms}ms symlinkBlocked=True writeBack=True delete=True")
+            print(f"[PASS] Path 1A ProjFS live Explorer mount: enum={enum_ms}ms com={com_ms}ms hydrate={hydrate_ms}ms symlinkBlocked=True writeBack=True delete=True")
         finally:
             if mnt_proc is not None and mnt_proc.poll() is None:
                 mnt_proc.terminate()
@@ -311,10 +319,14 @@ def test_1b_shared_cache_multi_agent(cli: Path, base_env: dict, work_dir: Path, 
     assert pub_tpl["published"] is True and pub_tpl["artifact"]["Sha256"] == tpl_sha
     shared_tpl_path = Path(pub_tpl["fullPath"])
 
-    # Also publish chrix-aot.dll if available (prefer sibling, fallback to wave0 AOT build)
-    aot_src = Path(base_env["CHRIX_RUNTIME"]).parent / "x64/chrix-aot.dll"
-    if not aot_src.is_file():
-        aot_src = ROOT / ".work/wave0-20261209/runtime/x64/chrix-aot.dll"
+    # Also publish chrix-aot.dll if available (prefer sibling, then verified w13-aot, then wave0 fallback)
+    aot_candidates = [
+        Path(base_env["CHRIX_RUNTIME"]).parent / "x64/chrix-aot.dll",
+        ROOT / ".work/w13-aot/build-libc2/chrix-aot.dll",
+        ROOT / ".work/w13-aot/chrix-aot-v5.dll",
+        ROOT / ".work/wave0-20261209/runtime/x64/chrix-aot.dll",
+    ]
+    aot_src = next((p for p in aot_candidates if p.is_file()), aot_candidates[-1])
     pub_aot_ok = False
     if aot_src.is_file():
         pub_aot = json.loads(run_cli(cli, env_admin, "admin-cache", "publish", "aot", "default", str(aot_src), "--arch", "amd64", "--root", str(cache_root)).stdout)
@@ -540,9 +552,12 @@ def test_1b_network_policy_and_fast_throughput(cli: Path, env: dict, host_info: 
     if host_info["IsElevated"]:
         assert "firewallRulesAdded=1" in g.stderr_text and "firewallRulesRemoved=1/1" in g.stderr_text
 
+    net_mode_m = re.search(r"netMode=([^\s]+)", g.stderr_text)
+    net_mode = net_mode_m.group(1) if net_mode_m else "unknown"
     report["path1b_network"] = {
         "adminFirewallRefusedWhenNonElevated": fw_refused,
         "firewallLifecycleTested": host_info["IsElevated"],
+        "netMode": net_mode,
         "payloadBytes": len(payload),
         "uploadKBps": up_kbs,
         "downloadKBps": down_kbs,
@@ -550,7 +565,7 @@ def test_1b_network_policy_and_fast_throughput(cli: Path, env: dict, host_info: 
         "downloadSec": round(down_sec, 3),
         "ok": True,
     }
-    print(f"[PASS] Path 1B Network (--net-fast): 2 MiB up={up_kbs} KB/s ({up_sec:.2f}s), down={down_kbs} KB/s ({down_sec:.2f}s)")
+    print(f"[PASS] Path 1B Network (--net-fast, {net_mode}): 2 MiB up={up_kbs} KB/s ({up_sec:.2f}s), down={down_kbs} KB/s ({down_sec:.2f}s)")
 
 
 def test_1b_etw(cli: Path, env: dict, host_info: dict, work_dir: Path, report: dict):

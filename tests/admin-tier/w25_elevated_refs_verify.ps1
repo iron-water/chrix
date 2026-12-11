@@ -51,10 +51,10 @@ if (Test-Path -LiteralPath $mountPoint) {
 try {
     if ($ExistingVhdx) {
         Write-Host "[W2.5] Attaching existing VHDX (no format): $vhdx"
-        $resJson = & $chrix setup-admin --apply --attach-existing $vhdx --mount $mountPoint
+        $resJson = & $chrix setup-admin --apply --attach-existing $vhdx --mount $mountPoint --no-auto-mount
     } else {
         Write-Host "[W2.5] Creating temporary ${TempSizeGiB} GiB ReFS VHDX via chrix setup-admin: $vhdx"
-        $resJson = & $chrix setup-admin --apply --devdrive --vhdx $vhdx --size-gb $TempSizeGiB --mount $mountPoint
+        $resJson = & $chrix setup-admin --apply --devdrive --vhdx $vhdx --size-gb $TempSizeGiB --mount $mountPoint --no-auto-mount
     }
     if ($LASTEXITCODE -ne 0) { throw "setup-admin failed: $resJson" }
     $res = $resJson | ConvertFrom-Json
@@ -70,12 +70,61 @@ try {
         --refs-dir $benchDir `
         --out $OutReport
     if ($LASTEXITCODE -ne 0) { throw "w25_admin_tier_test.py failed with rc=$LASTEXITCODE" }
+
+    Write-Host "[W2.5] Verifying multi-provider ETW capture (--profile full) + redacted etw analyze..."
+    $etwDir = Join-Path $work 'etw-full'
+    New-Item -ItemType Directory -Force -Path $etwDir | Out-Null
+    $capJson = & $chrix etw capture --seconds 2 --profile full --out $etwDir
+    if ($LASTEXITCODE -ne 0) { throw "etw capture --profile full failed: $capJson" }
+    $cap = $capJson | ConvertFrom-Json
+    if (-not $cap.redacted -or -not (Test-Path -LiteralPath $cap.etlPath)) { throw "ETW capture missing redacted .etl: $capJson" }
+    $anaJson = & $chrix etw analyze $cap.etlPath
+    if ($LASTEXITCODE -ne 0) { throw "etw analyze failed: $anaJson" }
+    $ana = $anaJson | ConvertFrom-Json
+    Write-Host "[W2.5] ETW full capture+analyze OK: bytes=$($cap.etlBytes) events=$($ana.totalEvents) profile=$($cap.profile)"
+
+    Write-Host "[W2.5] Running admin_accel_verify.py (warm pool, pinned verify-file, ReFS 9P rename+symlinks)..."
+    $accelOut = Join-Path (Split-Path $OutReport -Parent) 'admin-accel-elevated-report.json'
+    & python -B -u (Join-Path $root 'tests\admin-tier\admin_accel_verify.py') `
+        --runtime $RuntimeDir `
+        --assets $AssetsManifest `
+        --refs-dir (Join-Path $refsDir 'chrix-accel-elev') `
+        --out $accelOut
+    if ($LASTEXITCODE -ne 0) { throw "admin_accel_verify.py failed with rc=$LASTEXITCODE" }
+
+    $hi = (& $chrix host-info) | ConvertFrom-Json
+    if ($hi.HasSignedWinTun) {
+        Write-Host "[W2.5] Official WHQL-signed wintun.dll detected at $($hi.SignedWinTunPath); running --net-wintun smoke..."
+        $wtHome = Join-Path $work 'wintun-home'
+        $env:CHRIX_HOME = $wtHome
+        $env:CHRIX_RUNTIME = Join-Path $RuntimeDir 'worker'
+        $env:CHRIX_ASSETS = $AssetsManifest
+        & $chrix create wt-smoke trusted --arch amd64 --ram 256 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "wintun create failed" }
+        $wtProc = Start-Process -FilePath $chrix -ArgumentList @('start','wt-smoke','jit','--init','chrix','--admin-opt-in','--net-wintun') -PassThru -NoNewWindow
+        try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Milliseconds 500
+                $out = & $chrix exec wt-smoke "ip addr show eth0" --timeout 5 2>$null
+                if ($LASTEXITCODE -eq 0 -and $out -match '192\.168\.127\.2') { $ready = $true; break }
+            }
+            if (-not $ready) { throw "WinTUN guest did not acquire 192.168.127.2" }
+            Write-Host "[W2.5] WinTUN L2<->L3 bridge live smoke OK (guest got 192.168.127.2)"
+        } finally {
+            & $chrix stop wt-smoke 2>$null | Out-Null
+            if (-not $wtProc.HasExited) { $wtProc.Kill() }
+        }
+    } else {
+        Write-Host "[W2.5] Signed wintun.dll not present on host; skipping live --net-wintun smoke (refusal path verified)."
+    }
+
     Write-Host "[W2.5] PASS! Report saved to: $OutReport"
 }
 finally {
     if (-not $KeepMounted) {
         Write-Host "[W2.5] Detaching VHDX cleanly: $vhdx"
-        try { & $chrix setup-admin --apply --detach-devdrive $vhdx | Out-Null } catch { Write-Warning $_ }
+        try { & $chrix setup-admin --apply --detach-devdrive $vhdx --no-auto-mount | Out-Null } catch { Write-Warning $_ }
         if ($createdTemp) {
             Remove-Item -LiteralPath $vhdx -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $mountPoint -Recurse -Force -ErrorAction SilentlyContinue

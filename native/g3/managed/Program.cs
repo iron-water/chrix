@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Chrix.G2;
 
 namespace Chrix.Devices;
@@ -23,22 +24,85 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_large_pages_active();
     [DllImport("kernel32",ExactSpelling=true)]static extern uint GetCurrentThreadId();
+    [DllImport("kernel32",ExactSpelling=true,SetLastError=true)]static extern bool SetStdHandle(int nStdHandle,nint hHandle);
     internal static int Main(string[] a){try{return Run(a);}catch(Exception ex){Console.Error.WriteLine("[chrix] "+ex.Message);return 1;}}
     static int Run(string[] a){
         if(a is ["--selftest"])return DeviceChecks.Run();
         if((a.Length is 9 or 10)&&a[0]=="--broker")return FromBroker(a);
+        if(a.Length==2&&a[0]=="--standby")return FromStandby(a[1]);
         Console.Error.WriteLine("Start this worker through chrix; no direct disk, share or network mode.");return 2;
     }
-    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||a[2].Any(c=>c<' '||c>'~'))return 2;
-        if(a.Length==10&&nuint.TryParse(a[9],out nuint sec)&&sec!=0)g3_set_ram_section((nint)sec);
-        string path=Path.Combine(AppContext.BaseDirectory,"boot.cpio");if(new FileInfo(path).Length>(long)mib<<19)return 2;byte[] b=File.ReadAllBytes(path);if(!Convert.ToHexString(SHA256.HashData(b)).Equals(a[1],StringComparison.OrdinalIgnoreCase))return 3;
-        if(!uint.TryParse(a[6],out uint machine)||g3_select_machine(machine)!=1)return 252;using var client=new ResourceClient(a[7],a[8],session);var limits=client.Call(1);if(limits.Length!=24)return 252;long lo=BinaryPrimitives.ReadInt64LittleEndian(limits),hi=BinaryPrimitives.ReadInt64LittleEndian(limits.AsSpan(8));
+    static string ResolveInitrdPath(string? overridePath=null){
+        if(!string.IsNullOrWhiteSpace(overridePath)&&Path.IsPathFullyQualified(overridePath)&&File.Exists(overridePath))return overridePath;
+        string local=Path.Combine(AppContext.BaseDirectory,"boot.cpio");
+        if(File.Exists(local))return local;
+        string refFile=Path.Combine(AppContext.BaseDirectory,"initrd.path");
+        if(File.Exists(refFile)){
+            string candidate=File.ReadAllText(refFile).Trim();
+            if(!string.IsNullOrEmpty(candidate)&&Path.IsPathFullyQualified(candidate)&&File.Exists(candidate))return candidate;
+        }
+        return local;
+    }
+    static int RunActivated(string digest,string cmdline,uint mib,string mode,Guid session,uint machine,bool machineSelected,string rspHandle,string reqHandle,nint ramSec,Stream cinStream,Stream coutStream,nint initrdHandle){
+        if(ramSec!=0)g3_set_ram_section(ramSec);
+        byte[] b;
+        if(initrdHandle!=0){
+            using var ifs=new FileStream(new SafeFileHandle(initrdHandle,ownsHandle:true),FileAccess.Read);
+            if(ifs.Length>(long)mib<<19)return 2;
+            ifs.Position=0;
+            b=new byte[ifs.Length];
+            ifs.ReadExactly(b);
+        }else{
+            string path=ResolveInitrdPath();
+            if(!File.Exists(path)||new FileInfo(path).Length>(long)mib<<19)return 2;
+            b=File.ReadAllBytes(path);
+        }
+        if(!Convert.ToHexString(SHA256.HashData(b)).Equals(digest,StringComparison.OrdinalIgnoreCase))return 3;
+        if(!machineSelected&&g3_select_machine(machine)!=1)return 252;
+        using var client=new ResourceClient(rspHandle,reqHandle,session);var limits=client.Call(1);if(limits.Length!=24)return 252;long lo=BinaryPrimitives.ReadInt64LittleEndian(limits),hi=BinaryPrimitives.ReadInt64LittleEndian(limits.AsSpan(8));
         if(lo<0||hi<0||lo%512!=0||hi%512!=0)return 252;
         uint cpus=limits[21] is >=1 and <=8?limits[21]:1U;
         // Test one capability that is absent even in a trusted profile; the worker cannot supply a path or an arbitrary capability ID.
         bool denied=false;try{client.Call(0xfffe);}catch(IOException){denied=true;}if(!denied)return 252;
-        var devs=new Virtio?[]{new ConsoleDevice(Console.OpenStandardInput(),Console.OpenStandardOutput()),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9))};
-        ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,a[2],mib,a[4],new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus);
+        var devs=new Virtio?[]{new ConsoleDevice(cinStream,coutStream),lo==0?null:new BlockDevice(new RemoteBlock(client,0,lo)),hi==0?null:new BlockDevice(new RemoteBlock(client,1,hi)),new VsockDevice(bytes=>client.Call(7,payload:bytes),limits[19]==0?null:bytes=>client.Call(12,payload:bytes),limits[20]==0?null:bytes=>client.Call(13,payload:bytes)),limits[16]==0?null:new NinePDevice(bytes=>client.Call(6,payload:bytes)),limits[17]==0?null:new EthernetDevice(x=>client.Call(8,payload:x),()=>client.Call(9),()=>client.Call(14))};
+        ((ConsoleDevice)devs[0]!).GetSize=()=>BinaryPrimitives.ReadUInt32LittleEndian(client.Call(10));return Boot(b,cmdline,mib,mode,new DeviceBus(devs),devs,machine,limits[18]!=0?z=>client.Call(11,payload:z).AsSpan().SequenceEqual(new byte[]{1}):null,cpus);
+    }
+    static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||a[2].Any(c=>c<' '||c>'~'))return 2;
+        if(!uint.TryParse(a[6],out uint machine))return 252;
+        nint ramSec=(a.Length==10&&nuint.TryParse(a[9],out nuint sec)&&sec!=0)?(nint)sec:0;
+        return RunActivated(a[1],a[2],mib,a[4],session,machine,false,a[7],a[8],ramSec,Console.OpenStandardInput(),Console.OpenStandardOutput(),0);
+    }
+    static int FromStandby(string machineArg){
+        if(!uint.TryParse(machineArg,out uint machine)||g2_version()!=1||g3_select_machine(machine)!=1)return 252;
+        // Pre-warm runtime primitives & optional read-only AOT image while zero-capability sandbox is idle.
+        _ = SHA256.HashData(ReadOnlySpan<byte>.Empty);
+        if(machine==62)_ = Chrix.X64.Cpu.PreloadAot();
+        Console.WriteLine("WARM");
+        Console.Out.Flush();
+        string? line=Console.ReadLine();
+        if(string.IsNullOrWhiteSpace(line))return 0;
+        using var doc=JsonDocument.Parse(line);
+        var root=doc.RootElement;
+        string digest=root.GetProperty("digest").GetString()??"";
+        string cmdline=root.GetProperty("cmdline").GetString()??"";
+        uint mib=root.GetProperty("ram").GetUInt32();
+        string mode=root.GetProperty("mode").GetString()??"";
+        string epochStr=root.GetProperty("epoch").GetString()??"";
+        nuint cinH=(nuint)root.GetProperty("cin").GetUInt64();
+        nuint coutH=(nuint)root.GetProperty("cout").GetUInt64();
+        nuint initrdH=(nuint)root.GetProperty("initrd").GetUInt64();
+        string rspH=root.GetProperty("rsp").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string reqH=root.GetProperty("req").GetUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        nint ramSec=(nint)root.GetProperty("ramSection").GetUInt64();
+        if(!Guid.TryParseExact(epochStr,"N",out var session)||mode is not ("interp" or "jit")||mib<48||mib>1536||cmdline.Length>450||cmdline.Any(c=>c<' '||c>'~')||cinH==0||coutH==0||initrdH==0)return 2;
+        // Bind duplicated broker console pipes to both Win32 STD handles (for native kernel shim) and managed ConsoleDevice.
+        SetStdHandle(-10,(nint)cinH);
+        SetStdHandle(-11,(nint)coutH);
+        SetStdHandle(-12,(nint)coutH);
+        var cinFs=new FileStream(new SafeFileHandle((nint)cinH,ownsHandle:false),FileAccess.Read);
+        var coutFs=new FileStream(new SafeFileHandle((nint)coutH,ownsHandle:false),FileAccess.Write);
+        Console.SetError(new StreamWriter(coutFs,new System.Text.UTF8Encoding(false),4096,leaveOpen:true){AutoFlush=true});
+        return RunActivated(digest,cmdline,mib,mode,session,machine,true,rspH,reqH,ramSec,cinFs,coutFs,(nint)initrdH);
     }
     internal static int Boot(byte[] bytes,string cmd,uint mib,string mode,DeviceBus bus,Virtio?[] ds,uint machine,Func<byte[],bool>? observe,uint cpus=1){
         if(g2_version()!=1)return 252;
@@ -118,7 +182,8 @@ internal static class Program
                 if(machine==62){
                     if(x64==null){
                         x64=new(GetRam((nint)Field(56),checked((uint)Field(64)),mib<<20,checked((uint)Field(80)))){VcpuId=vcpuId,EnableIl=jit,ReportFirstUnknown=decodeDiag,DiagnoseSyscalls=syscallDiag,DiagnoseStats=stats&&vcpuId==0,DiagnoseHotPages=hotPages&&vcpuId==0,DiagnoseAotTrace=aotTrace&&vcpuId==0};
-                        if(!refMode){x64.EnableHostMath();if(jit&&!noAot)x64.EnableAot();}
+                        bool prefetchAot=mib>=256||cmdParts.Contains("chrix.aot-prefetch=1");
+                        if(!refMode){x64.EnableHostMath();if(jit&&!noAot)x64.EnableAot(prefetch:prefetchAot);}
                         if(vcpuId==0)cpu0X64=x64;
                     }
                     x64.M.Context(Field(8),Field(16));

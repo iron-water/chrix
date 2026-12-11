@@ -10,10 +10,25 @@ internal sealed record ForwardSpec(string Protocol, string HostIp, ushort HostPo
 internal sealed class AdminNetworkScope : IDisposable
 {
     readonly List<string> ruleNames = [];
+    string? winTunAdapterName;
+    string? winTunNatName;
+    CancellationTokenSource? natCts;
     bool disposed;
 
     internal int ActiveRules => ruleNames.Count;
     internal IReadOnlyList<string> RuleNames => ruleNames;
+    internal string? WinTunAdapterName => winTunAdapterName;
+
+    internal static string RequireSignedWinTun(bool adminOptIn)
+    {
+        var (elevated, _) = HostCapabilities.QueryElevation();
+        if (!elevated || !adminOptIn)
+            throw new UnauthorizedAccessException("--net-wintun requires an elevated Administrator session with explicit --admin-opt-in");
+        string? dll = HostCapabilities.TryFindSignedWinTunPath();
+        if (string.IsNullOrEmpty(dll))
+            throw new FileNotFoundException("WHQL-signed official wintun.dll not found or Authenticode verification failed (place signed wintun.dll in runtime dir or set CHRIX_WINTUN_DLL)");
+        return dll;
+    }
 
     internal static ForwardSpec ParseForward(string spec)
     {
@@ -30,22 +45,27 @@ internal sealed class AdminNetworkScope : IDisposable
         return new ForwardSpec(isUdp ? "UDP" : "TCP", ip.ToString(), hp, gp, hp < 1024, !isLoopback);
     }
 
-    internal static object Inspect(string[] forwards, bool fastMode, bool adminFirewall, bool adminOptIn)
+    internal static object Inspect(string[] forwards, bool fastMode, bool adminFirewall, bool adminOptIn, bool winTun = false)
     {
         var parsed = forwards.Select(ParseForward).ToArray();
         var caps = HostCapabilities.Probe();
-        bool needsAdmin = adminFirewall || parsed.Any(f => f.IsPrivilegedPort);
-        bool permitted = !needsAdmin || (caps.IsElevated && adminOptIn);
+        bool needsAdmin = adminFirewall || winTun || parsed.Any(f => f.IsPrivilegedPort);
+        bool permitted = (!needsAdmin || (caps.IsElevated && adminOptIn)) && (!winTun || caps.HasSignedWinTun);
         return new
         {
             isElevated = caps.IsElevated,
             adminOptIn,
             fastMode,
+            shmDualRingAvailable = true,
             adminFirewall,
+            winTunRequested = winTun,
             hasSignedWinTun = caps.HasSignedWinTun,
+            signedWinTunPath = caps.SignedWinTunPath,
+            winTunReady = caps.IsElevated && adminOptIn && caps.HasSignedWinTun,
             forwards = parsed,
             needsElevation = needsAdmin,
             permitted,
+            natPreview = winTun ? new { adapter = "ChrixTun-<session>", gatewayIp = "192.168.127.1/24", natName = "Chrix-Temp-Nat-<session>", cleanupOnExitAndRevoke = true } : null,
             rulePreview = parsed.Select(f => new
             {
                 ruleName = $"Chrix-Temp-<session>-{f.Protocol}-{f.HostPort}",
@@ -59,18 +79,19 @@ internal sealed class AdminNetworkScope : IDisposable
         };
     }
 
-    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn)
+    internal static AdminNetworkScope? Activate(Guid sessionId, string netHelperExe, string[] forwards, bool adminFirewall, bool adminOptIn, bool enableWinTun = false)
     {
-        if (forwards.Length == 0) return null;
+        if (forwards.Length == 0 && !enableWinTun) return null;
         var parsed = forwards.Select(ParseForward).ToArray();
         var (elevated, _) = HostCapabilities.QueryElevation();
 
         if (parsed.Any(f => f.IsPrivilegedPort) && (!elevated || !adminOptIn))
             throw new UnauthorizedAccessException("binding privileged host ports (<1024) requires an elevated session with explicit --admin-opt-in");
 
-        if (!adminFirewall) return null;
-        if (!elevated || !adminOptIn)
-            throw new UnauthorizedAccessException("--admin-firewall requires an elevated session with explicit --admin-opt-in");
+        if ((adminFirewall || enableWinTun) && (!elevated || !adminOptIn))
+            throw new UnauthorizedAccessException("--admin-firewall / --net-wintun requires an elevated session with explicit --admin-opt-in");
+
+        if (!adminFirewall && !enableWinTun) return null;
 
         string exePath = Path.GetFullPath(netHelperExe);
         if (!File.Exists(exePath)) throw new FileNotFoundException("network helper missing", exePath);
@@ -79,20 +100,34 @@ internal sealed class AdminNetworkScope : IDisposable
         try
         {
             string tag = sessionId.ToString("N")[..12];
-            int idx = 0;
-            foreach (var f in parsed)
+            if (enableWinTun)
             {
-                string rule = $"Chrix-Temp-{tag}-{idx++}-{f.Protocol}-{f.HostPort}";
-                // Strictly bound to exact executable, exact protocol, exact local IP, exact port; never wildcard.
-                RunNetsh([
-                    "advfirewall", "firewall", "add", "rule",
-                    $"name={rule}", "dir=in", "action=allow",
-                    $"protocol={f.Protocol}", $"localip={f.HostIp}", $"localport={f.HostPort}",
-                    $"program={exePath}", "profile=private,domain"
-                ]);
-                scope.ruleNames.Add(rule);
+                scope.winTunAdapterName = $"ChrixTun-{tag}";
+                scope.winTunNatName = $"Chrix-Temp-Nat-{tag}";
+                scope.natCts = new CancellationTokenSource();
+                // Wait briefly for chrix-net.exe to bring up the WinTUN interface, then bind gateway IP & scoped NAT.
+                string adapter = scope.winTunAdapterName;
+                string nat = scope.winTunNatName;
+                CancellationToken ct = scope.natCts.Token;
+                _ = Task.Run(() => ConfigureWinTunInterface(adapter, nat, ct), ct);
             }
-            Console.Error.WriteLine($"[admin-net] firewallRulesAdded={scope.ruleNames.Count}");
+            if (adminFirewall)
+            {
+                int idx = 0;
+                foreach (var f in parsed)
+                {
+                    string rule = $"Chrix-Temp-{tag}-{idx++}-{f.Protocol}-{f.HostPort}";
+                    // Strictly bound to exact executable, exact protocol, exact local IP, exact port; never wildcard.
+                    RunNetsh([
+                        "advfirewall", "firewall", "add", "rule",
+                        $"name={rule}", "dir=in", "action=allow",
+                        $"protocol={f.Protocol}", $"localip={f.HostIp}", $"localport={f.HostPort}",
+                        $"program={exePath}", "profile=private,domain"
+                    ]);
+                    scope.ruleNames.Add(rule);
+                }
+                Console.Error.WriteLine($"[admin-net] firewallRulesAdded={scope.ruleNames.Count}");
+            }
             return scope;
         }
         catch
@@ -100,6 +135,44 @@ internal sealed class AdminNetworkScope : IDisposable
             scope.Dispose();
             throw;
         }
+    }
+
+    static void ConfigureWinTunInterface(string adapterName, string natName, CancellationToken cancel)
+    {
+        try
+        {
+            string script = string.Join("; ",
+                "$ErrorActionPreference='Stop'",
+                $"$ad = $null; for ($i=0; $i -lt 40; $i++) {{ $ad = Get-NetAdapter -Name '{adapterName}' -ErrorAction SilentlyContinue; if ($ad) {{ break }}; Start-Sleep -Milliseconds 100 }}",
+                "if (-not $ad) { exit 0 }",
+                "New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress 192.168.127.1 -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null",
+                $"if (-not (Get-NetNat -Name '{natName}' -ErrorAction SilentlyContinue)) {{ New-NetNat -Name '{natName}' -InternalIPInterfaceAddressPrefix '192.168.127.0/24' -ErrorAction SilentlyContinue | Out-Null }}");
+            if (!cancel.IsCancellationRequested)
+                RunPowerShell(script, 20000);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[admin-net] WinTUN IP/NAT setup note: {ex.Message}");
+        }
+    }
+
+    static void RunPowerShell(string script, int timeoutMs = 15000)
+    {
+        var si = new ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (string a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script })
+            si.ArgumentList.Add(a);
+        using var p = Process.Start(si) ?? throw new IOException("failed to start powershell.exe");
+        p.StandardInput.Close();
+        _ = p.StandardOutput.ReadToEnd();
+        _ = p.StandardError.ReadToEnd();
+        if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } }
     }
 
     static void RunNetsh(string[] args)
@@ -125,6 +198,12 @@ internal sealed class AdminNetworkScope : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        try { natCts?.Cancel(); natCts?.Dispose(); } catch { }
+        if (!string.IsNullOrEmpty(winTunNatName))
+        {
+            try { RunPowerShell($"Remove-NetNat -Name '{winTunNatName}' -Confirm:$false -ErrorAction SilentlyContinue", 10000); }
+            catch (Exception ex) { Console.Error.WriteLine($"[admin-net] failed to remove NetNat {winTunNatName}: {ex.Message}"); }
+        }
         int removed = 0;
         foreach (string rule in ruleNames)
         {

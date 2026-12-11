@@ -510,11 +510,49 @@ internal sealed class GuestWorkspaceClient : IDisposable
         return items;
     }
 
+    static readonly HashSet<string> ShellProbeNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "desktop.ini", "thumbs.db", "ehthumbs.db", "ehthumbs_vista.db",
+        "folder.jpg", "folder.gif", "folder.ico", "autorun.inf",
+        "target.lnk", "albumartsmall.jpg", ".ds_store"
+    };
+
     internal GuestEntry? TryStat(string rel)
     {
         string key = rel.Replace('\\', '/').Trim('/');
-        if (statCache.TryGetValue(key, out var hit) && hit.Expiry > Environment.TickCount64)
+        long now = Environment.TickCount64;
+        if (statCache.TryGetValue(key, out var hit) && hit.Expiry > now)
             return hit.Entry;
+
+        // If the parent directory listing is already fresh in cache and this entry was not populated
+        // into statCache (including case-insensitive lookup on Windows Explorer probes), avoid a guest
+        // round-trip for non-existent Windows shell probe files (desktop.ini, Thumbs.db, folder.jpg, ...).
+        if (key.Length > 0)
+        {
+            int slash = key.LastIndexOf('/');
+            string parent = slash > 0 ? key[..slash] : "";
+            string leaf = slash >= 0 ? key[(slash + 1)..] : key;
+            if (!listings.TryGetValue(parent, out var parentCache) || parentCache.Expiry <= now)
+            {
+                // When Explorer probes a Windows shell metadata file before enumerating the folder,
+                // one List(parent) call populates the entire directory and eliminates 10-30 sequential guest RPCs.
+                if (ShellProbeNames.Contains(leaf))
+                {
+                    try { _ = List(parent); } catch { }
+                    listings.TryGetValue(parent, out parentCache);
+                    now = Environment.TickCount64;
+                }
+            }
+            if (parentCache.Items != null && parentCache.Expiry > now)
+            {
+                foreach (var it in parentCache.Items)
+                {
+                    if (it.Name.Equals(leaf, StringComparison.OrdinalIgnoreCase))
+                        return it;
+                }
+                return null;
+            }
+        }
 
         GuestEntry? resolved = null;
         lock (gate)

@@ -2,11 +2,19 @@
 // Compiled after a small, frozen prefix of the G0 Windows handle/ACL helpers.
 // Tier 0: non-elevated broker per temporary zero-capability AppContainer worker.
 // Tier 1A/1B opt-in: supports Broker-created SEC_LARGE_PAGES section inheritance,
-// bounded SMP affinity/priority/CPU-rate-cap scheduling, and explicit elevated-broker
-// launch that STILL drops the worker into a non-elevated zero-capability AppContainer.
+// bounded SMP affinity/priority/CPU-rate-cap scheduling, working-set protection,
+// optional DOTNET_GCLargePages passthrough, single-use warm standby AppContainer pool,
+// and explicit elevated-broker launch that STILL drops the worker into a non-elevated
+// zero-capability AppContainer.
+// ChrixLaunchOpts::flags bits:
+//   0x01: allowElevatedBroker (Tier 1B opt-in)
+//   0x02: pass DOTNET_GCLargePages=1 to worker environment
+//   0x04: 1A SeIncreaseBasePriorityPrivilege granted (allows bounded HIGH + IoPriorityHintHigh)
+//   0x08: boost soft working set to keep large AOT DLL & guest RAM resident
+//   0x10: standby mode (launch Chrix.Worker.exe --standby <machine> with activation pipes only)
 struct ChrixLaunchOpts {
     unsigned size;
-    unsigned flags;            // bit 0: allowElevatedBroker (explicit Tier 1B opt-in)
+    unsigned flags;
     HANDLE ramSection;         // optional Broker-created SEC_LARGE_PAGES section handle
     unsigned long long affinityMask; // 0 = inherit
     unsigned priorityClass;    // 0 = normal, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS
@@ -18,11 +26,28 @@ struct Session {
     PSID sid=nullptr;H job,child;HDESK desk=nullptr;
     unsigned long long appliedAffinity=0;
     unsigned appliedPriority=0,workerElevated=0,workerPid=0;
+    unsigned appliedIoPriority=0,workingSetBoosted=0;
     ~Session(){job.close();if(child.v)WaitForSingleObject(child.v,10000);if(desk)CloseDesktop(desk);if(sid)FreeSid(sid);}
 };
 typedef LONG (NTAPI *NtSetInfoProcFn)(HANDLE,ULONG,PVOID,ULONG);
-static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,const ChrixLaunchOpts *opts,Session *s){
+static void try_boost_working_set(HANDLE child,unsigned ramMiB,Session *s){
+    MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
+    if(!GlobalMemoryStatusEx(&ms)||ms.ullAvailPhys<(512ULL<<20))return;
+    // Soft working-set floor covering guest RAM + ~320 MiB offline AOT image, capped at 1/3 of available RAM.
+    SIZE_T want=((SIZE_T)ramMiB+384ULL)<<20;
+    SIZE_T cap=(SIZE_T)(ms.ullAvailPhys/3ULL);
+    if(want>cap)want=cap;
+    if(want<(64ULL<<20))return;
+    SIZE_T maxWs=want+(512ULL<<20);
+    if(maxWs>(SIZE_T)(ms.ullTotalPhys/2ULL))maxWs=(SIZE_T)(ms.ullTotalPhys/2ULL);
+    if(maxWs<=want)maxWs=want+(64ULL<<20);
+    // Soft min/max limits (QUOTA_LIMITS_HARDWS_*_DISABLE): prevents idle trimming without hard-locking host RAM.
+    if(SetProcessWorkingSetSizeEx(child,want,maxWs,QUOTA_LIMITS_HARDWS_MIN_DISABLE|QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+        s->workingSetBoosted=1;
+}
+static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsigned ramMiB,const ChrixLaunchOpts *opts,Session *s){
     if(!opts)return;
+    const bool allowHigh=(elevated&&(opts->flags&1u)!=0)||((opts->flags&4u)!=0);
     // Hard anti-starvation Job CPU rate cap (keeps Windows desktop UI responsive under high priority).
     if(opts->cpuRateCapPct>=1u&&opts->cpuRateCapPct<=95u){
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rc{};
@@ -40,8 +65,8 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,const 
     if(opts->priorityClass!=0){
         DWORD want=NORMAL_PRIORITY_CLASS;
         if(opts->priorityClass==ABOVE_NORMAL_PRIORITY_CLASS)want=ABOVE_NORMAL_PRIORITY_CLASS;
-        else if(opts->priorityClass==HIGH_PRIORITY_CLASS&&elevated&&(opts->flags&1u)&&opts->cpuRateCapPct>=1u&&opts->cpuRateCapPct<=95u)want=HIGH_PRIORITY_CLASS;
-        else if(opts->priorityClass==HIGH_PRIORITY_CLASS)want=ABOVE_NORMAL_PRIORITY_CLASS; // graceful cap if not elevated or uncapped
+        else if(opts->priorityClass==HIGH_PRIORITY_CLASS&&allowHigh&&opts->cpuRateCapPct>=1u&&opts->cpuRateCapPct<=95u)want=HIGH_PRIORITY_CLASS;
+        else if(opts->priorityClass==HIGH_PRIORITY_CLASS)want=ABOVE_NORMAL_PRIORITY_CLASS; // graceful cap if unauthorized or uncapped
         SetPriorityClass(child,want);
     }
     s->appliedPriority=GetPriorityClass(child);
@@ -52,19 +77,25 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,const 
         MEMORY_PRIORITY_INFORMATION mpi{};mpi.MemoryPriority=opts->memPriority;
         SetProcessInformation(child,ProcessMemoryPriority,&mpi,sizeof(mpi));
     }
-    if(opts->ioPriority>=1u&&opts->ioPriority<=3u&&elevated&&(opts->flags&1u)){
+    if(opts->ioPriority>=1u&&opts->ioPriority<=3u&&allowHigh){
         HMODULE nt=GetModuleHandleW(L"ntdll.dll");
         if(nt){
             auto fn=(NtSetInfoProcFn)GetProcAddress(nt,"NtSetInformationProcess");
-            if(fn){ULONG iop=opts->ioPriority;fn(child,0x21u /* ProcessIoPriority */,&iop,sizeof(iop));}
+            if(fn){
+                ULONG iop=opts->ioPriority;
+                if(fn(child,0x21u /* ProcessIoPriority */,&iop,sizeof(iop))>=0)s->appliedIoPriority=opts->ioPriority;
+            }
         }
     }
+    if((opts->flags&8u)!=0||opts->ramSection!=nullptr)try_boost_working_set(child,ramMiB,s);
 }
 extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp,const ChrixLaunchOpts *opts){
     auto s=std::make_unique<Session>();try{
         if(!id||!arguments||wcslen(arguments)>1500||wcschr(arguments,L'\n')||ram<48||ram>1536||(machine!=62&&machine!=183))return nullptr;
         if(opts&&opts->size!=sizeof(ChrixLaunchOpts))return nullptr;
         const bool allowElevated=opts&&(opts->flags&1u)!=0;
+        const bool gcLargePages=opts&&(opts->flags&2u)!=0;
+        const bool standbyMode=opts&&(opts->flags&16u)!=0;
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"broker token");
         auto elevation=info(token.v,TokenElevation);
         const bool brokerElevated=((TOKEN_ELEVATION*)elevation.data())->TokenIsElevated!=0;
@@ -75,20 +106,25 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         SECURITY_ATTRIBUTES dsa={sizeof(dsa),dsd,FALSE};std::wstring dname=profile_name(*id);
         s->desk=CreateDesktopW(dname.c_str(),nullptr,nullptr,0,GENERIC_ALL,&dsa);DWORD derr=GetLastError();LocalFree(dsd);SetLastError(derr);check(s->desk!=nullptr,"worker desktop");
         H outer;check(!!DuplicateHandle(guardian,(HANDLE)ownerJob,GetCurrentProcess(),&outer.v,JOB_OBJECT_QUERY|JOB_OBJECT_ASSIGN_PROCESS,FALSE,0),"lifetime job");
-        s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;lim.ProcessMemoryLimit=((SIZE_T)ram+768)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
+        s->job.v=CreateJobObjectW(nullptr,nullptr);check(s->job.v!=nullptr,"job");JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;lim.BasicLimitInformation.ActiveProcessLimit=1;lim.ProcessMemoryLimit=((SIZE_T)(standbyMode?1536u:ram)+768)<<20;check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"job limits");
         STARTUPINFOEXW si={};si.StartupInfo.cb=sizeof(si);si.StartupInfo.lpDesktop=dname.data();si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdInput=in;si.StartupInfo.hStdOutput=out;si.StartupInfo.hStdError=out;
-        HANDLE handles[5]={in,out,req,rsp,nullptr};DWORD handleCount=4;
-        HANDLE ramSec=(opts&&opts->ramSection&&opts->ramSection!=INVALID_HANDLE_VALUE)?opts->ramSection:nullptr;
-        if(ramSec){handles[4]=ramSec;handleCount=5;}
+        HANDLE handles[5]={in,out,nullptr,nullptr,nullptr};DWORD handleCount=2;
+        HANDLE ramSec=(!standbyMode&&opts&&opts->ramSection&&opts->ramSection!=INVALID_HANDLE_VALUE)?opts->ramSection:nullptr;
+        if(!standbyMode){handles[2]=req;handles[3]=rsp;handleCount=4;if(ramSec){handles[4]=ramSec;handleCount=5;}}
         SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,3,0,&size);Attr attr;attr.v=(LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(),0,size);check(attr.v&&InitializeProcThreadAttributeList(attr.v,3,0,&size),"startup attributes");si.lpAttributeList=attr.v;
         HANDLE jobs[]={outer.v,s->job.v};SECURITY_CAPABILITIES caps={};caps.AppContainerSid=s->sid;
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps,sizeof(caps),nullptr,nullptr),"capabilities");
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,handleCount*sizeof(HANDLE),nullptr,nullptr),"pipe allowlist");
         check(!!UpdateProcThreadAttribute(attr.v,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobs,sizeof(jobs),nullptr,nullptr),"jobs at creation");
-        std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}env.push_back(0);
+        std::wstring env;auto add=[&](const std::wstring &x){env+=x;env.push_back(0);};for(const wchar_t *key:{L"ALLUSERSPROFILE",L"APPDATA",L"DOTNET_EnableDiagnostics",L"LOCALAPPDATA",L"PATH",L"ProgramData",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramW6432",L"SystemDrive",L"SystemRoot",L"TEMP",L"TMP",L"USERPROFILE",L"windir"}){if(wcscmp(key,L"DOTNET_EnableDiagnostics")==0){add(L"DOTNET_EnableDiagnostics=0");continue;}wchar_t v[2048];DWORD n=GetEnvironmentVariableW(wcscmp(key,L"PATH")?key:L"SystemRoot",v,2048);if(n&&n<2048)add(std::wstring(key)+L"="+v+(wcscmp(key,L"PATH")?L"":L"\\System32"));}if(gcLargePages){add(L"DOTNET_GCLargePages=1");add(L"DOTNET_GCHeapHardLimit=0x10000000");}env.push_back(0);
         auto exe=app/L"Chrix.Worker.exe";
-        auto cmd=quoted(exe)+L" --broker "+arguments+L" "+std::to_wstring((uintptr_t)rsp)+L" "+std::to_wstring((uintptr_t)req);
-        if(ramSec)cmd+=L" "+std::to_wstring((uintptr_t)ramSec);
+        std::wstring cmd;
+        if(standbyMode){
+            cmd=quoted(exe)+L" --standby "+std::to_wstring(machine);
+        }else{
+            cmd=quoted(exe)+L" --broker "+arguments+L" "+std::to_wstring((uintptr_t)rsp)+L" "+std::to_wstring((uintptr_t)req);
+            if(ramSec)cmd+=L" "+std::to_wstring((uintptr_t)ramSec);
+        }
         PROCESS_INFORMATION pi={};
         const DWORD cflags=EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED;
         if(brokerElevated){
@@ -107,9 +143,71 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
         BOOL member=FALSE;
         s->workerElevated=*(DWORD*)we.data();
         check(*(DWORD*)ac.data()==1&&((TOKEN_GROUPS*)cp.data())->GroupCount==0&&s->workerElevated==0&&EqualSid(((TOKEN_APPCONTAINER_INFORMATION*)sid.data())->TokenAppContainer,s->sid)&&IsProcessInJob(s->child.v,s->job.v,&member)&&member&&IsProcessInJob(s->child.v,outer.v,&member)&&member,"unexpected worker privileges/jobs");
-        apply_worker_scheduling(s->job.v,s->child.v,brokerElevated,opts,s.get());
+        apply_worker_scheduling(s->job.v,s->child.v,brokerElevated,ram,opts,s.get());
         check(ResumeThread(th.v)!=DWORD(-1),"resume");return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}
+}
+extern "C" __declspec(dllexport) int chrix_activate_standby(
+    void *handle,unsigned brokerPid,unsigned ram,
+    HANDLE brokerCin,HANDLE brokerCout,HANDLE brokerReq,HANDLE brokerRsp,HANDLE brokerInitrd,HANDLE brokerRamSec,
+    const ChrixLaunchOpts *opts,
+    uintptr_t *outChildCin,uintptr_t *outChildCout,uintptr_t *outChildReq,uintptr_t *outChildRsp,uintptr_t *outChildInitrd,uintptr_t *outChildRamSec,
+    uintptr_t *outBrokerWaitHandle,uintptr_t *outLocalBrokerWaitHandle){
+    auto s=(Session*)handle;
+    if(!s||!s->child.v||!brokerPid||ram<48||ram>1536||!outChildCin||!outChildCout||!outChildReq||!outChildRsp||!outChildInitrd||!outChildRamSec||!outBrokerWaitHandle||!outLocalBrokerWaitHandle)return 0;
+    try{
+        // Strict same-user SID check before duplicating any handles into a pre-warmed AppContainer worker.
+        H selfTok,brokerProc,brokerTok;
+        check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&selfTok.v),"pool token");
+        auto selfUser=info(selfTok.v,TokenUser);
+        auto selfElev=info(selfTok.v,TokenElevation);
+        const bool poolElevated=((TOKEN_ELEVATION*)selfElev.data())->TokenIsElevated!=0;
+        brokerProc.v=OpenProcess(PROCESS_DUP_HANDLE|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,brokerPid);
+        check(brokerProc.v!=nullptr,"open broker for standby handoff");
+        check(!!OpenProcessToken(brokerProc.v,TOKEN_QUERY,&brokerTok.v),"broker token");
+        auto brokerUser=info(brokerTok.v,TokenUser);
+        check(EqualSid(((TOKEN_USER*)selfUser.data())->User.Sid,((TOKEN_USER*)brokerUser.data())->User.Sid),"cross-user standby claim refused");
+
+        // Tighten per-session Job memory limit to requested guest RAM + 768 MiB before waking guest.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim={};
+        lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        lim.BasicLimitInformation.ActiveProcessLimit=1;
+        lim.ProcessMemoryLimit=((SIZE_T)ram+768)<<20;
+        check(!!SetInformationJobObject(s->job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"tighten standby job memory");
+
+        HANDLE cIn=nullptr,cOut=nullptr,cReq=nullptr,cRsp=nullptr,cInitrd=nullptr,cRam=nullptr,bWait=nullptr,lWait=nullptr;
+        check(!!DuplicateHandle(brokerProc.v,brokerCin,s->child.v,&cIn,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cin");
+        check(!!DuplicateHandle(brokerProc.v,brokerCout,s->child.v,&cOut,0,FALSE,DUPLICATE_SAME_ACCESS),"dup cout");
+        check(!!DuplicateHandle(brokerProc.v,brokerReq,s->child.v,&cReq,0,FALSE,DUPLICATE_SAME_ACCESS),"dup req");
+        check(!!DuplicateHandle(brokerProc.v,brokerRsp,s->child.v,&cRsp,0,FALSE,DUPLICATE_SAME_ACCESS),"dup rsp");
+        check(!!DuplicateHandle(brokerProc.v,brokerInitrd,s->child.v,&cInitrd,GENERIC_READ,FALSE,0),"dup initrd");
+        if(brokerRamSec&&brokerRamSec!=INVALID_HANDLE_VALUE)
+            check(!!DuplicateHandle(brokerProc.v,brokerRamSec,s->child.v,&cRam,0,FALSE,DUPLICATE_SAME_ACCESS),"dup ram section");
+        check(!!DuplicateHandle(GetCurrentProcess(),s->child.v,brokerProc.v,&bWait,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0),"dup worker wait handle");
+        check(!!DuplicateHandle(GetCurrentProcess(),brokerProc.v,GetCurrentProcess(),&lWait,SYNCHRONIZE,FALSE,0),"dup local broker wait");
+
+        if(opts&&opts->size==sizeof(ChrixLaunchOpts))apply_worker_scheduling(s->job.v,s->child.v,poolElevated,ram,opts,s);
+
+        *outChildCin=(uintptr_t)cIn;
+        *outChildCout=(uintptr_t)cOut;
+        *outChildReq=(uintptr_t)cReq;
+        *outChildRsp=(uintptr_t)cRsp;
+        *outChildInitrd=(uintptr_t)cInitrd;
+        *outChildRamSec=(uintptr_t)cRam;
+        *outBrokerWaitHandle=(uintptr_t)bWait;
+        *outLocalBrokerWaitHandle=(uintptr_t)lWait;
+        return 1;
+    }catch(const std::exception &e){fprintf(stderr,"[pool] activate: %s\n",e.what());return 0;}
+}
+extern "C" __declspec(dllexport) int chrix_query_worker_metrics_ex(void *handle,unsigned long long *affinityOut,unsigned *priorityOut,unsigned *elevatedOut,unsigned *pidOut,unsigned *ioPrioOut,unsigned *wsBoostOut){
+    auto s=(Session*)handle;if(!s)return 0;
+    if(affinityOut)*affinityOut=s->appliedAffinity;
+    if(priorityOut)*priorityOut=s->appliedPriority;
+    if(elevatedOut)*elevatedOut=s->workerElevated;
+    if(pidOut)*pidOut=s->workerPid;
+    if(ioPrioOut)*ioPrioOut=s->appliedIoPriority;
+    if(wsBoostOut)*wsBoostOut=s->workingSetBoosted;
+    return 1;
 }
 extern "C" __declspec(dllexport) void *chrix_launch_owned(const GUID *id,HANDLE guardian,uintptr_t ownerJob,const wchar_t *arguments,unsigned ram,unsigned machine,HANDLE in,HANDLE out,HANDLE req,HANDLE rsp){
     return chrix_launch_owned_ex(id,guardian,ownerJob,arguments,ram,machine,in,out,req,rsp,nullptr);

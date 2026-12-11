@@ -3,9 +3,28 @@
 // receipts, prefix scans or recursive directory removal. Handles, not names, prove ownership.
 static std::wstring id_text(const GUID &id){wchar_t b[40];check(StringFromGUID2(id,b,40)==39,"session GUID");return std::wstring(b+1,36);}
 static std::wstring profile_name(const GUID &id){return L"Chrix.Local."+id_text(id);}
-static fs::path stage_path(const GUID &id){return fs::temp_directory_path()/(L"chrix-worker-"+id_text(id));}
+static fs::path stage_base_dir(){
+    wchar_t env[2048];
+    DWORD n=GetEnvironmentVariableW(L"CHRIX_STAGE_ROOT",env,2048);
+    if(n>0&&n<2048){
+        fs::path p(env,env+n);
+        DWORD a=GetFileAttributesW(p.c_str());
+        if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_DIRECTORY)&&!(a&FILE_ATTRIBUTE_REPARSE_POINT))return p;
+    }
+    return fs::temp_directory_path();
+}
+static fs::path stage_path(const GUID &id){return stage_base_dir()/(L"chrix-worker-"+id_text(id));}
 static void open_file(H &h,const fs::path &p,DWORD access,DWORD sharing,DWORD mode,DWORD flags){
     HANDLE f=CreateFileW(p.c_str(),access,sharing,nullptr,mode,flags,nullptr);check(f!=INVALID_HANDLE_VALUE,"open owned object");h.v=f;}
+static void open_file_dacl(H &h,const fs::path &p,DWORD access,DWORD sharing,DWORD mode,DWORD flags,const std::wstring &owner,const std::wstring &reader){
+    std::wstring spec=L"D:P(A;;FA;;;SY)(A;;FA;;;"+owner+L")";
+    if(!reader.empty())spec+=L"(A;;FRFX;;;"+reader+L")";
+    PSECURITY_DESCRIPTOR sd=nullptr;check(!!ConvertStringSecurityDescriptorToSecurityDescriptorW(spec.c_str(),SDDL_REVISION_1,&sd,nullptr),"stage file SDDL");
+    SECURITY_ATTRIBUTES sa{sizeof(sa),sd,FALSE};
+    HANDLE f=CreateFileW(p.c_str(),access,sharing,&sa,mode,flags,nullptr);
+    DWORD err=GetLastError();LocalFree(sd);SetLastError(err);
+    check(f!=INVALID_HANDLE_VALUE,"create owned object");h.v=f;
+}
 static BY_HANDLE_FILE_INFORMATION identity(HANDLE file,bool dir){BY_HANDLE_FILE_INFORMATION i{};
     check(!!GetFileInformationByHandle(file,&i)&&!(i.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&
           !!(i.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)==dir&&(dir||i.nNumberOfLinks==1),"unexpected object or link");return i;}
@@ -20,7 +39,7 @@ static void unlink_handle(H &h,ULONGLONG deadline){FILE_DISPOSITION_INFO info{TR
 struct OwnedStage {
     struct File{fs::path name;BY_HANDLE_FILE_INFORMATION id{};H pin;bool removed=false;};
     GUID id{};std::wstring owner,reader,name;fs::path path;PSID sid=nullptr;bool ownsProfile=false,createdStage=false;
-    H stage,profileDir;std::vector<std::unique_ptr<File>> files;
+    H stage,profileDir;std::vector<std::unique_ptr<File>> files;std::vector<std::unique_ptr<H>> externalPins;
     ~OwnedStage(){if(sid)FreeSid(sid);} // no blind destructor retry or sweeping of an old path
     static bool has_ac_rx(const fs::path &p){
         PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;std::wstring s=p.wstring();
@@ -44,35 +63,40 @@ struct OwnedStage {
     }
     void write_text(const wchar_t *leaf,const std::string &content){
         H out;auto entry=std::make_unique<File>();entry->name=path/leaf;
-        open_file(out,entry->name,GENERIC_WRITE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,CREATE_NEW,FILE_ATTRIBUTE_NORMAL);
+        open_file_dacl(out,entry->name,GENERIC_WRITE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,owner,reader);
         entry->id=identity(out.v,false);files.push_back(std::move(entry));auto &f=*files.back();
         DWORD w=0;check(!!WriteFile(out.v,content.data(),(DWORD)content.size(),&w,nullptr)&&w==content.size(),"write stage text");
-        acl(f.name,owner,reader);out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
         check(same(f.id,identity(f.pin.v,false)),"stage text changed");
     }
-    void stage_aot(const fs::path &aot){
-        // Zero-copy read-execute sharing for immutable chrix-aot.dll: avoids copying 50-170 MiB on every
-        // lightweight boot while keeping AppContainer strictly read-execute-only and non-reparse verified.
-        H in;open_file(in,aot,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
-        identity(in.v,false);in.close();
-        if(!has_ac_rx(aot)){try{acl(aot,owner,L"AC");}catch(...){}}
-        if(has_ac_rx(aot)){
-            std::wstring ws=fs::canonical(aot).wstring();
+    void stage_readonly_ref(const fs::path &src,const wchar_t *pathLeaf,const wchar_t *copyLeaf){
+        // Zero-copy read-execute sharing for immutable large runtime files (chrix-aot.dll,
+        // chrix-kernel.dll, optional initrd): pins a non-reparse FILE_SHARE_READ handle for the
+        // session lifetime while keeping AppContainer strictly FRFX-only. Falls back to copy if ACL fails.
+        {H probe;open_file(probe,src,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+         identity(probe.v,false);}
+        if(!has_ac_rx(src)){try{acl(src,owner,L"AC");}catch(...){}}
+        if(has_ac_rx(src)){
+            auto pin=std::make_unique<H>();
+            open_file(*pin,src,GENERIC_READ|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+            identity(pin->v,false);
+            std::wstring ws=fs::canonical(src).wstring();
             int need=WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),nullptr,0,nullptr,nullptr);
             if(need>0){std::string utf8((size_t)need,'\0');
                 if(WideCharToMultiByte(CP_UTF8,0,ws.data(),(int)ws.size(),utf8.data(),need,nullptr,nullptr)==need){
-                    write_text(L"aot.path",utf8);return;}}
+                    externalPins.push_back(std::move(pin));
+                    write_text(pathLeaf,utf8);return;}}
         }
-        copy(aot,L"chrix-aot.dll");
+        copy(src,copyLeaf);
     }
     void copy(const fs::path &src,const wchar_t *leaf){
         H in,out;open_file(in,src,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN);
         auto entry=std::make_unique<File>();entry->name=path/leaf;
-        open_file(out,entry->name,GENERIC_WRITE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,CREATE_NEW,FILE_ATTRIBUTE_NORMAL);
+        open_file_dacl(out,entry->name,GENERIC_WRITE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,owner,reader);
         entry->id=identity(out.v,false);files.push_back(std::move(entry));auto &f=*files.back();
-        BYTE b[65536];DWORD n,w;for(;;){check(!!ReadFile(in.v,b,sizeof(b),&n,nullptr),"read stage input");if(!n)break;
-            check(!!WriteFile(out.v,b,n,&w,nullptr)&&w==n,"copy stage file");}
-        acl(f.name,owner,reader);out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        std::vector<BYTE> b(262144);DWORD n,w;for(;;){check(!!ReadFile(in.v,b.data(),(DWORD)b.size(),&n,nullptr),"read stage input");if(!n)break;
+            check(!!WriteFile(out.v,b.data(),n,&w,nullptr)&&w==n,"copy stage file");}
+        out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
         check(same(f.id,identity(f.pin.v,false)),"stage file changed");
     }
     void prepare(const fs::path &base,const fs::path &initrd,unsigned machine,const wchar_t *kernelOverride=nullptr,const wchar_t *aotOverride=nullptr,unsigned flags=0){
@@ -92,15 +116,20 @@ struct OwnedStage {
         identity(stage.v,true);
         for(auto f:{L"Chrix.Worker.exe",L"chrix-device-shim.dll"})copy(base/f,f);
         if(!fs::exists(base/L"self-contained-v1"))for(auto f:{L"Chrix.Worker.dll",L"Chrix.Worker.runtimeconfig.json",L"Chrix.Worker.deps.json"})copy(base/f,f);
-        if(kernelOverride&&*kernelOverride)copy(fs::path(kernelOverride),L"chrix-kernel.dll");
-        else copy((machine==62?base.parent_path()/L"x64":base)/L"chrix-kernel.dll",L"chrix-kernel.dll");
+        fs::path ksrc=(kernelOverride&&*kernelOverride)?fs::path(kernelOverride):(machine==62?base.parent_path()/L"x64":base)/L"chrix-kernel.dll";
+        stage_readonly_ref(ksrc,L"kernel.path",L"chrix-kernel.dll");
         if(machine==62){
-            if(aotOverride&&*aotOverride&&fs::exists(fs::path(aotOverride)))stage_aot(fs::path(aotOverride));
-            else{auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_aot(aot);}
+            if(aotOverride&&*aotOverride&&fs::exists(fs::path(aotOverride)))stage_readonly_ref(fs::path(aotOverride),L"aot.path",L"chrix-aot.dll");
+            else{auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_readonly_ref(aot,L"aot.path",L"chrix-aot.dll");}
         }
-        copy(initrd,L"boot.cpio");
+        if(!(flags&4u)){
+            if(flags&2u)stage_readonly_ref(initrd,L"initrd.path",L"boot.cpio");
+            else copy(initrd,L"boot.cpio");
+        }
     }
     bool retire(){bool ok=true;auto deadline=GetTickCount64()+10000; // a terminated PE mapping may still be winding down
+        for(auto &p:externalPins)p->close();
+        externalPins.clear();
         for(auto &f:files)if(!f->removed)try{f->pin.close();H h;
             for(;;){auto file=CreateFileW(f->name.c_str(),DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
                 if(file!=INVALID_HANDLE_VALUE){h.v=file;break;}auto e=GetLastError();if(!retiring(e,deadline)){SetLastError(e);check(false,"open retiring stage file");}Sleep(40);}

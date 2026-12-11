@@ -11,6 +11,8 @@ def once(a,b):
     if s.count(a)!=1:raise ValueError('pinned G2 shim changed: '+a)
     s=s.replace(a,b)
 once('(uintptr_t)img!=0x17ff0000||','');once('d->base!=0x18000000','d->base!=(uintptr_t)img+65536')
+once('wcscpy_s(slash+1,32768-(slash+1-path),L"chrix-kernel.dll");','chrix_resolve_kernel_path(path,32768,slash);')
+once('HMODULE img=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);if(!img)return load_error("loading statically linked kernel image");','HMODULE img=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);if(!img)return load_error("loading statically linked kernel image");\n    (void)g3_prefetch_module(img);')
 once('if(start>=end||VirtualAlloc((void*)start,end-start,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)!=(void*)start)return load_error("guest RAM unavailable");','uintptr_t prefix=start-d->base, bytes=(uintptr_t)mib<<20; if(prefix>=bytes)return 252; void *heap=chrix_alloc_guest_ram(bytes-prefix,args);if(!heap)return load_error("guest RAM unavailable"); start=(uintptr_t)heap;end=start+bytes-prefix;')
 once('ops=(struct g1_host_ops){host_clock,host_write,host_read,host_idle,host_entropy,host_halt,host_switch,host_block,{0,0},start-d->base,end-d->base,cmdline,archive,length};','ops=(struct g1_host_ops){host_clock,host_write_smp,host_read,host_idle_smp,host_entropy,host_halt_smp,host_switch,host_block,{0,0},prefix,bytes,cmdline,archive,length,start-prefix,host_vcpu_tls,host_cpu_count,host_cpu_start,host_stack_drop,host_atomic_wait32,host_atomic_notify};')
 once('vcpu=1 guest=arm64 ram=%u MiB\\n",mib','vcpu=%u guest=%s ram=%u MiB largePages=%d\\n",smp_cpus,machine==62?"amd64":"arm64",mib,g_large_pages_active')

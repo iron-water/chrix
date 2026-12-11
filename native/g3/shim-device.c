@@ -30,6 +30,58 @@ __declspec(dllexport) int g3_set_ram_section(void *section_handle){
 }
 __declspec(dllexport) int g3_large_pages_active(void){return g_large_pages_active;}
 __declspec(dllexport) size_t g3_large_page_size(void){return g_large_page_bytes;}
+typedef struct chrix_win32_mem_range { PVOID VirtualAddress; SIZE_T NumberOfBytes; } chrix_win32_mem_range;
+typedef BOOL (WINAPI *ChrixPrefetchVmFn)(HANDLE,ULONG_PTR,chrix_win32_mem_range*,ULONG);
+__declspec(dllexport) int g3_prefetch_module(void *hmod){
+    if(!hmod)return 0;
+    HMODULE k32=GetModuleHandleW(L"kernel32.dll");
+    if(!k32)return 0;
+    ChrixPrefetchVmFn fn=(ChrixPrefetchVmFn)GetProcAddress(k32,"PrefetchVirtualMemory");
+    if(!fn)return 0;
+    chrix_win32_mem_range ranges[16];
+    ULONG_PTR count=0;
+    uintptr_t cur=(uintptr_t)hmod;
+    MEMORY_BASIC_INFORMATION m;
+    while(count<16&&VirtualQuery((void*)cur,&m,sizeof(m))==sizeof(m)&&m.AllocationBase==hmod){
+        if(m.State==MEM_COMMIT&&(m.Protect==PAGE_EXECUTE_READ||m.Protect==PAGE_READONLY)&&m.RegionSize>0){
+            ranges[count].VirtualAddress=m.BaseAddress;
+            ranges[count].NumberOfBytes=m.RegionSize;
+            count++;
+        }
+        if(m.RegionSize==0||cur+m.RegionSize<cur)break;
+        cur=(uintptr_t)m.BaseAddress+m.RegionSize;
+    }
+    if(count==0)return 0;
+    return fn(GetCurrentProcess(),count,ranges,0)?1:0;
+}
+static int chrix_read_path_file(const wchar_t *filePath,wchar_t *outPath,size_t cap){
+    HANDLE h=CreateFileW(filePath,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(h==INVALID_HANDLE_VALUE)return 0;
+    char buf[4096];DWORD got=0;
+    BOOL ok=ReadFile(h,buf,sizeof(buf)-1,&got,NULL);
+    CloseHandle(h);
+    if(!ok||got==0)return 0;
+    while(got>0&&(buf[got-1]=='\r'||buf[got-1]=='\n'||buf[got-1]==' '||buf[got-1]=='\t'))got--;
+    buf[got]='\0';
+    if(got<3)return 0;
+    int wn=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,buf,(int)got,outPath,(int)(cap-1));
+    if(wn<=2||(size_t)wn>=cap)return 0;
+    outPath[wn]=L'\0';
+    // Accept only absolute canonical paths (\\?\... or X:\...).
+    if((outPath[0]==L'\\'&&outPath[1]==L'\\'&&outPath[2]==L'?'&&outPath[3]==L'\\')||
+       (((outPath[0]>=L'A'&&outPath[0]<=L'Z')||(outPath[0]>=L'a'&&outPath[0]<=L'z'))&&outPath[1]==L':'&&outPath[2]==L'\\'))
+        return 1;
+    return 0;
+}
+static void chrix_resolve_kernel_path(wchar_t *path,size_t cap,wchar_t *slash){
+    wchar_t refPath[4096];
+    wcscpy_s(slash+1,cap-(size_t)(slash+1-path),L"kernel.path");
+    if(chrix_read_path_file(path,refPath,4096)){
+        wcscpy_s(path,cap,refPath);
+        return;
+    }
+    wcscpy_s(slash+1,cap-(size_t)(slash+1-path),L"chrix-kernel.dll");
+}
 static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
     g_large_pages_active=0;g_large_page_bytes=0;
     size_t lp_min=GetLargePageMinimum();

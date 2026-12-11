@@ -402,6 +402,7 @@ internal static class CloudFiles
             try
             {
                 guest.EnsureHelpers();
+                try { _ = guest.List(""); } catch { }
             }
             catch (Exception e)
             {

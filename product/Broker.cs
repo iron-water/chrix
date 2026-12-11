@@ -40,7 +40,9 @@ internal sealed record BootPlan(
     bool FastNetwork = false,
     bool AdminFirewall = false,
     string? EtwDir = null,
-    string? SharedAotName = null);
+    string? SharedAotName = null,
+    bool GcLargePages = false,
+    bool WinTun = false);
 
 internal static class Broker
 {
@@ -69,7 +71,7 @@ internal static class Broker
     static extern nint chrix_launch_owned_ex(in Guid session, SafeProcessHandle guardian, nuint ownerJob, string arguments, uint ram, uint machine, nint input, nint output, nint requests, nint responses, in ChrixLaunchOpts opts);
 
     [DllImport("chrix-job", ExactSpelling = true)]
-    static extern int chrix_query_worker_metrics(nint session, out ulong affinityOut, out uint priorityOut, out uint elevatedOut, out uint pidOut);
+    static extern int chrix_query_worker_metrics_ex(nint session, out ulong affinityOut, out uint priorityOut, out uint elevatedOut, out uint pidOut, out uint ioPrioOut, out uint wsBoostOut);
 
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern uint chrix_wait(nint session, uint milliseconds, out uint code);
@@ -77,11 +79,33 @@ internal static class Broker
     [DllImport("chrix-job", ExactSpelling = true)]
     static extern void chrix_close(nint session);
 
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern uint WaitForSingleObject(nint handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool GetExitCodeProcess(nint process, out uint exitCode);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool CloseHandle(nint handle);
+
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileMappingW(nint file, ref SecurityAttributes sa, uint protect, uint maxHigh, uint maxLow, string? name);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     static extern nuint GetLargePageMinimum();
+
+    static bool VerifyImmutableDigest(string path, Stream openedStream, string expectedSha256, out bool fastHit)
+    {
+        fastHit = false;
+        bool? svc = SharedCacheService.TryFastVerifyFile(path, expectedSha256);
+        if (svc.HasValue)
+        {
+            fastHit = svc.Value;
+            return svc.Value;
+        }
+        openedStream.Position = 0;
+        return Convert.ToHexString(SHA256.HashData(openedStream)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
+    }
 
     static SafeFileHandle? TryCreateLargePageSection(uint ramMiB)
     {
@@ -125,9 +149,12 @@ internal static class Broker
         }
 
         using var admission = Admission.Take(p.Ram);
+        bool fastVerifyAny = false;
         using var init = File.OpenRead(p.Initrd);
-        if (!Convert.ToHexString(SHA256.HashData(init)).Equals(p.Digest, StringComparison.OrdinalIgnoreCase))
+        if (!VerifyImmutableDigest(p.Initrd, init, p.Digest, out bool initFast))
             throw new InvalidDataException("initramfs digest mismatch");
+        fastVerifyAny |= initFast;
+        init.Position = 0;
 
         IBlock? roBlock = null; RangeBlock? rangeBlock = null;
         try
@@ -143,11 +170,12 @@ internal static class Broker
             }
             else if (p.Lower != null)
             {
-                var ro = new FileStream(p.Lower, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var ro = new FileStream(p.Lower, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                 try
                 {
-                    if (!Convert.ToHexString(SHA256.HashData(ro)).Equals(p.LowerHash, StringComparison.OrdinalIgnoreCase))
+                    if (p.LowerHash == null || !VerifyImmutableDigest(p.Lower, ro, p.LowerHash, out bool lowerFast))
                         throw new InvalidDataException("root image digest mismatch");
+                    fastVerifyAny |= lowerFast;
                     roBlock = new FileBlock(ro, true);
                 }
                 catch { ro.Dispose(); throw; }
@@ -166,122 +194,235 @@ internal static class Broker
             uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
             if (p.KernelPath != null)
             {
-                if (p.KernelSha256 == null || p.KernelSha256.Length != 64 || !Program.Hash(p.KernelPath).Equals(p.KernelSha256, StringComparison.OrdinalIgnoreCase))
+                if (p.KernelSha256 == null || p.KernelSha256.Length != 64)
                     throw new InvalidDataException("staged kernel digest mismatch");
+                using var kf = File.OpenRead(p.KernelPath);
+                if (!VerifyImmutableDigest(p.KernelPath, kf, p.KernelSha256, out bool kFast))
+                    throw new InvalidDataException("staged kernel digest mismatch");
+                fastVerifyAny |= kFast;
             }
 
             // Optional Broker-owned 2 MiB large-page section: Worker gets ONLY this anonymous RAM handle, zero SeLockMemoryPrivilege.
-            bool wantLargePages = p.LargePages || HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
+            bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
+            bool wantLargePages = p.LargePages || hasLpPriv;
             using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
             bool largePageBacked = ramSection != null;
             if (p.LargePages && !largePageBacked)
                 Console.Error.WriteLine("[memory] large-pages requested but SeLockMemoryPrivilege unavailable; falling back to 4 KiB pages (Tier 0 baseline)");
 
-            using var owner = RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn);
+            bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
+            bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
+            bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
+            bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated;
+            if (p.GcLargePages && !gcLargePages)
+                Console.Error.WriteLine("[memory] gc-large-pages skipped (requires non-elevated SeLockMemoryPrivilege on Worker token; falling back to 4 KiB GC pages)");
+
+            uint launchFlags =
+                ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
+                | (gcLargePages ? 2u : 0u)
+                | (hasPrioPriv ? 4u : 0u)
+                | (boostWs ? 8u : 0u);
+
+            string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
             using var share = p.Share == null ? null : new NinePShare(p.Share, p.ShareWrite);
 
-            string netExe = Path.Combine(p.Runtime, "chrix-net.exe");
-            using var adminFw = p.Network ? AdminNetworkScope.Activate(owner.Id, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn) : null;
-            bool fastNet = p.FastNetwork || (brokerElevated && p.AdminOptIn);
-            using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet) : null;
-
-            using var hostCmd = p.AllowHostCmds != null ? new HostCommandBroker() : null;
-            if (hostCmd != null) foreach (var spec in p.AllowHostCmds!) hostCmd.RegisterSpec(spec);
-            using var shm = p.AllowShm ? new ShmStore() : null;
-            using var etw = !string.IsNullOrWhiteSpace(p.EtwDir) ? AdminEtwSession.Start(p.EtwDir, p.InstanceId ?? owner.Id.ToString("N")[..8]) : null;
-
-            using var cin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
-            using var cout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
-            using var req = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
-            using var rsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
-
             Guid epoch = Guid.NewGuid();
-            var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
-            if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
-            if (shm != null) session.OnRevokeShm = shm.Revoke;
-            if (control != null)
+            // Try claiming a pre-warmed single-use zero-capability AppContainer standby worker first
+            // using NON-inheritable pipes (DuplicateHandle does not require inheritance). If unavailable,
+            // fall through to cold launch where RuntimeOwner starts BEFORE inheritable pipes are created
+            // so the guardian never inherits the worker's pipe ends.
+            AnonymousPipeServerStream? warmCin = null, warmCout = null, warmReq = null, warmRsp = null;
+            WarmClaimResult? warmClaim = null;
+            if (p.KernelPath == null && !gcLargePages && !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal))
             {
-                control.Revoke = kind => { if (kind == "network") adminFw?.Dispose(); session.Revoke(kind); };
-                control.Resize = session.Resize; control.HostCmd = hostCmd; control.Shm = shm;
-            }
-            if (control != null && p.Observe)
-            {
-                string kernel = Program.Hash(Path.Combine(p.Runtime, "chrix-kernel.dll"));
-                byte[]? sample = null; session.Observe = z => Volatile.Write(ref sample, z);
-                control.Observation = () => { var z = Volatile.Read(ref sample); return session.Observe == null || z == null ? null : System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { kernelSha256 = kernel, executionExits = BinaryPrimitives.ReadUInt64LittleEndian(z), syscalls = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(8)), pageFaults = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(16)) }); };
-            }
-
-            var launchOpts = new ChrixLaunchOpts
-            {
-                Size = (uint)Marshal.SizeOf<ChrixLaunchOpts>(),
-                Flags = (brokerElevated && p.AdminOptIn) ? 1u : 0u,
-                RamSection = ramSection != null ? ramSection.DangerousGetHandle() : 0,
-                AffinityMask = sched.AffinityMask,
-                PriorityClass = sched.PriorityClass,
-                CpuRateCapPct = sched.CpuRateCapPct,
-                IoPriority = sched.IoPriority,
-                MemPriority = sched.MemPriority
-            };
-
-            string args = $"{p.Digest} \"{p.Cmdline}\" {p.Ram} {p.Mode} {epoch:N} {machine}";
-            nint job = chrix_launch_owned_ex(owner.Id, owner.Guardian, owner.RemoteJob, args, p.Ram, machine, cin.ClientSafePipeHandle.DangerousGetHandle(), cout.ClientSafePipeHandle.DangerousGetHandle(), req.ClientSafePipeHandle.DangerousGetHandle(), rsp.ClientSafePipeHandle.DangerousGetHandle(), in launchOpts);
-            if (job == 0) throw new IOException("isolated worker launch refused");
-            // Release broker copy of large-page section handle immediately; worker holds its inherited mapping.
-            ramSection?.Dispose();
-
-            ulong appliedAff = 0; uint appliedPrio = 0, workerElev = 0, workerPid = 0;
-            chrix_query_worker_metrics(job, out appliedAff, out appliedPrio, out workerElev, out workerPid);
-
-            Task? rpc = null, reader = null; uint exit = 255;
-            try
-            {
-                cin.DisposeLocalCopyOfClientHandle(); cout.DisposeLocalCopyOfClientHandle(); req.DisposeLocalCopyOfClientHandle(); rsp.DisposeLocalCopyOfClientHandle();
-                rpc = Task.Run(() => session.Serve(req, rsp));
-                reader = Task.Run(() => cout.CopyTo(output));
-                bool keys = !Console.IsInputRedirected; bool old = false;
-                if (keys) { old = Console.TreatControlCAsInput; Console.TreatControlCAsInput = true; }
-                try
+                string pipeName = Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+                if (HostCapabilities.IsNamedPipeReachable(pipeName))
                 {
-                    if (!keys) _ = Task.Run(async () => { try { await input.CopyToAsync(cin); cin.Close(); } catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } });
-                    long deadline = Environment.TickCount64 + p.Timeout * 1000L;
-                    for (; ; )
+                    warmCin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+                    warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                    warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                    warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+                    warmClaim = SharedCacheService.TryClaimWarmWorker(
+                        p.Runtime, sharedAotPath, machine, p.Ram,
+                        p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
+                        warmCin.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmCout.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmReq.ClientSafePipeHandle.DangerousGetHandle(),
+                        warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
+                        init.SafeFileHandle.DangerousGetHandle(),
+                        ramSection != null ? ramSection.DangerousGetHandle() : 0,
+                        sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName);
+                    if (warmClaim == null)
                     {
-                        cancel.ThrowIfCancellationRequested();
-                        if (rpc.IsFaulted) rpc.GetAwaiter().GetResult();
-                        if (reader.IsFaulted) reader.GetAwaiter().GetResult();
-                        if (keys)
-                        {
-                            if (!Console.IsOutputRedirected) session.Resize(Math.Clamp(Console.WindowWidth, 1, 1024), Math.Clamp(Console.WindowHeight, 1, 1024));
-                            while (Console.KeyAvailable)
-                            {
-                                var k = Console.ReadKey(true);
-                                string text = k.Key switch { ConsoleKey.Enter => "\r", ConsoleKey.Backspace => "\x7f", ConsoleKey.UpArrow => "\x1b[A", ConsoleKey.DownArrow => "\x1b[B", ConsoleKey.RightArrow => "\x1b[C", ConsoleKey.LeftArrow => "\x1b[D", _ => k.KeyChar.ToString() };
-                                cin.Write(System.Text.Encoding.UTF8.GetBytes(text)); cin.Flush();
-                            }
-                        }
-                        uint result = chrix_wait(job, keys ? 15u : 100u, out exit);
-                        if (result == 0) break;
-                        if (result != 258) throw new IOException("wait failed");
-                        if (Environment.TickCount64 >= deadline) throw new TimeoutException("guest deadline");
+                        warmCin.Dispose(); warmCout.Dispose(); warmReq.Dispose(); warmRsp.Dispose();
+                        warmCin = warmCout = warmReq = warmRsp = null;
                     }
                 }
-                finally { if (keys) Console.TreatControlCAsInput = old; }
+            }
+
+            // On cold launch, start RuntimeOwner BEFORE spawning chrix-net.exe and BEFORE creating inheritable
+            // pipes so broker + helper + worker share the guardian's lifetime Job without leaking pipe ends.
+            using var owner = warmClaim != null
+                ? null
+                : RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot);
+
+            string netExe = Path.Combine(p.Runtime, "chrix-net.exe");
+            Guid netSessionId = owner?.Id ?? Guid.NewGuid();
+            Task? rpc = null, reader = null; uint exit = 255;
+            bool warmEnteredWait = false;
+            try
+            {
+                string? winTunDll = null;
+                if (p.Network && p.WinTun)
+                {
+                    winTunDll = AdminNetworkScope.RequireSignedWinTun(p.AdminOptIn);
+                }
+                using var adminFw = p.Network ? AdminNetworkScope.Activate(netSessionId, netExe, p.Forwards, p.AdminFirewall, p.AdminOptIn, winTunDll != null) : null;
+                bool fastNet = p.FastNetwork || winTunDll != null || (brokerElevated && p.AdminOptIn);
+                using var net = p.Network ? new NetworkBackend(netExe, p.Forwards, fastNet, winTunDll, adminFw?.WinTunAdapterName) : null;
+
+                using var hostCmd = p.AllowHostCmds != null ? new HostCommandBroker() : null;
+                if (hostCmd != null) foreach (var spec in p.AllowHostCmds!) hostCmd.RegisterSpec(spec);
+                using var shm = p.AllowShm ? new ShmStore() : null;
+                using var etw = !string.IsNullOrWhiteSpace(p.EtwDir) ? AdminEtwSession.Start(p.EtwDir, p.InstanceId ?? netSessionId.ToString("N")[..8]) : null;
+
+                using var cin = warmCin ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+                using var cout = warmCout ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+                using var req = warmReq ?? new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+                using var rsp = warmRsp ?? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+                warmCin = warmCout = warmReq = warmRsp = null;
+
+                var session = new ResourceSession(roBlock, rw == null ? null : new FileBlock(rw, false), share, epoch, control != null ? control.Service : b => b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8) ? b : "DENY"u8.ToArray(), net, hostCmd != null ? hostCmd.DispatchGuest : null, shm != null ? b => shm.Handle(b, fromGuest: true) : null, p.Cpus);
+                if (hostCmd != null) session.OnRevokeHostCmd = hostCmd.RevokeAll;
+                if (shm != null) session.OnRevokeShm = shm.Revoke;
+                if (control != null)
+                {
+                    control.Revoke = kind => { if (kind == "network") adminFw?.Dispose(); session.Revoke(kind); };
+                    control.Resize = session.Resize; control.HostCmd = hostCmd; control.Shm = shm;
+                }
+                if (control != null && p.Observe)
+                {
+                    string kernel = Program.Hash(Path.Combine(p.Runtime, "chrix-kernel.dll"));
+                    byte[]? sample = null; session.Observe = z => Volatile.Write(ref sample, z);
+                    control.Observation = () => { var z = Volatile.Read(ref sample); return session.Observe == null || z == null ? null : System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { kernelSha256 = kernel, executionExits = BinaryPrimitives.ReadUInt64LittleEndian(z), syscalls = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(8)), pageFaults = BinaryPrimitives.ReadUInt64LittleEndian(z.AsSpan(16)) }); };
+                }
+
+                nint job = 0;
+                ulong appliedAff = 0; uint appliedPrio = 0, workerElev = 0, workerPid = 0, appliedIoPrio = 0, wsBoosted = 0;
+                if (warmClaim != null)
+                {
+                    appliedAff = warmClaim.AppliedAffinity;
+                    appliedPrio = warmClaim.AppliedPriority;
+                    workerElev = warmClaim.WorkerElevated;
+                    workerPid = warmClaim.WorkerPid;
+                    appliedIoPrio = warmClaim.AppliedIoPriority;
+                    wsBoosted = warmClaim.WorkingSetBoosted;
+                    ramSection?.Dispose();
+                }
+                else
+                {
+                    var launchOpts = new ChrixLaunchOpts
+                    {
+                        Size = (uint)Marshal.SizeOf<ChrixLaunchOpts>(),
+                        Flags = launchFlags,
+                        RamSection = ramSection != null ? ramSection.DangerousGetHandle() : 0,
+                        AffinityMask = sched.AffinityMask,
+                        PriorityClass = sched.PriorityClass,
+                        CpuRateCapPct = sched.CpuRateCapPct,
+                        IoPriority = sched.IoPriority,
+                        MemPriority = sched.MemPriority
+                    };
+                    string args = $"{p.Digest} \"{p.Cmdline}\" {p.Ram} {p.Mode} {epoch:N} {machine}";
+                    job = chrix_launch_owned_ex(owner!.Id, owner.Guardian, owner.RemoteJob, args, p.Ram, machine, cin.ClientSafePipeHandle.DangerousGetHandle(), cout.ClientSafePipeHandle.DangerousGetHandle(), req.ClientSafePipeHandle.DangerousGetHandle(), rsp.ClientSafePipeHandle.DangerousGetHandle(), in launchOpts);
+                    if (job == 0) throw new IOException("isolated worker launch refused");
+                    // Release broker copy of large-page section handle immediately; worker holds its inherited mapping.
+                    ramSection?.Dispose();
+                    chrix_query_worker_metrics_ex(job, out appliedAff, out appliedPrio, out workerElev, out workerPid, out appliedIoPrio, out wsBoosted);
+                }
+
+                warmEnteredWait = true;
+                try
+                {
+                    cin.DisposeLocalCopyOfClientHandle(); cout.DisposeLocalCopyOfClientHandle(); req.DisposeLocalCopyOfClientHandle(); rsp.DisposeLocalCopyOfClientHandle();
+                    rpc = Task.Run(() => session.Serve(req, rsp));
+                    reader = Task.Run(() => cout.CopyTo(output));
+                    bool keys = !Console.IsInputRedirected; bool old = false;
+                    if (keys) { old = Console.TreatControlCAsInput; Console.TreatControlCAsInput = true; }
+                    try
+                    {
+                        if (!keys) _ = Task.Run(async () => { try { await input.CopyToAsync(cin); cin.Close(); } catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } });
+                        long deadline = Environment.TickCount64 + p.Timeout * 1000L;
+                        for (; ; )
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            if (rpc.IsFaulted) rpc.GetAwaiter().GetResult();
+                            if (reader.IsFaulted) reader.GetAwaiter().GetResult();
+                            if (keys)
+                            {
+                                if (!Console.IsOutputRedirected) session.Resize(Math.Clamp(Console.WindowWidth, 1, 1024), Math.Clamp(Console.WindowHeight, 1, 1024));
+                                while (Console.KeyAvailable)
+                                {
+                                    var k = Console.ReadKey(true);
+                                    string text = k.Key switch { ConsoleKey.Enter => "\r", ConsoleKey.Backspace => "\x7f", ConsoleKey.UpArrow => "\x1b[A", ConsoleKey.DownArrow => "\x1b[B", ConsoleKey.RightArrow => "\x1b[C", ConsoleKey.LeftArrow => "\x1b[D", _ => k.KeyChar.ToString() };
+                                    cin.Write(System.Text.Encoding.UTF8.GetBytes(text)); cin.Flush();
+                                }
+                            }
+                            uint waitMs = keys ? 15u : 100u;
+                            uint result;
+                            if (warmClaim != null)
+                            {
+                                result = WaitForSingleObject(warmClaim.WorkerWaitHandle, waitMs);
+                                if (result == 0)
+                                {
+                                    if (!GetExitCodeProcess(warmClaim.WorkerWaitHandle, out exit)) throw new IOException("warm worker exit code failed");
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                result = chrix_wait(job, waitMs, out exit);
+                                if (result == 0) break;
+                            }
+                            if (result != 258) throw new IOException("wait failed");
+                            if (Environment.TickCount64 >= deadline) throw new TimeoutException("guest deadline");
+                        }
+                    }
+                    finally { if (keys) Console.TreatControlCAsInput = old; }
+                }
+                finally
+                {
+                    if (warmClaim != null)
+                    {
+                        SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
+                        CloseHandle(warmClaim.WorkerWaitHandle);
+                    }
+                    else if (job != 0)
+                    {
+                        chrix_close(job); // Closing the job wakes the pipe services and cannot leave a detached worker.
+                    }
+                    if (reader != null && !reader.Wait(10000)) throw new IOException("output drain timed out");
+                    if (rpc != null && !rpc.Wait(10000)) throw new IOException("resource drain timed out");
+                    if (etw != null) etw.StopAndWriteRedactedSummary(new { workerPid, cpus = p.Cpus, ramMiB = p.Ram, mode = p.Mode, exit });
+                }
+
+                if (rangeBlock != null) Console.Error.WriteLine($"[range] fetchedChunks={rangeBlock.FetchedChunks} cacheHits={rangeBlock.CacheHitChunks} fetchedBytes={rangeBlock.FetchedBytes} sparse={rangeBlock.IsSparseFile}");
+                if (hostCmd != null || shm != null) Console.Error.WriteLine($"[ipc] hostCmdAllowed={hostCmd?.AllowedCalls ?? 0} hostCmdDenied={hostCmd?.DeniedCalls ?? 0} shmOps={shm?.GuestOps ?? 0} shmDenied={shm?.DeniedOps ?? 0}");
+                string tier = (brokerElevated && p.AdminOptIn)
+                    ? "admin-accelerated"
+                    : ((largePageBacked || sharedAotPath != null || sched.AffinityMask != 0 || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
+                string netMode = net == null ? "none" : net.TransportMode;
+                Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode}");
+                return unchecked((int)exit);
             }
             finally
             {
-                chrix_close(job); // Closing the job wakes the pipe services and cannot leave a detached worker.
-                if (reader != null && !reader.Wait(10000)) throw new IOException("output drain timed out");
-                if (rpc != null && !rpc.Wait(10000)) throw new IOException("resource drain timed out");
-                if (etw != null) etw.StopAndWriteRedactedSummary(new { workerPid, cpus = p.Cpus, ramMiB = p.Ram, mode = p.Mode, exit });
+                warmCin?.Dispose(); warmCout?.Dispose(); warmReq?.Dispose(); warmRsp?.Dispose();
+                if (warmClaim != null && !warmEnteredWait)
+                {
+                    SharedCacheService.TryReleaseWarmWorker(warmClaim.WorkerPid);
+                    CloseHandle(warmClaim.WorkerWaitHandle);
+                }
             }
-
-            if (rangeBlock != null) Console.Error.WriteLine($"[range] fetchedChunks={rangeBlock.FetchedChunks} cacheHits={rangeBlock.CacheHitChunks} fetchedBytes={rangeBlock.FetchedBytes} sparse={rangeBlock.IsSparseFile}");
-            if (hostCmd != null || shm != null) Console.Error.WriteLine($"[ipc] hostCmdAllowed={hostCmd?.AllowedCalls ?? 0} hostCmdDenied={hostCmd?.DeniedCalls ?? 0} shmOps={shm?.GuestOps ?? 0} shmDenied={shm?.DeniedOps ?? 0}");
-            string tier = (brokerElevated && p.AdminOptIn)
-                ? "admin-accelerated"
-                : ((largePageBacked || sharedAotPath != null || sched.AffinityMask != 0) ? "userspace-with-1a-prep" : "userspace-baseline");
-            Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} exit={exit}");
-            return unchecked((int)exit);
         }
         finally { roBlock?.Dispose(); }
     }

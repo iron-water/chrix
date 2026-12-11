@@ -195,11 +195,14 @@ internal static class ExplorerMount
 
         try
         {
+            // Pre-warm guest listing daemon and root directory cache before exposing the mount root to Explorer,
+            // preventing Explorer's initial COM shell probe storm from hitting cold helper startup.
+            try { fs.EnsureHelpers(); _ = fs.List(""); } catch { }
+
             if (plan.Backend == "projfs")
             {
                 return RunProjFs(fs, envName, guestRoot, plan, verbose, cts.Token, readyDir =>
                 {
-                    _ = Task.Run(() => { try { fs.EnsureHelpers(); } catch { } });
                     Console.WriteLine(JsonSerializer.Serialize(new
                     {
                         mounted = true,
@@ -216,7 +219,6 @@ internal static class ExplorerMount
 
             return RunCloudFiles(fs, envName, guestRoot, plan, verbose, cts.Token, readyDir =>
             {
-                _ = Task.Run(() => { try { fs.EnsureHelpers(); } catch { } });
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     mounted = true,
@@ -531,6 +533,7 @@ internal static class ExplorerMount
 
         string dir = plan.MountRoot;
         Directory.CreateDirectory(dir);
+        try { File.SetAttributes(dir, File.GetAttributes(dir) | FileAttributes.NotContentIndexed); } catch { }
         int hrReg = chrix_cf_register(dir, "Chrix Linux", "1.0");
         if (hrReg != 0) throw new IOException($"CfRegisterSyncRoot failed: 0x{hrReg:x8}");
 

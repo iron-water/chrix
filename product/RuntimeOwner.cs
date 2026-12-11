@@ -24,7 +24,7 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
         return chrix_runtime_owner_ex2(a[1], a[2], m, kOverride, aotOverride, flags);
     }
     static string Read(Process p, int seconds) => p.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(seconds)).GetAwaiter().GetResult() ?? throw new IOException("runtime owner disconnected");
-    internal static RuntimeOwner Start(string runtime, string initrd, uint machine, string? instance, string? kernelOverride = null, string? aotOverride = null, bool allowElevatedBroker = false)
+    internal static RuntimeOwner Start(string runtime, string initrd, uint machine, string? instance, string? kernelOverride = null, string? aotOverride = null, bool allowElevatedBroker = false, bool zeroCopyInitrd = false, bool standbyStage = false, string? stageRoot = null)
     {
         var exe = Environment.ProcessPath ?? throw new IOException("missing broker executable path");
         var si = new ProcessStartInfo(exe)
@@ -36,13 +36,16 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
             StandardInputEncoding = System.Text.Encoding.ASCII,
             StandardOutputEncoding = System.Text.Encoding.ASCII
         };
+        if (!string.IsNullOrWhiteSpace(stageRoot) && Directory.Exists(stageRoot))
+            si.Environment["CHRIX_STAGE_ROOT"] = Path.GetFullPath(stageRoot);
         if (Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)) si.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "chrix.dll"));
         foreach (var arg in new[] { "--internal-runtime-owner", runtime, initrd, machine.ToString(CultureInfo.InvariantCulture) }) si.ArgumentList.Add(arg);
-        if (!string.IsNullOrEmpty(kernelOverride) || !string.IsNullOrEmpty(aotOverride) || allowElevatedBroker)
+        uint flags = (allowElevatedBroker ? 1u : 0u) | (zeroCopyInitrd ? 2u : 0u) | (standbyStage ? 4u : 0u);
+        if (!string.IsNullOrEmpty(kernelOverride) || !string.IsNullOrEmpty(aotOverride) || flags != 0u)
         {
             si.ArgumentList.Add(!string.IsNullOrEmpty(kernelOverride) ? Path.GetFullPath(kernelOverride) : "-");
             si.ArgumentList.Add(!string.IsNullOrEmpty(aotOverride) ? Path.GetFullPath(aotOverride) : "-");
-            si.ArgumentList.Add(allowElevatedBroker ? "1" : "0");
+            si.ArgumentList.Add(flags.ToString(CultureInfo.InvariantCulture));
         }
         var p = Process.Start(si) ?? throw new IOException("runtime owner did not start");
         try

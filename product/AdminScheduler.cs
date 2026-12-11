@@ -78,7 +78,8 @@ internal static class AdminScheduler
             // Host UI anti-starvation hard quota: HIGH priority always enforces a Job CPU cap (default 85%, max 90%).
             cpuCap = cpuCap == 0 ? 85u : Math.Clamp(cpuCap, 10u, 90u);
             memPrio = 5;
-            if (elevated && adminOptIn)
+            bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege");
+            if ((elevated && adminOptIn) || hasPrioPriv)
             {
                 prioClass = HighPriorityClass;
                 ioPrio = 3; // IoPriorityHintHigh
@@ -88,7 +89,9 @@ internal static class AdminScheduler
                 prioClass = AboveNormalPriorityClass;
                 pName = "above-normal";
                 degraded = true;
-                reason = elevated ? "high-priority-requires-explicit-admin-opt-in" : "non-elevated-capped-to-above-normal";
+                reason = elevated
+                    ? "high-priority-requires-explicit-admin-opt-in"
+                    : "non-elevated-capped-to-above-normal (grant SeIncreaseBasePriorityPrivilege via 'chrix setup-admin --grant-priority' once, or run elevated with --admin-opt-in)";
             }
         }
         else

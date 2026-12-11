@@ -35,9 +35,10 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
         try{response=Dispatch(op,off,size,data);Calls++;}catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){Interlocked.Increment(ref Denied);status=13;}
         if(response.Length>Max)throw new IOException("RPC response overflow");BinaryPrimitives.WriteUInt32LittleEndian(h.AsSpan(28),(uint)response.Length);BinaryPrimitives.WriteUInt32LittleEndian(h.AsSpan(44),status);output.Write(h);output.Write(response);output.Flush();}}
     internal byte[] Dispatch(ushort op,ulong off,uint size,byte[] bytes){
-        if(op is 8 or 9){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
+        if(op is 8 or 9 or 14){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
             if(op==8){switch(network.Offer(bytes)){case NetworkBackend.Admission.Accepted:return [];case NetworkBackend.Admission.Busy:return [NetworkBackend.Retry];}}
-            else{if(bytes.Length!=0)throw new UnauthorizedAccessException();if(network.Poll(out var frame))return frame;}
+            else if(op==9){if(bytes.Length!=0)throw new UnauthorizedAccessException();if(network.Poll(out var frame))return frame;}
+            else{if(bytes.Length!=0)throw new UnauthorizedAccessException();if(network.PollBatch(out var batch))return batch;}
             // Running guest still has an adapter: link-down is a consumed TX/empty RX, not a fatal RPC error.
             Interlocked.Increment(ref Denied);return [];
         }

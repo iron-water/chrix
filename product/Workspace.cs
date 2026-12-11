@@ -40,12 +40,17 @@ internal static class Workspace
     static Instance New(string n,string root,string profile,string? share,bool write,string[] forwards){if(profile is not ("trusted" or "restricted"))throw new ArgumentException("unknown profile");if(profile=="restricted"&&(write||forwards.Length!=0))throw new ArgumentException("restricted profile cannot publish ports or write host shares");if(share!=null&&!Directory.Exists(share))throw new ArgumentException("missing share root");return new(1,Name(n),Guid.NewGuid().ToString("N"),"arm64",root,profile,share==null?null:Path.GetFullPath(share),write,profile=="trusted",forwards);}
     static string Populate(string n,Instance meta,Action<string> fill){string final=Dir(n),s=Stage(final);try{fill(Path.Combine(s,"overlay.ext4"));Write(Path.Combine(s,"environment.json"),meta);Directory.Move(s,final);}catch{RemoveStage(s);throw;}return final;}
     static Instance Offline(Instance x,bool off){if(off&&x.Forwards.Length!=0)throw new ArgumentException("offline cannot publish ports");foreach(string f in x.Forwards){var s=f.StartsWith("udp:",StringComparison.Ordinal)?f[4..]:f;var m=Regex.Match(s,@"^([0-9.]+):([0-9]{1,5})=([0-9]{1,5})$");if(!m.Success||!System.Net.IPAddress.TryParse(m.Groups[1].Value,out var ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork||ip.ToString()!=m.Groups[1].Value||!ushort.TryParse(m.Groups[2].Value,out var h)||h==0||!ushort.TryParse(m.Groups[3].Value,out var g)||g==0)throw new ArgumentException("invalid IPv4 port mapping");}return off?x with{Network=false}:x;}
+    static bool VerifyImmutableAsset(string path,string expectedSha){
+        bool? fast=SharedCacheService.TryFastVerifyFile(path,expectedSha);
+        if(fast.HasValue)return fast.Value;
+        return Program.Hash(path).Equals(expectedSha,StringComparison.OrdinalIgnoreCase);
+    }
     internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0,uint defaultCpus=1,string? diskSize=null){
         if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
         if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
         if(defaultCpus is <1 or >8)throw new ArgumentException("CPUs must be 1..8");
         long? disk=diskSize==null?null:Storage.ParseSize(diskSize);
-        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u),DefaultCpus=defaultCpus};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));
+        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(!VerifyImmutableAsset(blank,a.BlankSha))throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u),DefaultCpus=defaultCpus};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));
         // A bigger tool disk is extended sparsely now; the ext4 filesystem inside is grown by
         // `chrix storage grow NAME --finish` (safe-mode maintenance boot) before the first use.
         if(disk!=null){Storage.SetLength(Path.Combine(Dir(n),"overlay.ext4"),disk.Value);Storage.MarkPending(n,disk.Value);}
@@ -64,7 +69,7 @@ internal static class Workspace
     internal static object DiscardOverlay(string n){
         using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);
         string dir=Dir(n),upper=Path.Combine(dir,"overlay.ext4");
-        string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");
+        string blank=Asset(a,a.Blank);if(!VerifyImmutableAsset(blank,a.BlankSha))throw new IOException("template digest mismatch");
         string stamp=DateTime.UtcNow.ToString("yyyyMMddHHmmss")+"-"+Guid.NewGuid().ToString("N")[..6];
         string archived=Path.Combine(dir,$"overlay-discarded-{stamp}.ext4");
         string fresh=Path.Combine(dir,$".overlay-fresh-{stamp}.ext4");
@@ -74,7 +79,7 @@ internal static class Workspace
         return new{environment=n,discarded=true,archived=Path.GetFileName(archived),backend};
     }
     internal static string GrantArgs(Instance x){var result=x.Network?" chrix.net=ipv4":"";if(x.Share!=null){string? volume=Path.GetPathRoot(x.Share);string slot=volume?.Length==3&&char.IsAsciiLetter(volume[0])?char.ToLowerInvariant(volume[0]).ToString():"host";result+=$" chrix.share={(x.ShareWrite?"rw":"ro")}:{slot}";}return result;}
-    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false,uint cpus=0,bool adminOptIn=false,bool largePages=false,string? cpuAffinity=null,string? priority=null,uint cpuRateCapPct=0,bool fastNetwork=false,bool adminFirewall=false,string? etwDir=null,string? sharedAotName=null){
+    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false,uint cpus=0,bool adminOptIn=false,bool largePages=false,string? cpuAffinity=null,string? priority=null,uint cpuRateCapPct=0,bool fastNetwork=false,bool adminFirewall=false,string? etwDir=null,string? sharedAotName=null,bool gcLargePages=false,bool winTun=false){
         // Configure replaces grants under the same lease. Read once after acquiring it and keep it through shutdown.
         using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);var root=DistroImages.Resolve(x.RootSha,a);using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
         // A leftover `storage grow` marker is completed once the guest agent answers (background).
@@ -88,7 +93,7 @@ internal static class Workspace
                 uint slotCpus=sel.CpusOverride??effectiveCpus;
                 string boot=x.Architecture=="amd64"?"console=hvc0 rdinit=/init"+(init=="systemd"&&!x.Lightweight&&!safeMode?" chrix.init=systemd systemd.unit=multi-user.target systemd.getty_auto=no":""):root.Erofs?"console=hvc0 rdinit=/chrix-erofs-init":"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no";
                 string extra=(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+(!Console.IsInputRedirected?" chrix.tty=1":"")+(safeMode?" chrix.safe=1":"")+(discardUpper?" chrix.overlay=discard":"")+(string.IsNullOrEmpty(sel.CmdlineExtra)?"":" "+sel.CmdlineExtra)+GrantArgs(x);
-                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm,Cpus:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256,AdminOptIn:adminOptIn,LargePages:largePages,CpuAffinity:cpuAffinity,Priority:priority,CpuRateCapPct:cpuRateCapPct,FastNetwork:fastNetwork,AdminFirewall:adminFirewall,EtwDir:etwDir,SharedAotName:sharedAotName),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
+                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm,Cpus:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256,AdminOptIn:adminOptIn,LargePages:largePages,CpuAffinity:cpuAffinity,Priority:priority,CpuRateCapPct:cpuRateCapPct,FastNetwork:fastNetwork,AdminFirewall:adminFirewall,EtwDir:etwDir,SharedAotName:sharedAotName,GcLargePages:gcLargePages,WinTun:winTun),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
             }
             var selected=SlotManager.PrepareBoot(envDir,Asset(a,a.Initrd),a.InitrdSha);
             int exitCode=RunSlot(selected);
@@ -123,6 +128,8 @@ internal static class Workspace
         try{
             CheckSpace(stage,s.Bytes);
             using(var disk=new FileStream(Path.Combine(stage,"overlay.ext4"),new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.ReadWrite,Share=FileShare.None,PreallocationSize=preallocate?s.Bytes:0})){
+                // Only call SetFileValidData when caller guarantees 100% overwrite from [0..s.Bytes) and deletes stage on any error.
+                if(preallocate&&s.Bytes>=16L<<20){disk.SetLength(s.Bytes);DiskCopy.TrySetFileValidData(disk.SafeFileHandle,s.Bytes);disk.Position=0;}
                 fill(disk);disk.Flush(true);
                 if(disk.Length!=s.Bytes)throw new InvalidDataException("staged disk length mismatch");
                 disk.Position=0;
@@ -268,6 +275,12 @@ internal static class DiskCopy
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,nint input,int inSize,nint output,int outSize,out int got,nint overlapped);
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref FileRange query,int inSize,[Out] FileRange[] ranges,int outSize,out int got,nint overlapped);
     [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]static extern bool GetDiskFreeSpaceW(string? root,out uint sectorsPerCluster,out uint bytesPerSector,out uint freeClusters,out uint totalClusters);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]static extern bool SetFileValidData(SafeFileHandle hFile,long validDataLength);
+    internal static bool TrySetFileValidData(SafeFileHandle handle,long length){
+        if(!OperatingSystem.IsWindows()||length<=0)return false;
+        if(!HostCapabilities.HasPrivilege("SeManageVolumePrivilege")||!HostCapabilities.TryEnablePrivilege("SeManageVolumePrivilege"))return false;
+        return SetFileValidData(handle,length);
+    }
     static long QueryClusterSize(string? path){
         if(!OperatingSystem.IsWindows()||string.IsNullOrEmpty(path))return 65536;
         string? root=Path.GetPathRoot(Path.GetFullPath(path));
@@ -320,7 +333,10 @@ internal static class DiskCopy
                     }
                     if(!usedRanges)CopyRange(s,d,0,len,buf,true);
                 }else CopyRange(s,d,0,len,buf,true);
-            }else s.CopyTo(d,1<<20);
+            }else{
+                if(len>=16L<<20){d.SetLength(len);TrySetFileValidData(d.SafeFileHandle,len);d.Position=0;}
+                s.CopyTo(d,1<<20);
+            }
         }
         return cloned?"block-clone":"copy";
     }

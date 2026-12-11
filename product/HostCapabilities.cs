@@ -40,7 +40,11 @@ internal sealed record AdminPrepReceipt(
     bool LargePageGranted,
     bool SymlinkGranted,
     string[] DefenderExclusionPaths,
-    bool DevDriveProjFsAllowed = false);
+    bool DevDriveProjFsAllowed = false,
+    string? StageRoot = null,
+    bool AutoMountTaskRegistered = false,
+    bool PriorityGranted = false,
+    bool ManageVolumeGranted = false);
 
 internal sealed record HostCapabilityReport(
     int Version,
@@ -75,7 +79,11 @@ internal sealed record HostCapabilityReport(
     string[] RecommendedActions,
     string HomeSource = "ntfs-fallback",
     string? DevDriveAutoRoot = null,
-    string PreferredMountRoot = "");
+    string PreferredMountRoot = "",
+    bool HasIncreaseBasePriorityPrivilege = false,
+    bool HasManageVolumePrivilege = false,
+    string? SignedWinTunPath = null,
+    string? DevDriveDetachedWarning = null);
 
 internal static class HostCapabilities
 {
@@ -95,6 +103,9 @@ internal static class HostCapabilities
 
     internal static string LegacyNtfsMountRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chrix", "mnt");
+
+    internal static string DefaultStageRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chrix", "stage");
 
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> WritableVolumeCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -581,7 +592,7 @@ internal static class HostCapabilities
         }
     }
 
-    static bool ProbeSignedWinTun()
+    internal static string? TryFindSignedWinTunPath()
     {
         string? envPath = Environment.GetEnvironmentVariable("CHRIX_WINTUN_DLL");
         string[] candidates = envPath != null
@@ -590,10 +601,12 @@ internal static class HostCapabilities
         foreach (string c in candidates)
         {
             if (!string.IsNullOrWhiteSpace(c) && File.Exists(c) && VerifyAuthenticodeSignature(c))
-                return true;
+                return Path.GetFullPath(c);
         }
-        return false;
+        return null;
     }
+
+    static bool ProbeSignedWinTun() => TryFindSignedWinTunPath() != null;
 
     internal static AdminPrepReceipt? ReadAdminPrepReceipt()
     {
@@ -626,6 +639,8 @@ internal static class HostCapabilities
         ulong largePageMin = OperatingSystem.IsWindows() ? (ulong)GetLargePageMinimum() : 0UL;
         bool hasSymlink = HasPrivilege("SeCreateSymbolicLinkPrivilege");
         bool hasSysProf = HasPrivilege("SeSystemProfilePrivilege");
+        bool hasIncPrio = HasPrivilege("SeIncreaseBasePriorityPrivilege");
+        bool hasManageVol = HasPrivilege("SeManageVolumePrivilege");
 
         string sysDir = Environment.SystemDirectory;
         bool projDll = OperatingSystem.IsWindows() && File.Exists(Path.Combine(sysDir, "ProjectedFSLib.dll"));
@@ -655,15 +670,30 @@ internal static class HostCapabilities
         string cacheRoot = Path.GetFullPath(sharedCacheRoot ?? DefaultSharedCacheRoot);
         bool cacheAvail = Directory.Exists(cacheRoot) && File.Exists(Path.Combine(cacheRoot, "manifest.json"));
 
-        bool hasWinTun = ProbeSignedWinTun();
+        string? signedWinTunPath = TryFindSignedWinTunPath();
+        bool hasWinTun = signedWinTunPath != null;
         var topo = DetectCpuTopology();
         var prep = ReadAdminPrepReceipt();
+
+        string? detachedWarning = null;
+        if (!string.IsNullOrWhiteSpace(prep?.DevDriveVhdxPath) && File.Exists(prep.DevDriveVhdxPath))
+        {
+            bool mountedOk = !string.IsNullOrWhiteSpace(prep.DevDriveMountPath)
+                && Directory.Exists(prep.DevDriveMountPath)
+                && InspectPathVolume(prep.DevDriveMountPath).FileSystem.Equals("ReFS", StringComparison.OrdinalIgnoreCase);
+            if (!mountedOk)
+            {
+                detachedWarning = $"Configured Dev Drive VHDX '{prep.DevDriveVhdxPath}' is currently detached (likely after a Windows reboot); falling back to NTFS until re-attached via 'chrix setup-admin --apply --attach-existing \"{prep.DevDriveVhdxPath}\" --mount \"{prep.DevDriveMountPath ?? "R:"}\"'.";
+            }
+        }
 
         var reasons = new List<string>();
         if (hasReFsHome) reasons.Add("home-on-refs-block-clone");
         if (projRunning) reasons.Add("projfs-running");
         if (hasLargePages) reasons.Add("large-pages-privilege");
         if (hasSymlink) reasons.Add("symlink-privilege");
+        if (hasIncPrio) reasons.Add("increase-base-priority-privilege");
+        if (hasManageVol) reasons.Add("manage-volume-privilege");
         if (adminSvcPresent || cacheAvail) reasons.Add("shared-readonly-cache");
         if (elevated) reasons.Add("elevated-session");
         if (hasSysProf) reasons.Add("etw-system-profile-privilege");
@@ -675,6 +705,7 @@ internal static class HostCapabilities
         if (reasons.Count == 0) reasons.Add("ordinary-user-zero-privilege-baseline");
 
         var recs = new List<string>();
+        if (detachedWarning != null) recs.Add(detachedWarning);
         if (!hasReFsHome)
             recs.Add(hasReFsVol
                 ? $"Mounted ReFS volume detected ({refsVols.FirstOrDefault(v => !string.IsNullOrEmpty(v.MountPath))?.MountPath ?? "ReFS"}); unset CHRIX_HOME or grant write access so Chrix selects it automatically for instant block-clone forks."
@@ -685,8 +716,10 @@ internal static class HostCapabilities
             recs.Add("Run 'chrix setup-admin --enable-projfs' once as Administrator to unlock the low-latency ProjFS Explorer backend (Cloud Files API remains available on NTFS without admin).");
         if (!hasLargePages)
             recs.Add("Run 'chrix setup-admin --grant-large-pages' once as Administrator to allow 2 MiB MEM_LARGE_PAGES guest RAM backing.");
+        if (!hasIncPrio)
+            recs.Add("Run 'chrix setup-admin --grant-priority' once as Administrator to allow bounded HIGH_PRIORITY_CLASS + IoPriorityHintHigh without per-run elevation.");
         if (!adminSvcPresent)
-            recs.Add("Optionally install 'chrix admin-cache install-service' as Administrator for zero-copy read-only AOT/image sharing across multiple agents.");
+            recs.Add("Optionally install 'chrix admin-cache install-service' as Administrator for zero-copy read-only AOT/image sharing and pinned digest verification across multiple agents.");
 
         return new HostCapabilityReport(
             Version: 1,
@@ -721,6 +754,10 @@ internal static class HostCapabilities
             RecommendedActions: recs.ToArray(),
             HomeSource: homeSource,
             DevDriveAutoRoot: devDriveAutoRoot,
-            PreferredMountRoot: prefMountRoot);
+            PreferredMountRoot: prefMountRoot,
+            HasIncreaseBasePriorityPrivilege: hasIncPrio,
+            HasManageVolumePrivilege: hasManageVol,
+            SignedWinTunPath: signedWinTunPath,
+            DevDriveDetachedWarning: detachedWarning);
     }
 }

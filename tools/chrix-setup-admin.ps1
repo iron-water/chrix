@@ -22,6 +22,9 @@ param(
     [switch]$DefenderExclusions,
     [switch]$GrantLargePages,
     [switch]$GrantSymlink,
+    [switch]$GrantPriority,
+    [switch]$GrantManageVolume,
+    [switch]$NoAutoMount,
     [string]$TargetUser,
     [string]$HomeDir
 )
@@ -40,7 +43,7 @@ if (-not $ChrixExe -or -not (Test-Path -LiteralPath $ChrixExe)) {
     throw "chrix.exe not found; build first with tools/chrix-build.ps1 or pass -ChrixExe"
 }
 
-$hasAction = $All -or $DevDrive -or [bool]$AttachExistingVhdx -or [bool]$DetachVhdx -or $EnableProjFs -or $DefenderExclusions -or $GrantLargePages -or $GrantSymlink
+$hasAction = $All -or $DevDrive -or [bool]$AttachExistingVhdx -or [bool]$DetachVhdx -or $EnableProjFs -or $DefenderExclusions -or $GrantLargePages -or $GrantSymlink -or $GrantPriority -or $GrantManageVolume
 if (-not $hasAction) {
     & $ChrixExe setup-admin --status
     exit $LASTEXITCODE
@@ -50,12 +53,13 @@ $cliArgs = @('setup-admin')
 if ($Apply) { $cliArgs += '--apply' } else { $cliArgs += '--dry-run' }
 if ($All) {
     $DevDrive = $true; $EnableProjFs = $true; $DefenderExclusions = $true
-    $GrantLargePages = $true; $GrantSymlink = $true
+    $GrantLargePages = $true; $GrantSymlink = $true; $GrantPriority = $true
 }
 if ($DevDrive) {
     $cliArgs += '--devdrive'
     if ($SizeGiB -gt 0) { $cliArgs += @('--size-gb', "$SizeGiB") }
 }
+if ($NoAutoMount) { $cliArgs += '--no-auto-mount' }
 if ($VhdxPath) { $cliArgs += @('--vhdx', $VhdxPath) }
 if ($AttachExistingVhdx) { $cliArgs += @('--attach-existing', $AttachExistingVhdx) }
 if ($DetachVhdx) { $cliArgs += @('--detach-devdrive', $DetachVhdx) }
@@ -64,6 +68,8 @@ if ($EnableProjFs) { $cliArgs += '--enable-projfs' }
 if ($DefenderExclusions) { $cliArgs += '--defender-exclusions' }
 if ($GrantLargePages) { $cliArgs += '--grant-large-pages' }
 if ($GrantSymlink) { $cliArgs += '--grant-symlink' }
+if ($GrantPriority) { $cliArgs += '--grant-priority' }
+if ($GrantManageVolume) { $cliArgs += '--grant-manage-volume' }
 if ($TargetUser) { $cliArgs += @('--user', $TargetUser) }
 if ($HomeDir) { $cliArgs += @('--home', $HomeDir) }
 

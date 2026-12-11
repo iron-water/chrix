@@ -36,9 +36,30 @@ internal sealed partial class Cpu
         { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; HasDynJit = hasDynJit; DynJitStats = dynStats; }
     }
 
+    [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_prefetch_module(nint hmod);
+
     static readonly object AotLoadLock = new();
     static AotLibrary? SharedAot;
     static bool SharedAotTried;
+    static int SharedAotPrefetched;
+
+    internal static bool PreloadAot()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        if (!Avx2.IsSupported || !Fma.IsSupported || !Bmi1.IsSupported || !Bmi2.IsSupported || !Aes.IsSupported || !Pclmulqdq.IsSupported)
+            return false;
+        lock (AotLoadLock)
+        {
+            if (!SharedAotTried) { SharedAot = TryLoadAot(null); SharedAotTried = true; }
+            return SharedAot != null;
+        }
+    }
+
+    internal static void TriggerAotPrefetchAsync(nint handle)
+    {
+        if (handle == IntPtr.Zero || Interlocked.CompareExchange(ref SharedAotPrefetched, 1, 0) != 0) return;
+        _ = Task.Run(() => { try { g3_prefetch_module(handle); } catch { } });
+    }
 
     AotLibrary? aotLib;
     bool aotXmmSynced, aotYmmSynced, aotXmmPending, aotYmmPending;
@@ -166,7 +187,7 @@ internal sealed partial class Cpu
         }
     }
 
-    internal bool EnableAot(string? explicitPath = null)
+    internal bool EnableAot(string? explicitPath = null, bool prefetch = false)
     {
         if (!OperatingSystem.IsWindows() || M.RamOrigin == IntPtr.Zero) return false;
         if (!Avx2.IsSupported || !Fma.IsSupported || !Bmi1.IsSupported || !Bmi2.IsSupported || !Aes.IsSupported || !Pclmulqdq.IsSupported)
@@ -185,6 +206,7 @@ internal sealed partial class Cpu
             }
         }
         if (lib == null) return false;
+        if (prefetch) TriggerAotPrefetchAsync(lib.Handle);
         if (!aotStateHandle.IsAllocated)
         {
             aotStateHandle = GCHandle.Alloc(r, GCHandleType.Pinned);

@@ -24,7 +24,12 @@ internal sealed record AdminSetupOptions(
     bool GrantSymlink,
     bool RevokeSymlink,
     string? TargetUser,
-    string? HomeDir);
+    string? HomeDir,
+    bool NoAutoMount = false,
+    bool GrantPriority = false,
+    bool RevokePriority = false,
+    bool GrantManageVolume = false,
+    bool RevokeManageVolume = false);
 
 internal static class AdminSetup
 {
@@ -214,15 +219,58 @@ internal static class AdminSetup
             "Write-Output (ConvertTo-Json -Compress @{ detached=$true; vhdx=" + PsQuote(vhdxPath) + " })");
     }
 
-    static string[] ScopedDefenderPaths(string homeDir)
+    const string AutoMountTaskName = "Chrix-DevDrive-AutoMount";
+
+    static string BuildAutoMountTaskScript(string chrixExe, string vhdxPath, string mountTarget)
+    {
+        string argStr = $"setup-admin --apply --attach-existing \"{vhdxPath}\" --mount \"{mountTarget}\" --no-auto-mount";
+        return string.Join("; ",
+            "$ErrorActionPreference='Stop'",
+            $"$act = New-ScheduledTaskAction -Execute {PsQuote(chrixExe)} -Argument {PsQuote(argStr)}",
+            "$trig = New-ScheduledTaskTrigger -AtStartup",
+            "$trig.Delay = 'PT10S'",
+            "$prin = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
+            "$sets = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)",
+            $"Register-ScheduledTask -TaskName {PsQuote(AutoMountTaskName)} -Action $act -Trigger $trig -Principal $prin -Settings $sets -Force | Out-Null",
+            $"Write-Output (ConvertTo-Json -Compress @{{ taskName={PsQuote(AutoMountTaskName)}; registered=$true; vhdx={PsQuote(vhdxPath)}; mount={PsQuote(mountTarget)} }})");
+    }
+
+    static string BuildRemoveAutoMountTaskScript()
+    {
+        return $"$t = Get-ScheduledTask -TaskName {PsQuote(AutoMountTaskName)} -ErrorAction SilentlyContinue; if ($t) {{ Unregister-ScheduledTask -TaskName {PsQuote(AutoMountTaskName)} -Confirm:$false }}";
+    }
+
+    static string[] ScopedDefenderPaths(string homeDir, string? devDriveRoot = null)
     {
         string home = Path.GetFullPath(homeDir);
-        return
-        [
-            home,
-            Path.Combine(home, ".range-cache-v1"),
-            HostCapabilities.DefaultSharedCacheRoot,
-        ];
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try { set.Add(Path.GetFullPath(p).TrimEnd('\\')); } catch { }
+        }
+        Add(home);
+        Add(Path.Combine(home, ".range-cache-v1"));
+        Add(HostCapabilities.DefaultSharedCacheRoot);
+        // Dedicated Chrix stage dir (never global %TEMP%) so ephemeral worker PE staging avoids WdFilter scans.
+        Add(HostCapabilities.DefaultStageRoot);
+        // Explorer ProjFS / Cloud Files mount roots (both Dev Drive and NTFS fallback).
+        Add(HostCapabilities.LegacyNtfsMountRoot);
+        string? dd = devDriveRoot ?? HostCapabilities.TryFindPreferredDevDriveRoot();
+        if (!string.IsNullOrWhiteSpace(dd)) Add(Path.Combine(dd, "chrix-mnt"));
+        string? customMnt = Environment.GetEnvironmentVariable("CHRIX_MOUNT_ROOT");
+        if (!string.IsNullOrWhiteSpace(customMnt)) Add(customMnt);
+        // Immutable Chrix runtime binaries (Chrix.Worker.exe, chrix-device-shim.dll, chrix-kernel.dll, chrix-aot.dll).
+        string rt = Path.GetFullPath(Program.Runtime);
+        Add(rt);
+        string? rtParent = Path.GetDirectoryName(rt.TrimEnd('\\'));
+        if (!string.IsNullOrEmpty(rtParent))
+        {
+            string x64Dir = Path.Combine(rtParent, "x64");
+            if (Directory.Exists(x64Dir)) Add(x64Dir);
+        }
+        Add(AppContext.BaseDirectory);
+        return set.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     static void SaveReceipt(AdminPrepReceipt receipt)
@@ -273,23 +321,29 @@ internal static class AdminSetup
                 targetUserSid = userSid,
                 formatMode = attach ? "preserve-existing" : (sizeGiB >= 50 ? "ReFS-DevDrive" : "ReFS-64K-CoW"),
                 projFsFilterAllowlist = new[] { "PrjFlt", "WdFilter" },
+                autoMountAtStartup = !opt.NoAutoMount,
+                autoMountTaskName = !opt.NoAutoMount ? AutoMountTaskName : null,
                 aclSddl = $"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{userSid})",
                 requiresElevation = true
             });
         }
         if (opt.DetachVhdx != null)
-            actions.Add(new { step = "devdrive-detach", vhdxPath, requiresElevation = true });
+            actions.Add(new { step = "devdrive-detach", vhdxPath, removeAutoMountTask = !opt.NoAutoMount, requiresElevation = true });
         if (opt.EnableProjFs)
             actions.Add(new { step = "enable-client-projfs", feature = "Client-ProjFS", alreadyRunning = caps.IsProjFsRunning, command = "dism.exe /Online /Enable-Feature /FeatureName:Client-ProjFS /NoRestart", devDriveFilterAllowlist = new[] { "PrjFlt", "WdFilter" }, requiresElevation = true });
         if (opt.DefenderExclusions || opt.RevertDefenderExclusions)
-            actions.Add(new { step = opt.RevertDefenderExclusions ? "defender-remove-exclusions" : "defender-add-scoped-exclusions", paths = ScopedDefenderPaths(homeDir), realTimeProtectionTouched = false, requiresElevation = true });
+            actions.Add(new { step = opt.RevertDefenderExclusions ? "defender-remove-exclusions" : "defender-add-scoped-exclusions", paths = ScopedDefenderPaths(homeDir, opt.DevDrive ? mountTarget : null), dedicatedStageRoot = HostCapabilities.DefaultStageRoot, realTimeProtectionTouched = false, requiresElevation = true });
         if (opt.GrantLargePages || opt.RevokeLargePages)
             actions.Add(new { step = opt.RevokeLargePages ? "revoke-large-pages" : "grant-large-pages", privilege = "SeLockMemoryPrivilege", targetUserSid = userSid, api = "LsaAddAccountRights/LsaRemoveAccountRights", note = "Requires new logon token for non-elevated sessions to reflect updated LSA rights.", requiresElevation = true });
         if (opt.GrantSymlink || opt.RevokeSymlink)
             actions.Add(new { step = opt.RevokeSymlink ? "revoke-symlink" : "grant-symlink", privilege = "SeCreateSymbolicLinkPrivilege", targetUserSid = userSid, api = "LsaAddAccountRights/LsaRemoveAccountRights", requiresElevation = true });
+        if (opt.GrantPriority || opt.RevokePriority)
+            actions.Add(new { step = opt.RevokePriority ? "revoke-priority" : "grant-priority", privilege = "SeIncreaseBasePriorityPrivilege", targetUserSid = userSid, api = "LsaAddAccountRights/LsaRemoveAccountRights", note = "Allows bounded HIGH_PRIORITY_CLASS + IoPriorityHintHigh (with mandatory <=90% Job CPU cap) without per-run elevation.", requiresElevation = true });
+        if (opt.GrantManageVolume || opt.RevokeManageVolume)
+            actions.Add(new { step = opt.RevokeManageVolume ? "revoke-manage-volume" : "grant-manage-volume", privilege = "SeManageVolumePrivilege", targetUserSid = userSid, api = "LsaAddAccountRights/LsaRemoveAccountRights", note = "Allows SetFileValidData on newly created full-overwrite disk imports.", requiresElevation = true });
 
         if (actions.Count == 0)
-            throw new ArgumentException("specify at least one 1A action (--devdrive, --attach-existing, --detach-devdrive, --enable-projfs, --defender-exclusions, --grant-large-pages, --grant-symlink) or --status");
+            throw new ArgumentException("specify at least one 1A action (--devdrive, --attach-existing, --detach-devdrive, --enable-projfs, --defender-exclusions, --grant-large-pages, --grant-symlink, --grant-priority, --grant-manage-volume) or --status");
 
         if (opt.DryRun || !opt.Apply)
         {
@@ -315,6 +369,10 @@ internal static class AdminSetup
         bool recProjAllowed = prev?.DevDriveProjFsAllowed ?? false;
         bool recLp = prev?.LargePageGranted ?? false;
         bool recSym = prev?.SymlinkGranted ?? false;
+        bool recPrio = prev?.PriorityGranted ?? false;
+        bool recManageVol = prev?.ManageVolumeGranted ?? false;
+        bool recAutoMount = prev?.AutoMountTaskRegistered ?? false;
+        string? recStageRoot = prev?.StageRoot;
         var recDef = new HashSet<string>(prev?.DefenderExclusionPaths ?? [], StringComparer.OrdinalIgnoreCase);
 
         if (opt.DevDrive || opt.AttachExistingVhdx != null)
@@ -328,7 +386,22 @@ internal static class AdminSetup
             recSize = sizeGiB;
             if (doc.RootElement.TryGetProperty("projFsAllowed", out var pa) && pa.ValueKind == JsonValueKind.True)
                 recProjAllowed = true;
-            results.Add(new { step = opt.AttachExistingVhdx != null ? "devdrive-attach" : "devdrive-create", ok = true, output = JsonSerializer.Deserialize<JsonElement>(stdout) });
+            object? taskRes = null;
+            if (!opt.NoAutoMount && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
+            {
+                string taskScript = BuildAutoMountTaskScript(Environment.ProcessPath!, vhdxPath, recMount ?? mountTarget);
+                var (trc, tout, terr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", taskScript], 60000);
+                if (trc == 0)
+                {
+                    recAutoMount = true;
+                    try { taskRes = JsonSerializer.Deserialize<JsonElement>(tout); } catch { taskRes = new { registered = true }; }
+                }
+                else
+                {
+                    taskRes = new { registered = false, error = terr };
+                }
+            }
+            results.Add(new { step = opt.AttachExistingVhdx != null ? "devdrive-attach" : "devdrive-create", ok = true, output = JsonSerializer.Deserialize<JsonElement>(stdout), autoMountTask = taskRes });
         }
 
         if (opt.DetachVhdx != null)
@@ -336,7 +409,12 @@ internal static class AdminSetup
             string script = BuildDetachScript(vhdxPath);
             var (rc, stdout, stderr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 120000);
             if (rc != 0) throw new IOException($"DevDrive detach failed (rc={rc}): {stderr} {stdout}");
-            results.Add(new { step = "devdrive-detach", ok = true, vhdxPath });
+            if (!opt.NoAutoMount)
+            {
+                _ = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", BuildRemoveAutoMountTaskScript()], 30000);
+                recAutoMount = false;
+            }
+            results.Add(new { step = "devdrive-detach", ok = true, vhdxPath, autoMountTaskRemoved = !opt.NoAutoMount });
         }
 
         if (opt.EnableProjFs)
@@ -365,7 +443,18 @@ internal static class AdminSetup
 
         if (opt.DefenderExclusions || opt.RevertDefenderExclusions)
         {
-            string[] paths = ScopedDefenderPaths(homeDir);
+            string stageDir = HostCapabilities.DefaultStageRoot;
+            if (!opt.RevertDefenderExclusions)
+            {
+                Directory.CreateDirectory(stageDir);
+                _ = RunProcess("icacls.exe", [stageDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", $"*{userSid}:(OI)(CI)F"], 30000);
+                recStageRoot = stageDir;
+            }
+            else if (string.Equals(recStageRoot, stageDir, StringComparison.OrdinalIgnoreCase))
+            {
+                recStageRoot = null;
+            }
+            string[] paths = ScopedDefenderPaths(homeDir, recMount);
             string verb = opt.RevertDefenderExclusions ? "Remove-MpPreference" : "Add-MpPreference";
             string psList = string.Join(",", paths.Select(PsQuote));
             string script = $"$ErrorActionPreference='Stop'; {verb} -ExclusionPath @({psList})";
@@ -373,7 +462,7 @@ internal static class AdminSetup
             if (rc != 0) throw new IOException($"{verb} failed (rc={rc}): {stderr}");
             if (opt.RevertDefenderExclusions) foreach (var p in paths) recDef.Remove(p);
             else foreach (var p in paths) recDef.Add(p);
-            results.Add(new { step = opt.RevertDefenderExclusions ? "defender-remove" : "defender-add", ok = true, paths });
+            results.Add(new { step = opt.RevertDefenderExclusions ? "defender-remove" : "defender-add", ok = true, paths, stageRoot = recStageRoot });
         }
 
         if (opt.GrantLargePages || opt.RevokeLargePages)
@@ -392,7 +481,23 @@ internal static class AdminSetup
             results.Add(new { step = grant ? "grant-symlink" : "revoke-symlink", ok = true, targetUserSid = userSid, privilege = "SeCreateSymbolicLinkPrivilege" });
         }
 
-        var receipt = new AdminPrepReceipt(1, DateTime.UtcNow.ToString("O"), recVhdx, recMount, recSize, recProj, recLp, recSym, recDef.OrderBy(s => s).ToArray(), recProjAllowed);
+        if (opt.GrantPriority || opt.RevokePriority)
+        {
+            bool grant = opt.GrantPriority && !opt.RevokePriority;
+            SetAccountPrivilege(userSid, "SeIncreaseBasePriorityPrivilege", grant);
+            recPrio = grant;
+            results.Add(new { step = grant ? "grant-priority" : "revoke-priority", ok = true, targetUserSid = userSid, privilege = "SeIncreaseBasePriorityPrivilege" });
+        }
+
+        if (opt.GrantManageVolume || opt.RevokeManageVolume)
+        {
+            bool grant = opt.GrantManageVolume && !opt.RevokeManageVolume;
+            SetAccountPrivilege(userSid, "SeManageVolumePrivilege", grant);
+            recManageVol = grant;
+            results.Add(new { step = grant ? "grant-manage-volume" : "revoke-manage-volume", ok = true, targetUserSid = userSid, privilege = "SeManageVolumePrivilege" });
+        }
+
+        var receipt = new AdminPrepReceipt(1, DateTime.UtcNow.ToString("O"), recVhdx, recMount, recSize, recProj, recLp, recSym, recDef.OrderBy(s => s).ToArray(), recProjAllowed, recStageRoot, recAutoMount, recPrio, recManageVol);
         SaveReceipt(receipt);
         return new { mode = "applied", ok = true, results, receipt, capabilitiesAfter = HostCapabilities.Probe(opt.HomeDir) };
     }
