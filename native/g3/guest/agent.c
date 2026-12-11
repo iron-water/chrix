@@ -72,16 +72,17 @@ static int guest_http_loopback(const char *port_str,const unsigned char *data,ui
     close(s);return 0;
 }
 static int command(char *s,int seconds,int *n,int sock,uint32_t id){int pipes[2];if(pipe(pipes))return 125;pid_t child=fork();if(!child){setpgid(0,0);close(pipes[0]);dup2(pipes[1],1);dup2(pipes[1],2);close(pipes[1]);int f=open("/dev/null",O_RDONLY);dup2(f,0);close(f);execl("/bin/sh","sh","-c",s,(char*)0);_exit(127);}close(pipes[1]);if(child<0){close(pipes[0]);return 125;}setpgid(child,child);fcntl(pipes[0],F_SETFL,O_NONBLOCK);long long end=clockms()+seconds*1000,next=clockms()+200;int status=0,done=0,eof=0,reason=0;*n=0;
-    while(!done||!eof){struct pollfd p={pipes[0],POLLIN,0};poll(&p,1,25);for(;;){char buf[4096];ssize_t k=read(pipes[0],buf,sizeof(buf));if(!k){eof=1;break;}if(k<0)break;if(*n+k>LIMIT){reason=75;break;}memcpy(result+*n,buf,k);*n+=k;}if(!done)done=waitpid(child,&status,WNOHANG)==child;if(clockms()>=end)reason=124;else if(!done&&clockms()>=next){unsigned char q[5]={6};memcpy(q+1,&id,4);if(frame(sock,q,5)!=1||reply[0])reason=130;next=clockms()+200;}if(reason)break;}
+    while(!done||!eof){struct pollfd p={pipes[0],POLLIN,0};poll(&p,1,5);for(;;){char buf[4096];ssize_t k=read(pipes[0],buf,sizeof(buf));if(!k){eof=1;break;}if(k<0)break;if(*n+k>LIMIT){reason=75;break;}memcpy(result+*n,buf,k);*n+=k;}if(!done)done=waitpid(child,&status,WNOHANG)==child;if(clockms()>=end)reason=124;else if(!done&&clockms()>=next){unsigned char q[5]={6};memcpy(q+1,&id,4);if(frame(sock,q,5)!=1||reply[0])reason=130;next=clockms()+200;}if(reason)break;}
     if(reason){kill(-child,SIGKILL);if(!done)waitpid(child,&status,0);}close(pipes[0]);return reason?reason:WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);}
-static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;
+static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
     for(int i=0;i<XFER_SLOTS;i++)if(slots[i].active)xfer_close(&slots[i]);
     pty_expire(1);
     for(;;){xfer_expire();pty_expire(0);req[0]=1;memcpy(req+1,&agent_id,8);int n=frame(f,req,tagged?9:1);if(n<1)return -1;
         /* Older brokers do not recognize the tagged poll. Only negotiate polling:
          * never emulate run with a shell, or replay a rejected file transfer. */
         if(tagged&&n==4&&!memcmp(reply,"DENY",4)){tagged=0;continue;}
-        if(reply[0]==0){usleep(100000);continue;}if(n<13)return -1;unsigned op=reply[0],deadline=reply[5];uint32_t id,len;uint16_t plen;memcpy(&id,reply+1,4);memcpy(&plen,reply+6,2);memcpy(&len,reply+8,4);
+        if(reply[0]==0){long long idle=clockms()-last_active;unsigned wait_us=idle<2000?1000u:(idle<10000?5000u:(idle<30000?25000u:50000u));usleep(wait_us);continue;}
+        last_active=clockms();if(n<13)return -1;unsigned op=reply[0],deadline=reply[5];uint32_t id,len;uint16_t plen;memcpy(&id,reply+1,4);memcpy(&plen,reply+6,2);memcpy(&len,reply+8,4);
         if(plen>4096||len>LIMIT||n!=12+plen+(int)len||!plen||memchr(reply+12,0,plen))return -1;char path[4097];memcpy(path,reply+12,plen);path[plen]=0;int rc=0,used=0;
         if(op==2&&deadline>0&&deadline<=120)rc=command(path,deadline,&used,f,id);
         else if(op==8)rc=arg_run(path,reply+12+plen,len,deadline,&used,f,id);

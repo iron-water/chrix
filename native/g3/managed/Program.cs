@@ -56,7 +56,13 @@ internal static class Program
         object busLock=new();object ramLock=new();Physical? sharedRam=null;Dma? sharedDma=null;
         Physical GetRam(nint origin,uint first,uint end,uint zero){
             var r=Volatile.Read(ref sharedRam);if(r!=null)return r;
-            lock(ramLock){return sharedRam??=new Physical(origin,first,end,zero){IsSmp=cpus>1U};}
+            lock(ramLock){
+                if(sharedRam==null){
+                    sharedRam=new Physical(origin,first,end,zero){IsSmp=cpus>1U};
+                    lock(busLock){sharedDma?.SetZeroPage(zero);}
+                }
+                return sharedRam;
+            }
         }
         long totalRetired=0,totalCompiled=0,totalAotSteps=0,totalMathSteps=0,totalHandoffs=0;
         bool anyAot=false,anyHostMath=false;
@@ -104,7 +110,7 @@ internal static class Program
                 if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(mib<<20))throw new InvalidDataException("device packet");
                     long ti=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;
                     uint v,irq;
-                    lock(busLock){sharedDma??=new Dma(Marshal.ReadIntPtr(io,32),(ulong)Marshal.ReadInt64(io,40),(ulong)Marshal.ReadInt64(io,48));(v,irq)=bus.Access(sharedDma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));}
+                    lock(busLock){if(sharedDma==null){sharedDma=new Dma(Marshal.ReadIntPtr(io,32),(ulong)Marshal.ReadInt64(io,40),(ulong)Marshal.ReadInt64(io,48));var r=Volatile.Read(ref sharedRam);if(r!=null)sharedDma.SetZeroPage(r.Zero);}(v,irq)=bus.Access(sharedDma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));}
                     long tr=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(stats&&vcpuId==0)ioTicks+=tr-ti;
                     rc=g3_io_resume(IO(28),v,irq);if(stats&&vcpuId==0)kernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tr;continue;}
                 int pktSize=Marshal.ReadInt32(box,4);

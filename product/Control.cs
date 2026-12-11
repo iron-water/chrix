@@ -14,15 +14,39 @@ internal sealed class Control:IDisposable
     internal Action<string>? Revoke;internal Action<int,int>? Resize;internal Func<byte[]?>? Observation;
     internal HostCommandBroker? HostCmd;internal ShmStore? Shm;
     internal Control(string name){pipe=name;server=Task.Run(Listen);}
-    static async Task<byte[]> Receive(Stream s,CancellationToken c){byte[] h=new byte[4];await s.ReadExactlyAsync(h,c);int n=BinaryPrimitives.ReadInt32LittleEndian(h);if(n is <1 or >100000)throw new IOException("bad local frame");byte[] b=new byte[n];await s.ReadExactlyAsync(b,c);return b;}
+    static async Task<byte[]?> ReceiveOrEof(Stream s,CancellationToken c){byte[] h=new byte[4];int got=0;while(got<4){int k=await s.ReadAsync(h.AsMemory(got,4-got),c);if(k==0){if(got==0)return null;throw new EndOfStreamException("truncated local frame");}got+=k;}int n=BinaryPrimitives.ReadInt32LittleEndian(h);if(n is <1 or >100000)throw new IOException("bad local frame");byte[] b=new byte[n];await s.ReadExactlyAsync(b,c);return b;}
+    static async Task<byte[]> Receive(Stream s,CancellationToken c)=>await ReceiveOrEof(s,c)??throw new EndOfStreamException("empty broker reply");
     static async Task Send(Stream s,byte[] data,CancellationToken c){if(data.Length>100000)throw new IOException("frame size");byte[] h=new byte[4];BinaryPrimitives.WriteInt32LittleEndian(h,data.Length);await s.WriteAsync(h,c);await s.WriteAsync(data,c);await s.FlushAsync(c);}
     internal static async Task<Outcome> Request(string name,Operation req,CancellationToken c){using var p=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);await p.ConnectAsync(3000,c);await Send(p,JsonSerializer.SerializeToUtf8Bytes(req),c);return JsonSerializer.Deserialize<Outcome>(await Receive(p,c))??throw new IOException("empty broker reply");}
-    async Task Listen(){var cancel=stop.Token;var connections=new List<Task>();try{while(!cancel.IsCancellationRequested){connections.RemoveAll(t=>t.IsCompleted);if(connections.Count>=8){await Task.WhenAny(connections);continue;}var p=new NamedPipeServerStream(pipe,PipeDirection.InOut,8,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);try{await p.WaitForConnectionAsync(cancel);}catch{p.Dispose();throw;}connections.Add(Handle(p,cancel));}}catch(OperationCanceledException)when(cancel.IsCancellationRequested){}finally{await Task.WhenAll(connections);}}
-    async Task Handle(NamedPipeServerStream p,CancellationToken cancel){using(p)try{using var read=CancellationTokenSource.CreateLinkedTokenSource(cancel);read.CancelAfter(5000);
-            var req=JsonSerializer.Deserialize<Operation>(await Receive(p,read.Token))??throw new IOException("request");if(req.Op=="observe"){var z=Observation?.Invoke();await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(z==null?13:0,Convert.ToBase64String(z??[]))),cancel);return;}if(req.Op=="revoke"&&req.Path is "share" or "network" or "observe" or "hostcmd" or "shm"){var fn=Revoke;if(fn!=null)fn(req.Path);await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(fn==null?11:0,"")),cancel);return;}
-            if(req.Op=="resize"){var fields=req.Path.Split('x');bool valid=fields.Length==2&&int.TryParse(fields[0],out int c)&&int.TryParse(fields[1],out int r)&&c is >=1 and <=1024&&r is >=1 and <=1024&&Resize!=null;if(valid)Resize!(int.Parse(fields[0]),int.Parse(fields[1]));await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(valid?0:22,"")),cancel);return;}
+    internal sealed class PersistentClient:IDisposable
+    {
+        readonly string pipeName;readonly SemaphoreSlim gate=new(1,1);NamedPipeClientStream? conn;bool disposed;
+        internal PersistentClient(string name){pipeName=name;}
+        void Drop(){try{conn?.Dispose();}catch{}conn=null;}
+        async Task<NamedPipeClientStream> EnsureAsync(CancellationToken c){if(conn!=null&&conn.IsConnected)return conn;Drop();var p=new NamedPipeClientStream(".",pipeName,PipeDirection.InOut,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);try{await p.ConnectAsync(3000,c);conn=p;return p;}catch{p.Dispose();throw;}}
+        internal async Task<Outcome> RequestAsync(Operation req,CancellationToken c){ObjectDisposedException.ThrowIf(disposed,this);byte[] payload=JsonSerializer.SerializeToUtf8Bytes(req);await gate.WaitAsync(c);try{
+            bool reused=conn!=null&&conn.IsConnected;
+            for(int attempt=0;attempt<2;attempt++){
+                var p=await EnsureAsync(c);
+                try{await Send(p,payload,c);}catch(IOException)when(attempt==0&&reused){Drop();reused=false;continue;}
+                try{return JsonSerializer.Deserialize<Outcome>(await Receive(p,c))??throw new IOException("empty broker reply");}
+                catch(Exception){Drop();throw;}
+            }
+            throw new IOException("failed to connect to broker pipe");
+        }finally{gate.Release();}}
+        internal Outcome Request(Operation req,CancellationToken c=default){using var cts=CancellationTokenSource.CreateLinkedTokenSource(c);cts.CancelAfter(TimeSpan.FromSeconds(req.Timeout+12));return RequestAsync(req,cts.Token).GetAwaiter().GetResult();}
+        public void Dispose(){if(disposed)return;disposed=true;Drop();gate.Dispose();}
+    }
+    async Task Listen(){var cancel=stop.Token;var connections=new List<Task>();try{while(!cancel.IsCancellationRequested){connections.RemoveAll(t=>t.IsCompleted);if(connections.Count>=16){await Task.WhenAny(connections);continue;}var p=new NamedPipeServerStream(pipe,PipeDirection.InOut,16,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);try{await p.WaitForConnectionAsync(cancel);}catch{p.Dispose();throw;}connections.Add(Handle(p,cancel));}}catch(OperationCanceledException)when(cancel.IsCancellationRequested){}finally{await Task.WhenAll(connections);}}
+    async Task Handle(NamedPipeServerStream p,CancellationToken cancel){using(p)try{bool served=false;
+        while(!cancel.IsCancellationRequested){
+            using var read=CancellationTokenSource.CreateLinkedTokenSource(cancel);read.CancelAfter(served?180000:5000);
+            var raw=await ReceiveOrEof(p,read.Token);if(raw==null)return;
+            var req=JsonSerializer.Deserialize<Operation>(raw)??throw new IOException("request");served=true;
+            if(req.Op=="observe"){var z=Observation?.Invoke();await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(z==null?13:0,Convert.ToBase64String(z??[]))),cancel);continue;}if(req.Op=="revoke"&&req.Path is "share" or "network" or "observe" or "hostcmd" or "shm"){var fn=Revoke;if(fn!=null)fn(req.Path);await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(fn==null?11:0,"")),cancel);continue;}
+            if(req.Op=="resize"){var fields=req.Path.Split('x');bool valid=fields.Length==2&&int.TryParse(fields[0],out int c)&&int.TryParse(fields[1],out int r)&&c is >=1 and <=1024&&r is >=1 and <=1024&&Resize!=null;if(valid)Resize!(int.Parse(fields[0]),int.Parse(fields[1]));await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(valid?0:22,"")),cancel);continue;}
             if(req.Op is "hostcmd-register" or "hostcmd-unregister" or "hostcmd-list" or "hostcmd-poll" or "hostcmd-reply"){
-                if(HostCmd==null||!HostCmd.Enabled){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(13,"")),cancel);return;}
+                if(HostCmd==null||!HostCmd.Enabled){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(13,"")),cancel);continue;}
                 byte[] replyBytes;int code=0;
                 try{
                     if(req.Op=="hostcmd-register"){HostCmd.RegisterSpec(req.Path);replyBytes=JsonSerializer.SerializeToUtf8Bytes(new{registered=req.Path,allowed=HostCmd.ListAllowed()});}
@@ -31,12 +55,12 @@ internal sealed class Control:IDisposable
                     else if(req.Op=="hostcmd-poll"){replyBytes=HostCmd.PollCallback(Math.Clamp(req.Timeout*1000,100,5000),cancel);}
                     else{using var jd=JsonDocument.Parse(Convert.FromBase64String(req.Base64??""));var root=jd.RootElement;uint cid=uint.Parse(req.Path);bool ok=HostCmd.CompleteCallback(cid,root.GetProperty("exit").GetInt32(),root.TryGetProperty("stdoutBase64",out var so)?so.GetString()??"":"",root.TryGetProperty("stderrBase64",out var se)?se.GetString()??"":"");code=ok?0:2;replyBytes=JsonSerializer.SerializeToUtf8Bytes(new{completed=ok});}
                 }catch(Exception ex){code=22;replyBytes=JsonSerializer.SerializeToUtf8Bytes(new{error=ex.Message});}
-                await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(code,Convert.ToBase64String(replyBytes))),cancel);return;
+                await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(code,Convert.ToBase64String(replyBytes))),cancel);continue;
             }
             if(req.Op=="shm"){
-                if(Shm==null||!Shm.Enabled){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(13,Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new{ok=false,errno=13,error="shm not granted or revoked"})))),cancel);return;}
+                if(Shm==null||!Shm.Enabled){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(13,Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new{ok=false,errno=13,error="shm not granted or revoked"})))),cancel);continue;}
                 byte[] shResp=Shm.Handle(Convert.FromBase64String(req.Base64??""),fromGuest:false);
-                await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(0,Convert.ToBase64String(shResp))),cancel);return;
+                await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(0,Convert.ToBase64String(shResp))),cancel);continue;
             }
             if((req.Op is not ("exec" or "run" or "get" or "put" or "shutdown" or "guest-http")&&!FileTransfer.Is(req.Op)&&!GuestTerminal.Is(req.Op))||string.IsNullOrEmpty(req.Path)||req.Path.Contains('\0')||Encoding.UTF8.GetByteCount(req.Path)>4096||req.Timeout is <1 or >120||(req.Op is "put" or "get"&&!req.Path.StartsWith('/'))||(req.Base64?.Length??0)>88000)throw new IOException("invalid control request");
             if(req.Op=="guest-http"&&(!int.TryParse(req.Path,out int hport)||hport is <1 or >65535||Convert.FromBase64String(req.Base64??"").Length>49152))throw new IOException("invalid guest-http request");
@@ -44,9 +68,9 @@ internal sealed class Control:IDisposable
             if(FileTransfer.Is(req.Op))FileTransfer.Validate(req,Convert.FromBase64String(req.Base64??""));
             if(GuestTerminal.Is(req.Op))GuestTerminal.Validate(req,Convert.FromBase64String(req.Base64??""));
             if(req.Op=="put"&&Convert.FromBase64String(req.Base64??"").Length>65536)throw new IOException("file transfer limit");uint id=checked((uint)Interlocked.Increment(ref seq));var item=new Item(id,req,new(TaskCreationOptions.RunContinuationsAsynchronously),Environment.TickCount64+(req.Timeout+5)*1000L);
-            if(req.Op is "file-data" or "file-seal" or "file-abort" or "pty-io" or "pty-size" or "pty-close"){if(!transfers.TryGetValue(req.Path,out var transfer)||transfer.Pty!=GuestTerminal.Is(req.Op)||transfer.Until<Environment.TickCount64){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(2,"")),cancel);return;}item.Owner=transfer.Agent;}
-            if(active.Count>=8||pending.Count>=16)throw new IOException("control queue full");active[id]=item;pending.Enqueue(item);try{using var gone=CancellationTokenSource.CreateLinkedTokenSource(cancel);var disconnect=p.ReadAsync(new byte[1],gone.Token).AsTask();var work=item.Completion.Task.WaitAsync(TimeSpan.FromSeconds(req.Timeout+5),cancel);if(await Task.WhenAny(work,disconnect)==disconnect)return;Outcome result;try{result=await work;}catch(TimeoutException){result=new(124,"");}await Send(p,JsonSerializer.SerializeToUtf8Bytes(result),cancel);gone.Cancel();}finally{active.TryRemove(id,out _);}
-        }catch(Exception ex)when(ex is IOException or InvalidDataException or DecoderFallbackException or EncoderFallbackException or OperationCanceledException or JsonException or FormatException){} }
+            if(req.Op is "file-data" or "file-seal" or "file-abort" or "pty-io" or "pty-size" or "pty-close"){if(!transfers.TryGetValue(req.Path,out var transfer)||transfer.Pty!=GuestTerminal.Is(req.Op)||transfer.Until<Environment.TickCount64){await Send(p,JsonSerializer.SerializeToUtf8Bytes(new Outcome(2,"")),cancel);continue;}item.Owner=transfer.Agent;}
+            if(active.Count>=8||pending.Count>=16)throw new IOException("control queue full");active[id]=item;pending.Enqueue(item);try{using var gone=CancellationTokenSource.CreateLinkedTokenSource(cancel);var disconnect=p.ReadAsync(new byte[1],gone.Token).AsTask();var work=item.Completion.Task.WaitAsync(TimeSpan.FromSeconds(req.Timeout+5),cancel);if(await Task.WhenAny(work,disconnect)==disconnect)return;gone.Cancel();try{await disconnect;}catch(OperationCanceledException){}Outcome result;try{result=await work;}catch(TimeoutException){result=new(124,"");}await Send(p,JsonSerializer.SerializeToUtf8Bytes(result),cancel);}finally{active.TryRemove(id,out _);}
+        }}catch(Exception ex)when(ex is IOException or InvalidDataException or DecoderFallbackException or EncoderFallbackException or OperationCanceledException or JsonException or FormatException){} }
     internal byte[] Service(byte[] b){if(b.AsSpan().SequenceEqual("G3-CONTROL-PING"u8))return b;if((b.Length==1||b.Length==9)&&b[0]==1){string? agent=b.Length==9?Convert.ToHexString(b.AsSpan(1)):null;
         for(int i=pending.Count;i>0&&pending.TryDequeue(out var item);i--){if(Environment.TickCount64>item.Expires||!active.ContainsKey(item.Id))continue;
             if(item.Owner!=null&&item.Owner!=agent){pending.Enqueue(item);continue;}

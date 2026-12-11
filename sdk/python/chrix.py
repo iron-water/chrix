@@ -120,7 +120,7 @@ class _Channel:
     def tool(self, name, environment, args, seconds=130, cancel=None):
         result = self.rpc('tools/call', {'name': name, 'arguments': {'environment': environment, **args}}, seconds, cancel)
         val = json.loads(result['content'][0]['text'])
-        if result.get('isError') and name not in ('guest_exec', 'guest_run'):
+        if result.get('isError') and name not in ('guest_exec', 'guest_run', 'guest_session'):
             raise ChrixError('guest operation failed: ' + str(val.get('error', val.get('Exit', 'unknown'))))
         return val
 
@@ -484,6 +484,10 @@ class Environment:
         """Open a fresh Linux PTY; closing it does not stop a shared guest."""
         return Terminal(self, columns, rows)
 
+    def open_session(self, *, persistent_shell=True):
+        """Open a long-lived persistent guest exec session reusing the MCP/Broker NamedPipe."""
+        return ExecSession(self, persistent_shell=persistent_shell)
+
     def read_file(self, path):
         if not path.startswith('/'):
             raise ValueError('absolute guest path required')
@@ -511,6 +515,56 @@ class Environment:
             self.broker = None
             self.log = None
             self._cb_thread = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class ExecSession:
+    """Long-lived persistent guest exec session over the existing MCP/Broker keep-alive NamedPipe."""
+    def __init__(self, env, *, persistent_shell=True):
+        self.env = env
+        self.persistent_shell = bool(persistent_shell)
+        self.closed = False
+        env.call('guest_session', {'action': 'open', 'persistentShell': self.persistent_shell})
+
+    def exec(self, command, *, cwd=None, timeout=60, persistent_shell=None, cancel=None):
+        if self.closed:
+            raise ChrixError('session is closed')
+        params = {'action': 'exec', 'command': command, 'timeout': int(timeout)}
+        if cwd is not None:
+            params['cwd'] = cwd
+        if persistent_shell is not None:
+            params['persistentShell'] = bool(persistent_shell)
+        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
+        return r['exit'], r['output']
+
+    def run(self, path, args=(), *, cwd='/', stdin=b'', timeout=120, abi='native', cancel=None):
+        if self.closed:
+            raise ChrixError('session is closed')
+        params = {
+            'action': 'run',
+            'path': path,
+            'args': list(args),
+            'cwd': cwd,
+            'stdinBase64': base64.b64encode(stdin).decode('ascii'),
+            'timeout': int(timeout),
+        }
+        if abi != 'native':
+            params['abi'] = abi
+        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
+        return r['exit'], base64.b64decode(r['stdoutBase64'], validate=True), base64.b64decode(r['stderrBase64'], validate=True)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.env.call('guest_session', {'action': 'close'})
+            except Exception:
+                pass
 
     def __enter__(self):
         return self
@@ -548,6 +602,56 @@ class Terminal:
         if self.handle:
             self.env.call('guest_terminal', {'action': 'close', 'handle': self.handle})
             self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class ExecSession:
+    """Long-lived persistent guest exec session over the existing MCP/Broker keep-alive NamedPipe."""
+    def __init__(self, env, *, persistent_shell=True):
+        self.env = env
+        self.persistent_shell = bool(persistent_shell)
+        self.closed = False
+        env.call('guest_session', {'action': 'open', 'persistentShell': self.persistent_shell})
+
+    def exec(self, command, *, cwd=None, timeout=60, persistent_shell=None, cancel=None):
+        if self.closed:
+            raise ChrixError('session is closed')
+        params = {'action': 'exec', 'command': command, 'timeout': int(timeout)}
+        if cwd is not None:
+            params['cwd'] = cwd
+        if persistent_shell is not None:
+            params['persistentShell'] = bool(persistent_shell)
+        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
+        return r['exit'], r['output']
+
+    def run(self, path, args=(), *, cwd='/', stdin=b'', timeout=120, abi='native', cancel=None):
+        if self.closed:
+            raise ChrixError('session is closed')
+        params = {
+            'action': 'run',
+            'path': path,
+            'args': list(args),
+            'cwd': cwd,
+            'stdinBase64': base64.b64encode(stdin).decode('ascii'),
+            'timeout': int(timeout),
+        }
+        if abi != 'native':
+            params['abi'] = abi
+        r = self.env.call('guest_session', params, int(timeout) + 10, cancel)
+        return r['exit'], base64.b64decode(r['stdoutBase64'], validate=True), base64.b64decode(r['stderrBase64'], validate=True)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.env.call('guest_session', {'action': 'close'})
+            except Exception:
+                pass
 
     def __enter__(self):
         return self

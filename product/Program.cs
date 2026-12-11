@@ -93,6 +93,7 @@ internal static class Program
         if(a[0]=="pkg"&&a.Length==4&&a[2]=="install-local")return GuestPackage.Install(a[1],a[3]);
         if(a[0]=="service"&&a.Length>=3){if(a[2] is not ("define" or "list" or "start" or "status" or "restart" or "stop" or "logs" or "remove"))throw new ArgumentException("unknown service action");var r=Workspace.Call(a[1],GuestProgram.Pack("/usr/local/lib/chrix/service",a[2..],"/",[],60));var parts=GuestProgram.Split(r);Console.OpenStandardOutput().Write(parts.Out);Console.OpenStandardError().Write(parts.Err);return r.Exit;}
         if(a[0]=="shell"&&a.Length==2)return GuestTerminal.ConsoleSession(a[1]);
+        if(a[0]=="session"&&a.Length is 2 or 3)return GuestExecSession.Cli(a);
         if(a[0]=="upload"&&a.Length==4)return FileTransfer.Copy(a[1],a[2],a[3],true);
         if(a[0]=="download"&&a.Length==4)return FileTransfer.Copy(a[1],a[3],a[2],false);
         if(a[0]=="mcp"&&a.Length is 1 or 2)return Mcp.Run(a.Length==2?a[1]:null);

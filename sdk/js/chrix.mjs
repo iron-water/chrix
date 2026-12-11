@@ -342,6 +342,7 @@ export class Runtime {
       logPath: resolvedLog,
       exec: (cmd, opts) => channel.exec(cmd, opts),
       run: (path, args, opts) => channel.run(path, args, opts),
+      openSession: opts => channel.openExecSession(opts),
       read: path => channel.read(path),
       createFile: (path, data) => channel.createFile(path, data),
       fetch: (port, path, opts) => channel.fetch(port, path, opts),
@@ -500,6 +501,35 @@ export class Session {
 
   async read(path) { const { error, value } = await this.call('guest_read', { path }); check(!error, 'guest file read refused'); return decode(value.Base64); }
   async createFile(path, data) { check(data instanceof Uint8Array && data.byteLength <= 65536, 'one file frame is at most 64 KiB'); const { error } = await this.call('guest_create_file', { path, base64: Buffer.from(data).toString('base64') }); check(!error, 'guest file creation refused'); }
+
+  async openExecSession({ persistentShell = true } = {}) {
+    await this.call('guest_session', { action: 'open', persistentShell: Boolean(persistentShell) });
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      try { await this.call('guest_session', { action: 'close' }); } catch {}
+    };
+    return {
+      exec: async (command, { cwd, timeout = 60, persistentShell: psh, signal } = {}) => {
+        check(!closed, 'exec session closed');
+        const args = { action: 'exec', command, timeout };
+        if (cwd !== undefined) args.cwd = cwd;
+        if (psh !== undefined) args.persistentShell = Boolean(psh);
+        const { value } = await this.call('guest_session', args, { signal, timeout: (timeout + 10) * 1000 });
+        return { code: value.exit, output: value.output, elapsedMs: value.elapsedMs };
+      },
+      run: async (path, args = [], { cwd = '/', stdin = Buffer.alloc(0), timeout = 120, abi = 'native', signal } = {}) => {
+        check(!closed, 'exec session closed');
+        const params = { action: 'run', path, args, cwd, stdinBase64: Buffer.from(stdin).toString('base64'), timeout };
+        if (abi !== 'native') params.abi = abi;
+        const { value } = await this.call('guest_session', params, { signal, timeout: (timeout + 10) * 1000 });
+        return { code: value.exit, stdout: decode(value.stdoutBase64), stderr: decode(value.stderrBase64), elapsedMs: value.elapsedMs };
+      },
+      close,
+      [Symbol.asyncDispose]: close,
+    };
+  }
 
   async close() {
     if (!this.closed) { this.fail(new Error('session closed')); this.proc.stdin.end(); }

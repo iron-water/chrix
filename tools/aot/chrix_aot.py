@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_H = Path(__file__).resolve().parent / "aot_runtime.h"
+DYNJIT_H = Path(__file__).resolve().parent / "aot_dynjit.h"
 
 
 def resolve_wsl_rootfs(explicit: Optional[str] = None) -> str:
@@ -49,6 +50,12 @@ def resolve_wsl_rootfs(explicit: Optional[str] = None) -> str:
 # so they are ALWAYS compiled even when hotpages-npm.log was captured on XFP3.
 ALWAYS_HOT_SYMBOL_PATTERNS = (
     "sha256_block", "sha512_block", "sha1_block", "inflate_fast", "inflate", "adler32", "crc32_",
+    "_pyeval_evalframedefault", "pyobject_", "evaltree", "expandarg",
+)
+HOT_LIBC_SYMBOL_PATTERNS = (
+    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen", "strcmp", "strncmp",
+    "strchr", "strrchr", "strcpy", "strncpy", "malloc", "free", "calloc", "realloc", "_int_malloc",
+    "_int_free", "vfprintf", "vsnprintf", "fwrite", "fread", "read", "write",
 )
 
 
@@ -1683,7 +1690,10 @@ def prelift_function(
     rel_end = fn_end - p_lo
     while cur < fn_end:
         pos = cur - p_lo
-        if pos + 4 <= rel_end and mem[pos] == 0xF3 and mem[pos + 1] == 0x0F and mem[pos + 2] == 0x1E and mem[pos + 3] == 0xFA:
+        if pos + 4 <= rel_end and (
+            (mem[pos] == 0xF3 and mem[pos + 1] == 0x0F and mem[pos + 2] == 0x1E and mem[pos + 3] == 0xFA) or
+            (mem[pos] == 0x55 and mem[pos + 1] == 0x48 and mem[pos + 2] == 0x89 and mem[pos + 3] == 0xE5)
+        ):
             endbr_offs.append(cur)
         ins = decode_one(mem, p_lo, pos, rel_end)
         insns[cur] = ins
@@ -1779,6 +1789,7 @@ def prelift_function(
 def emit_lifted_function(
     lf: PreLiftedFunc,
     mod_targets: Dict[int, Tuple[str, int, int, int]],
+    section_attr: str = "",
 ) -> Tuple[str, List[Tuple[int, int, int, int]], Set[str]]:
     """Emit C17 code for a pre-lifted function with direct intra-module calls & musttail jumps."""
     insns = lf.insns
@@ -1910,7 +1921,7 @@ def emit_lifted_function(
     lines: List[str] = []
 
     def direct_ok_expr(t_slo: int, t_shi: int) -> Optional[str]:
-        if mod_id >= 16 or t_shi >= 8192:
+        if mod_id >= 32 or t_shi >= 16384:
             return None
         need = [p for p in range(t_slo, t_shi + 1) if not (my_slo <= p <= my_shi)]
         if not need:
@@ -1936,19 +1947,24 @@ def emit_lifted_function(
                 lines.append(f"{indent}    {{ uint64_t _d = steps + {extra_steps}u; st->steps_done += _d; st->budget -= _d; }}")
                 lines.append(f"{indent}    AOT_MUSTTAIL return {tfn}(st, ctx, base_va, {teid}u);")
                 lines.append(f"{indent}}}")
-        lines.append(f"{indent}EXIT_AT(base_va + {u64_hex(target_off)}, {extra_steps}u, AOT_CONT);")
+        if 0 <= target_off <= 0xFFFFFFFF:
+            lines.append(f"{indent}EXIT_OFF({target_off}u, {extra_steps}u, AOT_CONT);")
+        else:
+            lines.append(f"{indent}EXIT_AT(base_va + {u64_hex(target_off)}, {extra_steps}u, AOT_CONT);")
 
     def emit_read(w: int, ea_expr: str, var: str, fault_off: int, step_in_bb: int) -> None:
-        lines.append(f"    if (__builtin_expect(!aot_read{w}(st, ctx, {ea_expr}, &{var}), 0)) EXIT_AT(base_va + {u64_hex(fault_off)}, {step_in_bb}u, AOT_EXIT_FAULT);")
+        lines.append(f"    if (__builtin_expect(!aot_read{w}_g(st, ctx, rgen, {ea_expr}, &{var}), 0)) EXIT_OFF({fault_off}u, {step_in_bb}u, AOT_EXIT_FAULT);")
 
     def emit_write(w: int, ea_expr: str, val_expr: str, fault_off: int, next_off: int, step_in_bb: int, post_stmt: str = "", smc_rip_expr: Optional[str] = None) -> None:
-        lines.append(f"    wr_st = aot_write{w}(st, ctx, {ea_expr}, {val_expr});")
+        lines.append(f"    wr_st = aot_write{w}_g(st, ctx, wgen, {ea_expr}, {val_expr});")
         lines.append("    if (__builtin_expect(wr_st != 0, 0)) {")
-        lines.append(f"        if (wr_st == AOT_WR_FAULT) EXIT_AT(base_va + {u64_hex(fault_off)}, {step_in_bb}u, AOT_EXIT_FAULT);")
+        lines.append(f"        if (wr_st == AOT_WR_FAULT) EXIT_OFF({fault_off}u, {step_in_bb}u, AOT_EXIT_FAULT);")
         if post_stmt:
             lines.append(f"        {post_stmt}")
-        srip = smc_rip_expr if smc_rip_expr is not None else f"base_va + {u64_hex(next_off)}"
-        lines.append(f"        EXIT_AT({srip}, {step_in_bb + 1}u, AOT_EXIT_SMC);")
+        if smc_rip_expr is not None:
+            lines.append(f"        EXIT_AT({smc_rip_expr}, {step_in_bb + 1}u, AOT_EXIT_SMC);")
+        else:
+            lines.append(f"        EXIT_OFF({next_off}u, {step_in_bb + 1}u, AOT_EXIT_SMC);")
         lines.append("    }")
         if post_stmt:
             lines.append(f"    {post_stmt}")
@@ -1957,8 +1973,8 @@ def emit_lifted_function(
         if ins.is_mem:
             lines.append(f"    ea = {emit_ea(ins)};")
             if aligned:
-                lines.append(f"    if (__builtin_expect((ea & 15u) != 0, 0)) {{ st->fault_va=ea; st->fault_access=0; st->misaligned=1; EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_ALIGN); }}")
-            lines.append(f"    if (__builtin_expect(!aot_read16v(st, ctx, ea, &{var}), 0)) EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_FAULT);")
+                lines.append(f"    if (__builtin_expect((ea & 15u) != 0, 0)) {{ st->fault_va=ea; st->fault_access=0; st->misaligned=1; EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_ALIGN); }}")
+            lines.append(f"    if (__builtin_expect(!aot_read16v(st, ctx, ea, &{var}), 0)) EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_FAULT);")
         else:
             lines.append(f"    {var} = aot_get_xmm(st, {ins.src});")
 
@@ -1966,16 +1982,16 @@ def emit_lifted_function(
         if ins.is_mem:
             lines.append(f"    ea = {emit_ea(ins)};")
             if aligned:
-                lines.append(f"    if (__builtin_expect((ea & 31u) != 0, 0)) {{ st->fault_va=ea; st->fault_access=0; st->misaligned=1; EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_ALIGN); }}")
-            lines.append(f"    if (__builtin_expect(!aot_read32v(st, ctx, ea, &{var}), 0)) EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_FAULT);")
+                lines.append(f"    if (__builtin_expect((ea & 31u) != 0, 0)) {{ st->fault_va=ea; st->fault_access=0; st->misaligned=1; EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_ALIGN); }}")
+            lines.append(f"    if (__builtin_expect(!aot_read32v(st, ctx, ea, &{var}), 0)) EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_FAULT);")
         else:
             lines.append(f"    {var} = aot_get_ymm(st, {ins.src});")
 
     def emit_v3_guard(ins: Insn, idx: int) -> None:
-        lines.append(f"    if (__builtin_expect(!v3, 0)) EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_FALLBACK);")
+        lines.append(f"    if (__builtin_expect(!v3, 0)) EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_FALLBACK);")
 
     def emit_mxcsr_guard(ins: Insn, idx: int) -> None:
-        lines.append(f"    if (__builtin_expect((st->mxcsr & 0xffc0u) != 0x1f80u, 0)) EXIT_AT(base_va + {u64_hex(ins.off)}, {idx}u, AOT_EXIT_FALLBACK);")
+        lines.append(f"    if (__builtin_expect((st->mxcsr & 0xffc0u) != 0x1f80u, 0)) EXIT_OFF({ins.off}u, {idx}u, AOT_EXIT_FALLBACK);")
 
     def emit_alu_expr(sub: int, w: int, lhs: str, rhs: str, dead: bool) -> str:
         ut = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}[w]
@@ -3466,6 +3482,9 @@ def emit_lifted_function(
     uses_fs = bool(re.search(r"\bfs\b", body_text))
     uses_gs = bool(re.search(r"\bgs\b", body_text))
     uses_v3 = bool(re.search(r"\bv3\b", body_text))
+    uses_rgen = "rgen" in body_text
+    uses_wgen = "wgen" in body_text
+    uses_exit_off = "EXIT_OFF(" in body_text
     uses_max_steps = "max_steps" in body_text
 
     flush_parts = [f"st->r[{k}]=r{k};" for k in written_regs]
@@ -3474,9 +3493,14 @@ def emit_lifted_function(
     reload_parts = [f"r{k}=st->r[{k}];" for k in used_regs]
     if uses_fl:
         reload_parts.append("fl=st->rflags;")
+    if uses_rgen:
+        reload_parts.append("rgen=ctx->gen_shift;")
+    if uses_wgen:
+        reload_parts.append("wgen=ctx->write_gen_shift;")
 
+    sec_pfx = f"{section_attr} " if section_attr else ""
     pro: List[str] = [
-        f"int {fname}(AotState * __restrict st, AotCtx * __restrict ctx, uint64_t base_va, uint32_t entry_id) {{"
+        f"{sec_pfx}int {fname}(AotState * __restrict st, AotCtx * __restrict ctx, uint64_t base_va, uint32_t entry_id) {{"
     ]
     if used_regs:
         pro.append("    uint64_t " + ",".join(f"r{k}=st->r[{k}]" for k in used_regs) + ";")
@@ -3488,14 +3512,20 @@ def emit_lifted_function(
         pro.append("    const uint64_t gs = st->gs;")
     if uses_v3:
         pro.append("    const uint32_t v3 = st->v3_active;")
+    if uses_rgen:
+        pro.append("    uint64_t rgen = ctx->gen_shift;")
+    if uses_wgen:
+        pro.append("    uint64_t wgen = ctx->write_gen_shift;")
     if uses_max_steps:
         pro.append("    uint64_t max_steps = st->budget - st->poll_at;")
     pro.append("    uint64_t steps = 0, tmp = 0, tmp2 = 0, ea = 0, exit_rip = 0;")
+    pro.append("    uint32_t exit_off = 0;")
     pro.append("    int wr_st = 0, exit_rc = AOT_CONT;")
-    pro.append("    (void)ctx; (void)tmp; (void)tmp2; (void)ea; (void)wr_st;")
+    pro.append("    (void)ctx; (void)tmp; (void)tmp2; (void)ea; (void)wr_st; (void)exit_off;")
     pro.append(f"#define AOT_FLUSH_STATE() do {{ {''.join(flush_parts)} }} while(0)")
     pro.append(f"#define AOT_RELOAD_STATE() do {{ {''.join(reload_parts)} }} while(0)")
     pro.append("#define EXIT_AT(nrip, extra, code) do { exit_rip=(nrip); steps+=(extra); exit_rc=(code); goto L_exit; } while(0)")
+    pro.append("#define EXIT_OFF(off32, extra, code) do { exit_off=(uint32_t)(off32); steps+=(extra); exit_rc=(code); goto L_exit_off; } while(0)")
     if len(entry_id_map) == 1:
         only_off = next(iter(entry_id_map.keys()))
         pro.append(f"    (void)entry_id; goto L_{only_off:x};")
@@ -3506,11 +3536,16 @@ def emit_lifted_function(
         pro.append("        default: return AOT_EXIT_FALLBACK;")
         pro.append("    }")
 
-    epi: List[str] = ["L_exit:"]
+    epi: List[str] = []
+    if uses_exit_off:
+        epi.append("L_exit_off:")
+        epi.append("    exit_rip = base_va + (uint64_t)exit_off;")
+    epi.append("L_exit:")
     epi.append("    AOT_FLUSH_STATE();")
     epi.append("    st->rip=exit_rip; st->steps_done+=steps;")
     epi.append("    st->budget = (st->budget > steps) ? (st->budget - steps) : 0ULL;")
     epi.append("    return exit_rc;")
+    epi.append("#undef EXIT_OFF")
     epi.append("#undef EXIT_AT")
     epi.append("#undef AOT_FLUSH_STATE")
     epi.append("#undef AOT_RELOAD_STATE")
@@ -3640,21 +3675,36 @@ def win_to_wsl(p: Path) -> str:
     return s
 
 
-def compile_dll_wsl(work_dir: Path, c_files: List[Path], out_dll: Path, jobs: int, rootfs: str, opt_level: str = "-O2") -> None:
-    """Compile C17 shards in parallel using Clang 22 inside the local LLVM 22 builder and link Win64 DLL."""
+def compile_dll_wsl(
+    work_dir: Path,
+    hot_c_files: List[Path],
+    cold_c_files: List[Path],
+    out_dll: Path,
+    jobs: int,
+    rootfs: str,
+    opt_level: str = "-O2",
+    cold_opt_level: str = "-Os -fno-unroll-loops",
+) -> None:
+    """Compile C17 hot (-O2 .text$h) and cold (-Os .text$z) shards in parallel with Clang 22 and link Win64 DLL."""
     wsl_work = win_to_wsl(work_dir)
-    c_names = [f.name for f in c_files]
+    hot_names = [f.name for f in hot_c_files]
+    cold_names = [f.name for f in cold_c_files]
+    all_objs = [n + ".obj" for n in hot_names] + [n + ".obj" for n in cold_names]
+    common = "--target=x86_64-pc-windows-msvc -msse4.2 -maes -mpclmul -mavx2 -mfma -mbmi -mbmi2 -mf16c -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-exceptions -fno-asynchronous-unwind-tables -Wno-unused-label"
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "cd /tmp/chrix-aot-build",
+        f'HOT_FLAGS="{common} {opt_level}"',
+        f'COLD_FLAGS="{common} {cold_opt_level}"',
+    ]
+    if hot_names:
+        lines.append(f'printf "%s\\n" {" ".join(hot_names)} | xargs -P {jobs} -I{{}} bash -c "clang $HOT_FLAGS -c {{}} -o {{}}.obj"')
+    if cold_names:
+        lines.append(f'printf "%s\\n" {" ".join(cold_names)} | xargs -P {jobs} -I{{}} bash -c "clang $COLD_FLAGS -c {{}} -o {{}}.obj"')
+    lines.append(f'lld-link /DLL /NOENTRY /CETCOMPAT /OPT:REF /OUT:chrix-aot.dll {" ".join(all_objs)}')
     inner_sh = work_dir / "compile_inner.sh"
-    inner_sh.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "cd /tmp/chrix-aot-build\n"
-        f'CFLAGS="--target=x86_64-pc-windows-msvc {opt_level} -msse4.2 -maes -mpclmul -mavx2 -mfma -mbmi -mbmi2 -mf16c -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-exceptions -fno-asynchronous-unwind-tables -Wno-unused-label"\n'
-        f'printf "%s\\n" {" ".join(c_names)} | xargs -P {jobs} -I{{}} bash -c "clang $CFLAGS -c {{}} -o {{}}.obj"\n'
-        f'lld-link /DLL /NOENTRY /CETCOMPAT /OPT:REF /OUT:chrix-aot.dll {" ".join(n + ".obj" for n in c_names)}\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    inner_sh.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     outer_sh = work_dir / "compile_outer.sh"
     outer_sh.write_text(
         "#!/usr/bin/env bash\n"
@@ -3680,16 +3730,25 @@ def _is_always_hot_sym(name: str) -> bool:
     return any(pat in low for pat in ALWAYS_HOT_SYMBOL_PATTERNS)
 
 
+def _is_hot_libc_sym(name: str) -> bool:
+    low = name.lower()
+    return any(pat in low for pat in HOT_LIBC_SYMBOL_PATTERNS)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--elf", action="append", required=True, help="Input x86-64 ELF binary (repeatable)")
     ap.add_argument("--hotpages", type=Path, help="Optional hot-page log with SHA-256 hex strings to filter large ELFs")
     ap.add_argument("--max-hot-pages", type=int, default=2500, help="Max hot pages to include from hotpages filter")
+    ap.add_argument("--hot-tier-pages", type=int, default=600, help="Top N hottest pages placed in -O2 .text$h hot tier")
     ap.add_argument("--always-full", action="append", default=["libc.so.6", "ld-linux-x86-64.so.2", "libatomic.so.1.2.0"],
                     help="ELF basenames to always compile completely even when --hotpages is set")
+    ap.add_argument("--hot-module", action="append", default=["dash", "grep", "mawk"],
+                    help="Small ELF basenames whose functions default to the -O2 .text$h hot tier")
     ap.add_argument("--shards", type=int, default=20, help="Number of parallel C compilation shards")
     ap.add_argument("--jobs", type=int, default=12, help="Parallel Clang jobs")
-    ap.add_argument("--opt", default="-O2", help="Clang optimization level (-O2, -Os, -O3)")
+    ap.add_argument("--opt", default="-O2", help="Clang optimization level for hot tier (-O2, -O3)")
+    ap.add_argument("--cold-opt", default="-Os -fno-unroll-loops", help="Clang optimization flags for cold tier")
     ap.add_argument("--work", type=Path, required=True, help="Build scratch directory")
     ap.add_argument("--out", type=Path, required=True, help="Output chrix-aot.dll path")
     ap.add_argument("--rootfs", default="", help="WSL LLVM-22 rootfs path (default: CHRIX_AOT_ROOTFS or auto-detected)")
@@ -3698,6 +3757,8 @@ def main() -> int:
 
     t0 = time.monotonic()
     hot_set: Optional[Set[str]] = None
+    hot_tier_set: Set[str] = set()
+    hot_weights: Dict[str, int] = {}
     if args.hotpages:
         hot_list: List[str] = []
         txt = args.hotpages.read_text(encoding="utf-8", errors="replace")
@@ -3705,18 +3766,25 @@ def main() -> int:
             if line.startswith("[x64-hotpage] "):
                 parts = line.split()
                 if len(parts) >= 2 and len(parts[1]) == 64:
-                    hot_list.append(parts[1].lower())
+                    sha_hex = parts[1].lower()
+                    w_val = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else max(1, 100000 - len(hot_list))
+                    hot_weights[sha_hex] = max(hot_weights.get(sha_hex, 0), w_val)
+                    hot_list.append(sha_hex)
         hot_set = set(hot_list[: args.max_hot_pages])
-        print(f"[aot] loaded {len(hot_set)} hot-page SHA-256 filters from {args.hotpages}", flush=True)
+        hot_tier_set = set(hot_list[: args.hot_tier_pages])
+        print(f"[aot] loaded {len(hot_set)} hot-page SHA-256 filters ({len(hot_tier_set)} in -O2 .text$h tier) from {args.hotpages}", flush=True)
 
     args.work.mkdir(parents=True, exist_ok=True)
     (args.work / "aot_runtime.h").write_text(RUNTIME_H.read_text(encoding="utf-8"), encoding="utf-8")
+    (args.work / "aot_dynjit.h").write_text(DYNJIT_H.read_text(encoding="utf-8"), encoding="utf-8")
 
     all_pages: List[Tuple[bytes, int, int]] = []
     page_entries: List[List[Tuple[int, int, int, int, str]]] = []
     seen_sha: Set[bytes] = set()
-    func_codes: List[Tuple[str, str, Set[str]]] = []  # (fname, C code, extern_calls)
+    hot_func_codes: List[Tuple[int, str, str, Set[str]]] = []   # (weight, fname, C code, extern_calls)
+    cold_func_codes: List[Tuple[int, str, str, Set[str]]] = []  # (weight, fname, C code, extern_calls)
     mod_summaries = []
+    hot_mods = set(args.hot_module)
 
     fn_counter = 0
     for mod_id, elf_str in enumerate(args.elf):
@@ -3775,17 +3843,36 @@ def main() -> int:
 
         # Pass 1: Pre-lift all functions in this module & collect cross-function targets
         ext_targets: Set[int] = set()
-        pre_funcs: List[PreLiftedFunc] = []
+        pre_funcs: List[Tuple[PreLiftedFunc, bool, int]] = []
+        is_hot_mod = (elf_path.name in hot_mods) or (hot_set is None)
+        is_libc = (elf_path.name == "libc.so.6")
         for f in selected_funcs:
             lf = prelift_function(fn_counter, mod_id, f.start, f.end, pages, mod_page_to_gidx, ext_targets, ro_segs, exec_ranges)
             if lf is None:
                 continue
             fn_counter += 1
-            pre_funcs.append(lf)
+            p_lo = f.start & ~4095
+            p_hi = (f.end - 1) & ~4095
+            max_w = 0
+            in_hot_tier = is_hot_mod
+            base_name = f.name.rsplit("_p", 1)[0] if ("_p" in f.name and f.name.rsplit("_p", 1)[1].isdigit()) else f.name
+            if base_name in sym_extra_names or _is_always_hot_sym(base_name) or (is_libc and _is_hot_libc_sym(base_name)):
+                in_hot_tier = True
+                max_w = max(max_w, 50_000_000)
+            for p in range(p_lo, p_hi + 1, 4096):
+                dig = page_sha.get(p)
+                if dig is not None:
+                    hx = dig.hex()
+                    w_p = hot_weights.get(hx, 0)
+                    if w_p > max_w:
+                        max_w = w_p
+                    if hx in hot_tier_set:
+                        in_hot_tier = True
+            pre_funcs.append((lf, in_hot_tier, max_w))
 
         # Register external jump/call targets & build module-wide direct-call target table (O(N) set intersect!)
         mod_targets: Dict[int, Tuple[str, int, int, int]] = {}
-        for lf in pre_funcs:
+        for lf, _, _ in pre_funcs:
             for o in (ext_targets & lf.insns.keys()):
                 lf.labels.add(o)
                 lf.entry_offs.add(o)
@@ -3797,15 +3884,21 @@ def main() -> int:
             for off, eid in lf.entry_id_map.items():
                 mod_targets.setdefault(off, (lf.fname, eid, lf.span_lo, lf.span_hi))
 
-        # Pass 2: Emit C17 functions with direct intra-module calls & musttail jumps
+        # Pass 2: Emit C17 functions with direct intra-module calls & .text$h / .text$z hot/cold affinity
         lifted_count = 0
+        hot_count_m = 0
         entry_count = 0
         direct_edges = 0
-        for lf in pre_funcs:
+        for lf, is_hot, weight in pre_funcs:
             if not lf.valid_entries:
                 continue
-            code, entries, ext_calls = emit_lifted_function(lf, mod_targets)
-            func_codes.append((lf.fname, code, ext_calls))
+            sec_attr = '__attribute__((section(".text$h")))' if is_hot else '__attribute__((section(".text$z")))'
+            code, entries, ext_calls = emit_lifted_function(lf, mod_targets, sec_attr)
+            if is_hot:
+                hot_func_codes.append((weight, lf.fname, code, ext_calls))
+                hot_count_m += 1
+            else:
+                cold_func_codes.append((weight, lf.fname, code, ext_calls))
             direct_edges += len(ext_calls)
             lifted_count += 1
             for off, eid, slo, shi in entries:
@@ -3821,11 +3914,12 @@ def main() -> int:
             "pagesCompiled": len(mod_page_to_gidx),
             "totalExecPages": len(pages),
             "functionsCompiled": lifted_count,
+            "hotFunctions": hot_count_m,
             "entryPoints": entry_count,
             "directCallEdges": direct_edges,
             "symbolExtraFuncs": sym_extra,
         })
-        print(f"[aot] {elf_path.name}: {len(mod_page_to_gidx)}/{len(pages)} pages, {lifted_count} funcs (+{sym_extra} XFP4/crypto syms), {entry_count} entries, {direct_edges} direct edges", flush=True)
+        print(f"[aot] {elf_path.name}: {len(mod_page_to_gidx)}/{len(pages)} pages, {lifted_count} funcs ({hot_count_m} hot/-O2, {lifted_count - hot_count_m} cold/-Os), {entry_count} entries, {direct_edges} direct edges", flush=True)
 
     # Deduplicate entries per page & sort by func_off
     flat_entries: List[Tuple[int, int, int, int, str]] = []
@@ -3839,32 +3933,49 @@ def main() -> int:
         flat_entries.extend(sorted_items)
         page_entry_spans.append((start_i, len(sorted_items)))
 
-    # Write sharded C files with extern prototypes for direct intra-module calls
-    num_shards = max(1, min(args.shards, len(func_codes)))
-    c_files: List[Path] = []
+    # Sort hot functions by descending step weight and pack contiguously into .text$h shards!
+    hot_func_codes.sort(key=lambda x: -x[0])
+    cold_func_codes.sort(key=lambda x: -x[0])
     all_decls: List[str] = []
-    shards_data: List[List[Tuple[str, str, Set[str]]]] = [[] for _ in range(num_shards)]
-    for i, item in enumerate(func_codes):
-        shards_data[i % num_shards].append(item)
-        all_decls.append(f"int {item[0]}(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);")
+    for _, fname, _, _ in hot_func_codes:
+        all_decls.append(f"int {fname}(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);")
+    for _, fname, _, _ in cold_func_codes:
+        all_decls.append(f"int {fname}(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);")
 
-    for si, items in enumerate(shards_data):
+    def write_tier_shards(prefix: str, items: List[Tuple[int, str, str, Set[str]]], n_sh: int) -> List[Path]:
         if not items:
-            continue
-        cf = args.work / f"aot_shard_{si:02d}.c"
-        needed_ext: Set[str] = set()
-        for _, _, exts in items:
-            needed_ext.update(exts)
-        parts = ['#include "aot_runtime.h"\n']
-        if needed_ext:
-            parts.append("\n".join(
-                f"extern int {fn}(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);"
-                for fn in sorted(needed_ext)
-            ))
-        for _, code, _ in items:
-            parts.append(code)
-        cf.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
-        c_files.append(cf)
+            return []
+        n_sh = max(1, min(n_sh, len(items)))
+        buckets_sh: List[List[Tuple[int, str, str, Set[str]]]] = [[] for _ in range(n_sh)]
+        bucket_sz = [0] * n_sh
+        for it in items:
+            bi = min(range(n_sh), key=lambda k: bucket_sz[k])
+            buckets_sh[bi].append(it)
+            bucket_sz[bi] += len(it[2])
+        out_files: List[Path] = []
+        for si, sl in enumerate(buckets_sh):
+            if not sl:
+                continue
+            cf = args.work / f"{prefix}_{si:02d}.c"
+            needed_ext: Set[str] = set()
+            for _, _, _, exts in sl:
+                needed_ext.update(exts)
+            parts = ['#include "aot_runtime.h"\n']
+            if needed_ext:
+                parts.append("\n".join(
+                    f"extern int {fn}(AotState *st, AotCtx *ctx, uint64_t base_va, uint32_t entry_id);"
+                    for fn in sorted(needed_ext)
+                ))
+            for _, _, code, _ in sl:
+                parts.append(code)
+            cf.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+            out_files.append(cf)
+        return out_files
+
+    hot_shards = max(1, args.shards // 3) if cold_func_codes else args.shards
+    cold_shards = max(1, args.shards - hot_shards) if hot_func_codes else args.shards
+    hot_c_files = write_tier_shards("aot_hot", hot_func_codes, hot_shards)
+    cold_c_files = write_tier_shards("aot_cold", cold_func_codes, cold_shards)
 
     # Open-addressed power-of-2 hash table for page SHA-256 lookup
     n_pages = len(all_pages)
@@ -3912,22 +4023,26 @@ def main() -> int:
     ).hexdigest()[:16]
     tlines.append(f'const char g_aot_build_id[] = "{build_id}";')
     tbl.write_text("\n".join(tlines) + "\n", encoding="utf-8")
-    c_files.append(tbl)
+    hot_c_files.append(tbl)
 
+    total_funcs = len(hot_func_codes) + len(cold_func_codes)
     t_gen = time.monotonic() - t0
-    print(f"[aot] lifted {len(func_codes)} functions across {n_pages} pages ({len(flat_entries)} entries) in {t_gen:.2f}s; compiling {len(c_files)} shards with Clang 22 {args.opt}...", flush=True)
-    compile_dll_wsl(args.work, c_files, args.out, args.jobs, rootfs, args.opt)
+    print(f"[aot] lifted {total_funcs} functions ({len(hot_func_codes)} hot/-O2 .text$h, {len(cold_func_codes)} cold/-Os .text$z) across {n_pages} pages ({len(flat_entries)} entries) in {t_gen:.2f}s; compiling {len(hot_c_files)}+{len(cold_c_files)} shards...", flush=True)
+    compile_dll_wsl(args.work, hot_c_files, cold_c_files, args.out, args.jobs, rootfs, args.opt, args.cold_opt)
     t_total = time.monotonic() - t0
     dll_sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
     manifest = {
         "abiVersion": 1,
-        "compilerVersion": 5,
+        "compilerVersion": 6,
         "buildId": build_id,
         "dll": args.out.name,
         "dllSha256": dll_sha,
         "dllBytes": args.out.stat().st_size,
         "pages": n_pages,
-        "functions": len(func_codes),
+        "functions": total_funcs,
+        "hotFunctions": len(hot_func_codes),
+        "coldFunctions": len(cold_func_codes),
+        "hotTierPages": args.hot_tier_pages,
         "entries": len(flat_entries),
         "compileSec": round(t_total, 2),
         "modules": mod_summaries,

@@ -24,6 +24,21 @@ internal static class DeviceChecks
         m.W16(258,1);if(Fence()!=0x43484210||block.Flushed!=0)throw new Exception("pending request crossed the fence");
         m.W16(258,0);if(Fence()!=0x43484200||block.Flushed!=1)throw new Exception("missing durable flush");
         block.Fail=true;if(Fence()!=0x43484205||block.Flushed!=1)throw new Exception("flush failure lost");
-        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ; UP disk fence: pending/busy, success and I/O error");return 0;}
+        // Zero-page DMA: read-only from empty_zero_page (< first) yields zeros; writable to zero_pa must be rejected.
+        {
+            byte[] zmem=new byte[16384];Array.Fill(zmem,(byte)0xA5,0,8192);
+            var zdma=new Dma(zmem,first:8192,zero:4096);
+            var zbuf=new byte[64];Array.Fill(zbuf,(byte)0xFF);
+            zdma.Copy(4096,zbuf,0,64,false);
+            if(zbuf.Any(b=>b!=0))throw new Exception("zero-page DMA read did not return zeros");
+            var zs=new Sink();var zbus=new DeviceBus([zs]);
+            void ZW(uint off,uint v)=>zbus.Access(zdma,0,off,4,true,v);
+            ZW(112,1);ZW(112,3);ZW(36,1);ZW(32,1);ZW(112,11);ZW(48,0);ZW(56,4);ZW(128,8192+128);ZW(144,8192+256);ZW(160,8192+384);ZW(68,1);ZW(112,15);
+            BinaryPrimitives.WriteUInt64LittleEndian(zmem.AsSpan(8192+128),4096);BinaryPrimitives.WriteUInt32LittleEndian(zmem.AsSpan(8192+136),4096);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+140),0);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+258),1);
+            ZW(80,0);if(zs.Hits!=1||zs.Rejects!=0)throw new Exception("zero-page read-only DMA rejected");
+            BinaryPrimitives.WriteUInt64LittleEndian(zmem.AsSpan(8192+128),4096);BinaryPrimitives.WriteUInt32LittleEndian(zmem.AsSpan(8192+136),4096);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+140),2);BinaryPrimitives.WriteUInt16LittleEndian(zmem.AsSpan(8192+258),2);
+            ZW(80,0);if(zs.Rejects!=1||(zs.Status&64)==0)throw new Exception("zero-page writable DMA not rejected");
+        }
+        Console.WriteLine($"PASS transport: negotiated modern MMIO, TX used=1, nine negative chains/registers={rejects}, no partial completion, reset/retry, feature refusal, resize/IRQ, zero-page RO DMA + RW denial; UP disk fence: pending/busy, success and I/O error");return 0;}
     sealed class TestBlock:IBlock {internal bool Fail;internal int Flushed;public long Length=>1L<<26;public bool ReadOnly=>false;public void Read(long at,Span<byte> b)=>throw new NotSupportedException();public void Write(long at,ReadOnlySpan<byte> b)=>throw new NotSupportedException();public void Flush(){if(Fail)throw new IOException("test writeback");Flushed++;}public void Dispose(){}}
 }

@@ -5,16 +5,19 @@ namespace Chrix.Devices;
 
 internal sealed class Dma
 {
-    readonly nint origin;readonly byte[]? test;readonly ulong first,end;
-    internal Dma(nint origin,ulong first,ulong end){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>1536UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;}
-    internal Dma(byte[] bytes){test=bytes;end=(ulong)bytes.Length;}
+    readonly nint origin;readonly byte[]? test;readonly ulong first,end;ulong zero=ulong.MaxValue;
+    internal Dma(nint origin,ulong first,ulong end,ulong zero=ulong.MaxValue){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>1536UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
+    internal Dma(byte[] bytes,ulong first=0,ulong zero=ulong.MaxValue){test=bytes;this.first=first;end=(ulong)bytes.Length;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
+    internal void SetZeroPage(ulong z){if(z%4096!=0||z>=first)throw new InvalidDataException("DMA zero page");zero=z;}
+    internal bool IsZeroRead(ulong p,ulong len)=>zero!=ulong.MaxValue&&p>=zero&&p<=zero+4096&&len<=zero+4096-p;
     internal void Range(ulong p,ulong len){if(p<first||p>end||len>end-p)throw new InvalidDataException("DMA outside guest RAM");}
+    internal void Range(ulong p,ulong len,bool writable){if(!writable&&IsZeroRead(p,len))return;Range(p,len);}
     internal ushort U16(ulong p){Range(p,2);return test!=null?BinaryPrimitives.ReadUInt16LittleEndian(test.AsSpan((int)p)):(ushort)Marshal.ReadInt16(origin,(int)p);}
     internal uint U32(ulong p){Range(p,4);return test!=null?BinaryPrimitives.ReadUInt32LittleEndian(test.AsSpan((int)p)):(uint)Marshal.ReadInt32(origin,(int)p);}
     internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(origin,(int)p);}
     internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(origin,(int)p,(short)v);}
     internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(origin,(int)p,(int)v);}
-    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);}
+    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);}
 }
 internal readonly record struct Segment(ulong Address,int Size,bool Write);
 internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
@@ -36,7 +39,7 @@ internal sealed class VQueue
         ushort head=mem.U16(Avail+4+2UL*(Next%N)),id=head;var seen=new HashSet<ushort>();var parts=new List<Segment>();int total=0;bool writable=false;
         for(;;){if(id>=N||!seen.Add(id))throw new InvalidDataException("descriptor index/cycle");ulong d=Desc+16UL*id,p=mem.U64(d);uint n=mem.U32(d+8);ushort f=mem.U16(d+12);
             if(n>2*1024*1024-total||(f&~3)!=0||writable&&(f&2)==0)throw new InvalidDataException("invalid segment length, direction or flags");
-            mem.Range(p,n);if(protectedRings.Any(s=>Overlap(p,n,s.p,s.size)))throw new InvalidDataException("payload touches a ring");
+            mem.Range(p,n,(f&2)!=0);if(protectedRings.Any(s=>Overlap(p,n,s.p,s.size)))throw new InvalidDataException("payload touches a ring");
             writable=(f&2)!=0;parts.Add(new(p,(int)n,writable));total+=(int)n;if((f&1)==0)return new(mem,parts,head);id=mem.U16(d+14);
         }
     }

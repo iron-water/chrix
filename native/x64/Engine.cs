@@ -1443,7 +1443,7 @@ internal sealed partial class Cpu(Physical ram)
                         if(!mmu.TryTranslateExec(entryPc,out uint paddr))return;
                         uint frame=paddr&~4095U;
                         uint fgen=mmu.FrameGen(frame);
-                        if(aotLib!=null&&left>Math.Max(poll,AotMinBudget)&&IsKnownAotFrame(frame)&&!IsAotRejected(paddr,fgen)){if(diag)aotYieldCount++;aotYield=true;return;}
+                        if(aotLib!=null&&left>Math.Max(poll,AotMinBudget)&&(aotLib.HasDynJit||IsKnownAotFrame(frame))&&!IsAotRejected(paddr,fgen)){if(diag)aotYieldCount++;aotYield=true;return;}
                         int idx=(int)((paddr*0x9e3779b1U)>>14);b=bTbl[idx];
                         if(b==null||b.Paddr!=paddr){
                             if(!bMap.TryGetValue(paddr,out b)){

@@ -20,6 +20,8 @@ internal sealed partial class Cpu
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotMarkFn(uint vcpuId, uint frame);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotInvFn(uint frame);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotRunFn(nint state);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotEnableDynJitFn(nint valloc, nint vprotect, nint vfree, uint maxMiB);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotDynJitStatsFn(uint vcpuId, out ulong compiles, out ulong steps, out ulong bytes, out ulong flushes);
 
     sealed class AotLibrary
     {
@@ -27,9 +29,11 @@ internal sealed partial class Cpu
         internal readonly AotRunFn Run;
         internal readonly AotMarkFn MarkCode;
         internal readonly AotInvFn Invalidate;
+        internal readonly AotDynJitStatsFn? DynJitStats;
+        internal readonly bool HasDynJit;
         internal readonly uint Pages, Entries;
-        internal AotLibrary(nint h, AotRunFn r, AotMarkFn m, AotInvFn inv, uint pages, uint entries)
-        { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; }
+        internal AotLibrary(nint h, AotRunFn r, AotMarkFn m, AotInvFn inv, uint pages, uint entries, bool hasDynJit, AotDynJitStatsFn? dynStats)
+        { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; HasDynJit = hasDynJit; DynJitStats = dynStats; }
     }
 
     static readonly object AotLoadLock = new();
@@ -139,7 +143,21 @@ internal sealed partial class Cpu
             var run = Marshal.GetDelegateForFunctionPointer<AotRunFn>(NativeLibrary.GetExport(h, "chrix_aot_run"));
             var mark = Marshal.GetDelegateForFunctionPointer<AotMarkFn>(NativeLibrary.GetExport(h, "chrix_aot_mark_code_frame"));
             var inv = Marshal.GetDelegateForFunctionPointer<AotInvFn>(NativeLibrary.GetExport(h, "chrix_aot_invalidate_frame"));
-            return new AotLibrary(h, run, mark, inv, pages, entries);
+            bool hasDynJit = false;
+            AotDynJitStatsFn? dynStats = null;
+            if (Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") != "1" &&
+                NativeLibrary.TryGetExport(h, "chrix_aot_enable_dynjit", out nint enPtr) &&
+                NativeLibrary.TryLoad("kernel32.dll", out nint k32) &&
+                NativeLibrary.TryGetExport(k32, "VirtualAlloc", out nint vaPtr) &&
+                NativeLibrary.TryGetExport(k32, "VirtualProtect", out nint vpPtr) &&
+                NativeLibrary.TryGetExport(k32, "VirtualFree", out nint vfPtr))
+            {
+                var enFn = Marshal.GetDelegateForFunctionPointer<AotEnableDynJitFn>(enPtr);
+                hasDynJit = enFn(vaPtr, vpPtr, vfPtr, 160u) != 0;
+                if (hasDynJit && NativeLibrary.TryGetExport(h, "chrix_aot_dynjit_stats", out nint stPtr))
+                    dynStats = Marshal.GetDelegateForFunctionPointer<AotDynJitStatsFn>(stPtr);
+            }
+            return new AotLibrary(h, run, mark, inv, pages, entries, hasDynJit, dynStats);
         }
         catch
         {
@@ -307,7 +325,7 @@ internal sealed partial class Cpu
             {
                 uint ef = endPa & ~4095U;
                 uint eg = M.FrameGen(ef);
-                if (isUp && !IsKnownAotFrame(ef)) MarkNonAotFrame(ef, eg, curEpoch);
+                if (!lib.HasDynJit && isUp && !IsKnownAotFrame(ef)) MarkNonAotFrame(ef, eg, curEpoch);
                 else MarkAotRejected(endPa, eg);
             }
         }
@@ -315,7 +333,7 @@ internal sealed partial class Cpu
         {
             if (hasEntryPa)
             {
-                if (isUp && !IsKnownAotFrame(entryFrame)) MarkNonAotFrame(entryFrame, entryGen, curEpoch);
+                if (!lib.HasDynJit && isUp && !IsKnownAotFrame(entryFrame)) MarkNonAotFrame(entryFrame, entryGen, curEpoch);
                 else MarkAotRejected(entryPa, entryGen);
             }
             else if (M.TryPeekExec(rip, out uint missPa) || (isUp && M.TryTranslateExec(rip, out missPa)))
@@ -323,7 +341,7 @@ internal sealed partial class Cpu
                 M.Faulted = false;
                 uint mf = missPa & ~4095U;
                 uint mg = M.FrameGen(mf);
-                if (isUp && !IsKnownAotFrame(mf)) MarkNonAotFrame(mf, mg, curEpoch);
+                if (!lib.HasDynJit && isUp && !IsKnownAotFrame(mf)) MarkNonAotFrame(mf, mg, curEpoch);
                 else MarkAotRejected(missPa, mg);
             }
         }
@@ -383,5 +401,13 @@ internal sealed partial class Cpu
             return 1;
         }
         return 0;
+    }
+
+    internal string DynJitStatsFragment()
+    {
+        var lib = aotLib;
+        if (lib == null || !lib.HasDynJit || lib.DynJitStats == null) return "";
+        lib.DynJitStats(VcpuId, out ulong comp, out ulong stp, out ulong bytes, out ulong flushes);
+        return $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes}";
     }
 }

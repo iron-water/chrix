@@ -34,7 +34,7 @@ internal sealed partial class Cpu
     internal string StatsLine(){
         double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);
         static string Top(Dictionary<int,long> d,int n)=>string.Join(",",d.OrderByDescending(kv=>kv.Value).Take(n).Select(kv=>$"0x{kv.Key:x}:{kv.Value}"));
-        return $"steps={Steps} block={BlockSteps} il={IlSteps} aot={AotSteps} aotEntries={AotEntries} aotFb={AotFallbacks} aotWalks={AotTlbWalks} aotMs={ms(aotRunTicks)} aotCalls={aotTryCalls} aotSkipNA={aotSkipNonAot} aotSkipRej={aotSkipReject} aotPosFb={aotPosDoneFb} aotZeroFb={aotZeroDoneFb} aotYields={aotYieldCount} math={HostMathSteps} liveIl={liveIlCount} totalIl={totalIlCount} ilCapSkipped={ilCapSkipped} " +
+        return $"steps={Steps} block={BlockSteps} il={IlSteps} aot={AotSteps} aotEntries={AotEntries} aotFb={AotFallbacks} aotWalks={AotTlbWalks} aotMs={ms(aotRunTicks)} aotCalls={aotTryCalls} aotSkipNA={aotSkipNonAot} aotSkipRej={aotSkipReject} aotPosFb={aotPosDoneFb} aotZeroFb={aotZeroDoneFb} aotYields={aotYieldCount}{DynJitStatsFragment()} math={HostMathSteps} liveIl={liveIlCount} totalIl={totalIlCount} ilCapSkipped={ilCapSkipped} " +
                $"decodes={decodeCount} decodeZero={decodeZeroOps} decodeMs={ms(decodeTicks)} emitMs={ms(compileTicks)} jitFirstMs={ms(firstIlTicks)} ilMs={ms(ilRunTicks)} " +
                $"blkMs={ms(blkRunTicks)} oneMs={ms(oneTicks)} hostMathMs={ms(hostMathTicks)} sliceSetupMs={ms(sliceSetupTicks)} " +
                $"walks={M.WalkCount} walkMs={ms(M.WalkTicks)} faults={M.FaultCount}/{faultCaught} faultCatchMs={ms(faultCatchTicks)} " +
