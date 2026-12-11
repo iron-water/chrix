@@ -16,6 +16,8 @@ try{
     if($LASTEXITCODE){throw 'shim build failed'}
     & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD chrix-launch.cpp userenv.lib advapi32.lib ole32.lib user32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:chrix-job.dll
     if($LASTEXITCODE){throw 'isolated launcher build failed'}
+    & cl.exe /nologo /W4 /WX /O2 /Zi /MT /std:c++20 /guard:cf "$root/native/g3/owner-main.cpp" /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:chrix-owner.exe
+    if($LASTEXITCODE){throw 'native owner launcher build failed'}
     & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD "$root/native/g3/projfsbridge.cpp" ProjectedFSLib.lib ole32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:projfsbridge.dll
     if($LASTEXITCODE){throw 'projfs bridge build failed'}
     $cfSrc=Join-Path $root 'native/cloudfiles/cfbridge.cpp'

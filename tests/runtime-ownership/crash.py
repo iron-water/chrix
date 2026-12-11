@@ -60,9 +60,10 @@ def run(bundle, dst, expected):
             assert receipt['broker'] == proc.pid and receipt['instance'] == json.loads(ident)['Id']
             session = str(uuid.UUID(receipt['session'])).upper(); stage = temp / ('chrix-worker-' + session)
             reg, pf = profile(session); assert stage.is_dir() and registered(reg) and pf.is_dir()
-            kids = children(proc.pid); hp = kids['chrix-net.exe']; assert listener(port) == {hp} and kids['chrix.exe'] == receipt['guardian']
+            guardian_exe = (bundle / 'chrix-owner.exe') if (bundle / 'chrix-owner.exe').is_file() else exe
+            kids = children(proc.pid); hp = kids['chrix-net.exe']; assert listener(port) == {hp} and kids[guardian_exe.name.lower()] == receipt['guardian']
             refs = []
-            for pid, image in ((kids['chrix.worker.exe'], stage/'Chrix.Worker.exe'), (hp, bundle/'worker/chrix-net.exe'), (receipt['guardian'], exe)):
+            for pid, image in ((kids['chrix.worker.exe'], stage/'Chrix.Worker.exe'), (hp, bundle/'worker/chrix-net.exe'), (receipt['guardian'], guardian_exe)):
                 ref = ProcessRef(pid, image); stack.callback(ref.close); refs.append(ref)
             print(f'READY {name}: instance, stage, registered profile, real worker and listening helper matched', flush=True)
             return proc, refs, stage, reg, pf, port, ident

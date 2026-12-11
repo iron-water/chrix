@@ -132,22 +132,34 @@ internal static class AdminSetup
         return (p.ExitCode, o.Result.Trim(), e.Result.Trim());
     }
 
+    static (int Exit, string Stdout, string Stderr) RunPowerShellScript(string script, int timeoutMs = 180000)
+    {
+        string wrapped = "$ProgressPreference = 'SilentlyContinue'\n" + script;
+        string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(wrapped));
+        return RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], timeoutMs);
+    }
+
+    const string FindVhdDiskFn =
+        "function Find-VhdDisk([string]$targetPath) { " +
+        "Get-Disk | Where-Object { if (-not $_.Location) { return $false }; $loc = $_.Location; if ($loc.StartsWith('\\\\?\\')) { $loc = $loc.Substring(4) }; [string]::Equals($loc, $targetPath, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1 " +
+        "}";
+
     static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
 
     static string BuildAllowProjFsFilterSnippet(string volExpr)
     {
         // Only apply on genuine Dev Drive volumes (fsutil devdrv query succeeds); ordinary ReFS volumes do not block PrjFlt.
         // Scoped per volume (/volume <vol>) and preserves existing ASCII filter tokens across Windows UI locales.
-        return string.Join("; ",
+        return string.Join("\n",
             $"$drvVol = ({volExpr}).TrimEnd('\\')",
             "$projAllowed = $false",
-            "try { $dq = & fsutil devdrv query $drvVol 2>&1; if ($LASTEXITCODE -eq 0) { " +
-            "$flts = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); " +
-            "[void]$flts.Add('WdFilter'); [void]$flts.Add('PrjFlt'); " +
-            "foreach ($ln in $dq) { if ($ln -match ':\\s*(.+)$') { foreach ($tok in ($Matches[1] -split ',')) { $t = $tok.Trim(); if ($t -match '^[A-Za-z][A-Za-z0-9_.-]{1,31}$' -and $t -notin @('None','Yes','No','ReFS')) { [void]$flts.Add($t) } } } }; " +
-            "$fltStr = ($flts | Sort-Object) -join ', '; " +
-            "$null = & fsutil devdrv setFiltersAllowed /f /volume $drvVol $fltStr 2>&1; " +
-            "if ($LASTEXITCODE -eq 0) { $projAllowed = $true } " +
+            "try { $dq = & fsutil devdrv query $drvVol 2>&1; if ($LASTEXITCODE -eq 0) {",
+            "  $flts = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)",
+            "  [void]$flts.Add('WdFilter'); [void]$flts.Add('PrjFlt')",
+            "  foreach ($ln in $dq) { if ($ln -match ':\\s*(.+)$') { foreach ($tok in ($Matches[1] -split ',')) { $t = $tok.Trim(); if ($t -match '^[A-Za-z][A-Za-z0-9_.-]{1,31}$' -and $t -notin @('None','Yes','No','ReFS')) { [void]$flts.Add($t) } } } }",
+            "  $fltStr = ($flts | Sort-Object) -join ', '",
+            "  $null = & fsutil devdrv setFiltersAllowed /f /volume $drvVol $fltStr 2>&1",
+            "  if ($LASTEXITCODE -eq 0) { $projAllowed = $true }",
             "} } catch {}");
     }
 
@@ -155,68 +167,111 @@ internal static class AdminSetup
     {
         bool isDriveLetter = mountTarget.Length is 1 or 2 && char.IsAsciiLetter(mountTarget[0]) && (mountTarget.Length == 1 || mountTarget[1] == ':');
         string letter = isDriveLetter ? char.ToUpperInvariant(mountTarget[0]).ToString() : "";
+        string assignDrive = $"$curVol = $part | Get-Volume -ErrorAction SilentlyContinue; $curDl = if ($curVol -and ([string]$curVol.DriveLetter -match '^[A-Za-z]$')) {{ ([string]$curVol.DriveLetter).ToUpperInvariant() }} else {{ '' }}; if ($curDl -and $curDl -ne '{letter}') {{ $part | Remove-PartitionAccessPath -AccessPath ($curDl + ':\\') -ErrorAction SilentlyContinue }}; if ($curDl -ne '{letter}') {{ $part | Set-Partition -NewDriveLetter '{letter}' }}";
         string mountLine = isDriveLetter
-            ? $"$part | Set-Partition -NewDriveLetter '{letter}'; $root = '{letter}:\\'"
-            : $"New-Item -ItemType Directory -Force -Path {PsQuote(mountTarget)} | Out-Null; $part | Add-PartitionAccessPath -AccessPath {PsQuote(mountTarget)}; $root = {PsQuote(mountTarget)}";
+            ? $"{assignDrive}\n$root = '{letter}:\\'"
+            : $"New-Item -ItemType Directory -Force -Path {PsQuote(mountTarget)} | Out-Null\n$part | Add-PartitionAccessPath -AccessPath {PsQuote(mountTarget)}\n$root = {PsQuote(mountTarget)}";
         if (attachExisting)
         {
-            return string.Join("; ",
-                "$ErrorActionPreference='Stop'",
-                $"$vhd = Mount-VHD -Path {PsQuote(vhdxPath)} -Passthru",
-                "$disk = $vhd | Get-Disk",
-                "$part = $disk | Get-Partition | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -First 1",
+            string assignMissing = isDriveLetter
+                ? assignDrive
+                : $"New-Item -ItemType Directory -Force -Path {PsQuote(mountTarget)} | Out-Null; $part | Add-PartitionAccessPath -AccessPath {PsQuote(mountTarget)}";
+            return string.Join("\n",
+                "$ErrorActionPreference = 'Stop'",
+                $"$vp = {PsQuote(vhdxPath)}",
+                "if (-not (Test-Path -LiteralPath $vp)) { throw ('VHDX not found: ' + $vp) }",
+                "$vpFull = (Resolve-Path -LiteralPath $vp).Path",
+                FindVhdDiskFn,
+                "$disk = Find-VhdDisk $vpFull",
+                "if (-not $disk) {",
+                "  $dp = @(('select vdisk file=\"' + $vpFull + '\"'), 'attach vdisk')",
+                "  $dpFile = [IO.Path]::GetTempFileName()",
+                "  try { Set-Content -LiteralPath $dpFile -Value ($dp -join \"`r`n\") -Encoding ASCII; $out = diskpart /s $dpFile 2>&1; if ($LASTEXITCODE -ne 0) { throw ('diskpart attach failed: ' + ($out -join ' ')) } } finally { Remove-Item -LiteralPath $dpFile -ErrorAction SilentlyContinue }",
+                "  for ($i = 0; $i -lt 20 -and -not $disk; $i++) {",
+                "    Start-Sleep -Milliseconds 250",
+                "    $disk = Find-VhdDisk $vpFull",
+                "  }",
+                "}",
+                "if (-not $disk) { throw ('Attached VHDX disk not found: ' + $vpFull) }",
+                "$part = $null",
+                "for ($i = 0; $i -lt 20 -and -not $part; $i++) {",
+                "  $part = $disk | Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -First 1",
+                "  if (-not $part) { Start-Sleep -Milliseconds 250 }",
+                "}",
                 "if (-not $part) { throw 'No usable partition found in existing VHDX' }",
-                "$vol = $part | Get-Volume",
-                "if (-not $vol.DriveLetter) { " + (isDriveLetter ? $"$part | Set-Partition -NewDriveLetter '{letter}'" : $"New-Item -ItemType Directory -Force -Path {PsQuote(mountTarget)} | Out-Null; $part | Add-PartitionAccessPath -AccessPath {PsQuote(mountTarget)}") + " }",
-                "$vol = $part | Get-Volume",
-                "$mount = if ($vol.DriveLetter) { ($vol.DriveLetter + ':\\') } else { " + PsQuote(mountTarget) + " }",
+                "$vol = $part | Get-Volume -ErrorAction SilentlyContinue",
+                "if (-not $vol -or (-not ([string]$vol.DriveLetter -match '^[A-Za-z]$') -and -not ($part.AccessPaths | Where-Object { $_ -and $_ -notlike '\\\\?\\Volume*' }))) { " + assignMissing + " }",
+                "$vol = $part | Get-Volume -ErrorAction SilentlyContinue",
+                "$ap = $part.AccessPaths | Where-Object { $_ -and $_ -notlike '\\\\?\\Volume*' } | Select-Object -First 1",
+                "$mount = if ($vol -and ([string]$vol.DriveLetter -match '^[A-Za-z]$')) { (([string]$vol.DriveLetter).ToUpperInvariant() + ':\\') } elseif ($ap) { $ap.TrimEnd('\\') + '\\' } else { " + PsQuote(mountTarget) + " }",
                 BuildAllowProjFsFilterSnippet("$mount"),
-                "Write-Output (ConvertTo-Json -Compress @{ attached=$true; vhdx=" + PsQuote(vhdxPath) + "; mountPath=$mount; fileSystem=$vol.FileSystemType; label=$vol.FileSystemLabel; sizeBytes=$vol.Size; projFsAllowed=$projAllowed })");
+                "$fs = if ($vol) { $vol.FileSystemType } else { 'ReFS' }",
+                "$lbl = if ($vol) { $vol.FileSystemLabel } else { '' }",
+                "$sz = if ($vol) { [int64]$vol.Size } else { 0 }",
+                "Write-Output (ConvertTo-Json -Compress @{ attached=$true; vhdx=$vpFull; mountPath=$mount; fileSystem=$fs; label=$lbl; sizeBytes=$sz; projFsAllowed=$projAllowed })");
         }
         // Windows 11 -DevDrive requires >= 50 GiB; for smaller sizes format standard ReFS with 64 KiB cluster size (full FSCTL_DUPLICATE_EXTENTS_TO_FILE support).
         string formatCmd = sizeGiB >= 50
             ? "$vol = try { $part | Format-Volume -FileSystem ReFS -DevDrive -NewFileSystemLabel 'ChrixDev' -Confirm:$false -ErrorAction Stop } catch { $part | Format-Volume -FileSystem ReFS -AllocationUnitSize 65536 -NewFileSystemLabel 'ChrixReFS' -Confirm:$false }"
             : "$vol = $part | Format-Volume -FileSystem ReFS -AllocationUnitSize 65536 -NewFileSystemLabel 'ChrixReFS' -Confirm:$false";
-        return string.Join("; ",
-            "$ErrorActionPreference='Stop'",
-            $"New-Item -ItemType Directory -Force -Path {PsQuote(Path.GetDirectoryName(vhdxPath)!)} | Out-Null",
-            $"if (Test-Path -LiteralPath {PsQuote(vhdxPath)}) {{ throw 'VHDX already exists; pass --attach-existing to mount without formatting' }}",
-            $"$sizeBytes = [uint64]{sizeGiB} * 1GB",
+        return string.Join("\n",
+            "$ErrorActionPreference = 'Stop'",
+            $"$vp = {PsQuote(vhdxPath)}",
+            "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vp) | Out-Null",
+            "if (Test-Path -LiteralPath $vp) { throw 'VHDX already exists; pass --attach-existing to mount without formatting' }",
             // Create dynamic VHDX via diskpart (works even when Hyper-V PowerShell module is NOT installed!)
             "$dp = @(",
-            $"  'create vdisk file=\"' + {PsQuote(vhdxPath)} + '\" maximum=' + ({sizeGiB} * 1024) + ' type=expandable',",
-            "  'select vdisk file=\"' + " + PsQuote(vhdxPath) + " + '\"',",
+            $"  ('create vdisk file=\"' + $vp + '\" maximum=' + ({sizeGiB} * 1024) + ' type=expandable'),",
+            "  ('select vdisk file=\"' + $vp + '\"'),",
             "  'attach vdisk',",
             "  'convert gpt',",
             "  'create partition primary'",
             ")",
             "$dpFile = [IO.Path]::GetTempFileName()",
             "try { Set-Content -LiteralPath $dpFile -Value ($dp -join \"`r`n\") -Encoding ASCII; $out = diskpart /s $dpFile 2>&1; if ($LASTEXITCODE -ne 0) { throw ('diskpart failed: ' + ($out -join ' ')) } } finally { Remove-Item -LiteralPath $dpFile -ErrorAction SilentlyContinue }",
-            "Start-Sleep -Milliseconds 600",
-            "$disk = Get-Disk | Where-Object { $_.Location -eq " + PsQuote(vhdxPath) + " -or $_.FriendlyName -like '*Virtual Disk*' } | Sort-Object Number -Descending | Select-Object -First 1",
-            "if (-not $disk) { throw 'Attached VHDX disk not found' }",
-            "$part = $disk | Get-Partition | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -Last 1",
+            "$vpFull = (Resolve-Path -LiteralPath $vp).Path",
+            FindVhdDiskFn,
+            "$disk = $null",
+            "for ($i = 0; $i -lt 20 -and -not $disk; $i++) {",
+            "  Start-Sleep -Milliseconds 250",
+            "  $disk = Find-VhdDisk $vpFull",
+            "}",
+            "if (-not $disk) { throw ('Attached VHDX disk not found for: ' + $vpFull) }",
+            "$part = $null",
+            "for ($i = 0; $i -lt 20 -and -not $part; $i++) {",
+            "  $part = $disk | Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -Last 1",
+            "  if (-not $part) { Start-Sleep -Milliseconds 250 }",
+            "}",
             "if (-not $part) { throw 'Partition not found on new VHDX' }",
             formatCmd,
             mountLine,
-            $"$envDir = Join-Path $root 'chrix-home'",
+            "$envDir = Join-Path $root 'chrix-home'",
             "New-Item -ItemType Directory -Force -Path $envDir | Out-Null",
             // Strict ACL: SYSTEM, Administrators, and the target ordinary user SID only (no Authenticated Users/Everyone).
             $"icacls $envDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*{userSid}:(OI)(CI)F' | Out-Null",
             "if ($LASTEXITCODE -ne 0) { throw 'icacls ACL setup failed' }",
             BuildAllowProjFsFilterSnippet("$root"),
-            "$vol = $part | Get-Volume",
-            "Write-Output (ConvertTo-Json -Compress @{ created=$true; vhdx=" + PsQuote(vhdxPath) + "; mountPath=$root; chrixHome=$envDir; fileSystem=$vol.FileSystemType; label=$vol.FileSystemLabel; sizeBytes=$vol.Size; projFsAllowed=$projAllowed })");
+            "$vol = $part | Get-Volume -ErrorAction SilentlyContinue",
+            "$fs = if ($vol) { $vol.FileSystemType } else { 'ReFS' }",
+            "$lbl = if ($vol) { $vol.FileSystemLabel } else { 'ChrixReFS' }",
+            "$sz = if ($vol) { [int64]$vol.Size } else { 0 }",
+            "Write-Output (ConvertTo-Json -Compress @{ created=$true; vhdx=$vpFull; mountPath=$root; chrixHome=$envDir; fileSystem=$fs; label=$lbl; sizeBytes=$sz; projFsAllowed=$projAllowed })");
     }
 
     static string BuildDetachScript(string vhdxPath)
     {
-        return string.Join("; ",
-            "$ErrorActionPreference='Stop'",
-            "$dp = @('select vdisk file=\"' + " + PsQuote(vhdxPath) + " + '\"', 'detach vdisk')",
+        return string.Join("\n",
+            "$ErrorActionPreference = 'Stop'",
+            $"$vp = {PsQuote(vhdxPath)}",
+            "if (-not (Test-Path -LiteralPath $vp)) { throw ('VHDX not found: ' + $vp) }",
+            "$vpFull = (Resolve-Path -LiteralPath $vp).Path",
+            FindVhdDiskFn,
+            "$attached = Find-VhdDisk $vpFull",
+            "if (-not $attached) { Write-Output (ConvertTo-Json -Compress @{ detached=$true; alreadyDetached=$true; vhdx=$vpFull }); exit 0 }",
+            "$dp = @(('select vdisk file=\"' + $vpFull + '\"'), 'detach vdisk')",
             "$dpFile = [IO.Path]::GetTempFileName()",
             "try { Set-Content -LiteralPath $dpFile -Value ($dp -join \"`r`n\") -Encoding ASCII; $out = diskpart /s $dpFile 2>&1; if ($LASTEXITCODE -ne 0) { throw ('diskpart detach failed: ' + ($out -join ' ')) } } finally { Remove-Item -LiteralPath $dpFile -ErrorAction SilentlyContinue }",
-            "Write-Output (ConvertTo-Json -Compress @{ detached=$true; vhdx=" + PsQuote(vhdxPath) + " })");
+            "Write-Output (ConvertTo-Json -Compress @{ detached=$true; alreadyDetached=$false; vhdx=$vpFull })");
     }
 
     const string AutoMountTaskName = "Chrix-DevDrive-AutoMount";
@@ -224,8 +279,8 @@ internal static class AdminSetup
     static string BuildAutoMountTaskScript(string chrixExe, string vhdxPath, string mountTarget)
     {
         string argStr = $"setup-admin --apply --attach-existing \"{vhdxPath}\" --mount \"{mountTarget}\" --no-auto-mount";
-        return string.Join("; ",
-            "$ErrorActionPreference='Stop'",
+        return string.Join("\n",
+            "$ErrorActionPreference = 'Stop'",
             $"$act = New-ScheduledTaskAction -Execute {PsQuote(chrixExe)} -Argument {PsQuote(argStr)}",
             "$trig = New-ScheduledTaskTrigger -AtStartup",
             "$trig.Delay = 'PT10S'",
@@ -378,7 +433,7 @@ internal static class AdminSetup
         if (opt.DevDrive || opt.AttachExistingVhdx != null)
         {
             string script = BuildDevDriveCreateScript(vhdxPath, sizeGiB, mountTarget, userSid, opt.AttachExistingVhdx != null);
-            var (rc, stdout, stderr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 240000);
+            var (rc, stdout, stderr) = RunPowerShellScript(script, 240000);
             if (rc != 0) throw new IOException($"DevDrive setup failed (rc={rc}): {stderr} {stdout}");
             using var doc = JsonDocument.Parse(stdout);
             recVhdx = vhdxPath;
@@ -390,7 +445,7 @@ internal static class AdminSetup
             if (!opt.NoAutoMount && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
             {
                 string taskScript = BuildAutoMountTaskScript(Environment.ProcessPath!, vhdxPath, recMount ?? mountTarget);
-                var (trc, tout, terr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", taskScript], 60000);
+                var (trc, tout, terr) = RunPowerShellScript(taskScript, 60000);
                 if (trc == 0)
                 {
                     recAutoMount = true;
@@ -407,11 +462,11 @@ internal static class AdminSetup
         if (opt.DetachVhdx != null)
         {
             string script = BuildDetachScript(vhdxPath);
-            var (rc, stdout, stderr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 120000);
+            var (rc, stdout, stderr) = RunPowerShellScript(script, 120000);
             if (rc != 0) throw new IOException($"DevDrive detach failed (rc={rc}): {stderr} {stdout}");
             if (!opt.NoAutoMount)
             {
-                _ = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", BuildRemoveAutoMountTaskScript()], 30000);
+                _ = RunPowerShellScript(BuildRemoveAutoMountTaskScript(), 30000);
                 recAutoMount = false;
             }
             results.Add(new { step = "devdrive-detach", ok = true, vhdxPath, autoMountTaskRemoved = !opt.NoAutoMount });
@@ -434,8 +489,8 @@ internal static class AdminSetup
             foreach (var rv in HostCapabilities.EnumerateReFsVolumes())
             {
                 if (string.IsNullOrWhiteSpace(rv.MountPath)) continue;
-                string allowScript = BuildAllowProjFsFilterSnippet(PsQuote(rv.MountPath)) + "; Write-Output $projAllowed";
-                var (arc, aout, _) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", allowScript], 60000);
+                string allowScript = BuildAllowProjFsFilterSnippet(PsQuote(rv.MountPath)) + "\nWrite-Output $projAllowed";
+                var (arc, aout, _) = RunPowerShellScript(allowScript, 60000);
                 if (arc == 0 && aout.Trim().Equals("True", StringComparison.OrdinalIgnoreCase))
                     recProjAllowed = true;
             }
@@ -458,7 +513,7 @@ internal static class AdminSetup
             string verb = opt.RevertDefenderExclusions ? "Remove-MpPreference" : "Add-MpPreference";
             string psList = string.Join(",", paths.Select(PsQuote));
             string script = $"$ErrorActionPreference='Stop'; {verb} -ExclusionPath @({psList})";
-            var (rc, _, stderr) = RunProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 60000);
+            var (rc, _, stderr) = RunPowerShellScript(script, 60000);
             if (rc != 0) throw new IOException($"{verb} failed (rc={rc}): {stderr}");
             if (opt.RevertDefenderExclusions) foreach (var p in paths) recDef.Remove(p);
             else foreach (var p in paths) recDef.Add(p);

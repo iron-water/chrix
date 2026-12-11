@@ -409,7 +409,7 @@ internal static class Broker
                 if (hostCmd != null || shm != null) Console.Error.WriteLine($"[ipc] hostCmdAllowed={hostCmd?.AllowedCalls ?? 0} hostCmdDenied={hostCmd?.DeniedCalls ?? 0} shmOps={shm?.GuestOps ?? 0} shmDenied={shm?.DeniedOps ?? 0}");
                 string tier = (brokerElevated && p.AdminOptIn)
                     ? "admin-accelerated"
-                    : ((largePageBacked || sharedAotPath != null || sched.AffinityMask != 0 || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
+                    : ((largePageBacked || sharedAotPath != null || !string.IsNullOrWhiteSpace(p.CpuAffinity) || warmClaim != null || hasPrioPriv) ? "userspace-with-1a-prep" : "userspace-baseline");
                 string netMode = net == null ? "none" : net.TransportMode;
                 Console.Error.WriteLine($"[broker] appContainer=true capabilities=0 workerElevated={workerElev != 0} jobLimit=1 tier={tier} largePages={largePageBacked} affinity=0x{appliedAff:x} priority=0x{appliedPrio:x} cpuCapPct={sched.CpuRateCapPct} netFast={fastNet} fwRules={adminFw?.ActiveRules ?? 0} sharedAot={sharedAotPath != null} calls={session.Calls} denied={session.Denied} exit={exit} ioPrio={appliedIoPrio} wsBoost={wsBoosted != 0} warmPool={warmClaim != null} gcLargePages={gcLargePages} fastVerify={fastVerifyAny} netMode={netMode}");
                 return unchecked((int)exit);

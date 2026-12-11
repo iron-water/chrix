@@ -24,12 +24,16 @@
 
 #define AOT_ABI_VERSION        1u
 #define AOT_MAX_VCPUS          16u
+#ifndef AOT_TLB_SIZE
 #define AOT_TLB_SIZE           4096u
+#endif
 #define AOT_TLB_MASK           (AOT_TLB_SIZE - 1u)
 #define AOT_PMD_SIZE           512u
 #define AOT_PMD_MASK           (AOT_PMD_SIZE - 1u)
 #define AOT_PC_CACHE_SZ        65536u
 #define AOT_PC_CACHE_MK        (AOT_PC_CACHE_SZ - 1u)
+#define AOT_RSB_SIZE           16u
+#define AOT_RSB_MASK           (AOT_RSB_SIZE - 1u)
 #define AOT_MAX_PAGES          (1536u * 256u) /* 1536 MiB / 4 KiB = 393216 pages */
 #define AOT_MAX_COMPILED_PAGES 16384u
 #define AOT_MAX_MODS           32u
@@ -151,39 +155,97 @@ typedef struct AotPcCache {
 } AotPcCache;
 _Static_assert(sizeof(AotPcCache) == 32, "AotPcCache must be 32 bytes for power-of-2 indexing");
 
-typedef struct AotCtx {
-    /* read_tlb at offset 0 eliminates +0x20 address add on every guest load! */
-    AotTlbSlot read_tlb[AOT_TLB_SIZE];   /* 64 KiB @ 0x00000 */
-    AotTlbSlot write_tlb[AOT_TLB_SIZE];  /* 64 KiB @ 0x10000 */
-    /* Hot L1d-resident state right after TLBs */
-    uint64_t gen_shift;
-    uint64_t write_gen_shift;
-    uint64_t slow_val;                   /* 3-arg aot_read*_slow return channel (zero stack spills!) */
-    uint32_t exec_gen;
-    uint32_t call_depth;
-    uint16_t exec_gen16;
-    uint16_t pad16;
-    uint32_t pad32;
-    const void *dyn_helpers[20];         /* 160 B helper & stub jump table for DynJIT */
+typedef struct AotRsbEnt {
+    uint64_t ret_pc;   /* +0: guest return VA (0 when invalid) */
+    void    *ret_code; /* +8: RX DynJIT code pointer for ret_pc */
+} AotRsbEnt;
+_Static_assert(sizeof(AotRsbEnt) == 16, "AotRsbEnt must be 16 bytes");
+
+typedef struct __attribute__((aligned(128))) AotCtx {
+    /* Cold-ish DynJIT helper jump table & 16-entry L1d RSB immediately before hot prefix */
+    const void *dyn_helpers[24];         /* 192 B */
+    AotRsbEnt   rsb[AOT_RSB_SIZE];       /* 256 B (offset from read_tlb = -384) */
+    /* 128-byte hot prefix directly before read_tlb: EVERY field accessed via [rbx - disp8]! */
+    uint64_t    hot_pad[2];              /* [rbx - 128 .. -120] */
+    void       *link_stub_ptr;           /* [rbx - 112] */
+    void       *dispatch_resolve_ptr;    /* [rbx - 104] */
+    void       *exit_stub_ptr;           /* [rbx - 96] */
+    void       *dispatch_stub_ptr;       /* [rbx - 88] */
+    void       *link_resolve_ptr;        /* [rbx - 80] */
+    uint64_t    slow_val;                /* [rbx - 72] */
+    uint64_t    rsb_idx;                 /* [rbx - 64] */
+    uint64_t    exec_gen;                /* [rbx - 56] (64-bit, never wraps) */
+    int64_t     rem;                     /* [rbx - 48] (budget - poll_at) */
+    uintptr_t   stk_w_delta;             /* [rbx - 40] */
+    uint64_t    stk_w_tag;               /* [rbx - 32] (1ULL = invalid) */
+    uintptr_t   stk_r_delta;             /* [rbx - 24] */
+    uint64_t    stk_r_tag;               /* [rbx - 16] (1ULL = invalid) */
+    uint64_t    gen_shift;               /* [rbx - 8] */
+    /* DynJIT RBX points HERE (&ctx->read_tlb[0]) so read_tlb is [rbx + rdx]! */
+    AotTlbSlot  read_tlb[AOT_TLB_SIZE];
+    AotTlbSlot  write_tlb[AOT_TLB_SIZE];
+    /* Compatibility & L1d PMD cache */
+    uint64_t    write_gen_shift;
+    uint32_t    call_depth;
+    uint16_t    exec_gen16;
+    uint16_t    pad16;
     /* 512-entry L1d PMD cache (va >> 21 -> L0 page table frame) cuts 4-level Sv48 walk to 1 load */
-    uint64_t pmd_tag[AOT_PMD_SIZE];      /* 4 KiB */
-    uint32_t pmd_page[AOT_PMD_SIZE];     /* 2 KiB */
+    uint64_t    pmd_tag[AOT_PMD_SIZE];   /* 4 KiB */
+    uint32_t    pmd_page[AOT_PMD_SIZE];  /* 2 KiB */
     /* Verified module base & page epochs for direct intra-module calls */
-    uint64_t mod_base[AOT_MAX_MODS];
-    uint16_t mod_gen[AOT_MAX_MODS];
-    uint16_t page_ok_gen[AOT_MAX_COMPILED_PAGES]; /* 32 KiB */
+    uint64_t    mod_base[AOT_MAX_MODS];
+    uint16_t    mod_gen[AOT_MAX_MODS];
+    uint16_t    page_ok_gen[AOT_MAX_COMPILED_PAGES]; /* 32 KiB */
     /* Cold slow-path & dispatch tables */
-    uint64_t pgd;
-    uint64_t serial;
-    uint32_t last_smc;
-    uint32_t gen;
-    uint32_t write_gen;
-    uint32_t read_frame[AOT_TLB_SIZE];
-    uint32_t write_frame[AOT_TLB_SIZE];
-    uint64_t exec_tag[AOT_TLB_SIZE];
-    uint32_t exec_frame[AOT_TLB_SIZE];
-    AotPcCache pc_cache[AOT_PC_CACHE_SZ];
+    uint64_t    pgd;
+    uint64_t    serial;
+    uint32_t    last_smc;
+    uint32_t    gen;
+    uint32_t    write_gen;
+    uint32_t    read_frame[AOT_TLB_SIZE];
+    uint32_t    write_frame[AOT_TLB_SIZE];
+    uint64_t    exec_tag[AOT_TLB_SIZE];
+    uint32_t    exec_frame[AOT_TLB_SIZE];
+    AotPcCache  pc_cache[AOT_PC_CACHE_SZ];
 } AotCtx;
+
+#define AOT_CTX_RBX_BIAS      ((int32_t)offsetof(AotCtx, read_tlb))
+#define AOT_OFF_GEN_SHIFT     (-8)
+#define AOT_OFF_STK_R_TAG     (-16)
+#define AOT_OFF_STK_R_DELTA   (-24)
+#define AOT_OFF_STK_W_TAG     (-32)
+#define AOT_OFF_STK_W_DELTA   (-40)
+#define AOT_OFF_REM           (-48)
+#define AOT_OFF_EXEC_GEN      (-56)
+#define AOT_OFF_RSB_IDX       (-64)
+#define AOT_OFF_SLOW_VAL      (-72)
+#define AOT_OFF_LINK_RESOLVE  (-80)
+#define AOT_OFF_DISPATCH_STUB (-88)
+#define AOT_OFF_EXIT_STUB     (-96)
+#define AOT_OFF_DISPATCH_RES  (-104)
+#define AOT_OFF_LINK_STUB     (-112)
+#define AOT_OFF_RSB_BASE      (-384)
+#define AOT_OFF_HELPERS_BASE  (-576)
+#define AOT_OFF_WRITE_TLB     ((int32_t)(AOT_TLB_SIZE * sizeof(AotTlbSlot)))
+
+_Static_assert(offsetof(AotCtx, read_tlb) == 576, "AotCtx RBX bias");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, gen_shift) == 8, "gen_shift disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, stk_r_tag) == 16, "stk_r_tag disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, stk_r_delta) == 24, "stk_r_delta disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, stk_w_tag) == 32, "stk_w_tag disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, stk_w_delta) == 40, "stk_w_delta disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, rem) == 48, "rem disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, exec_gen) == 56, "exec_gen disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, rsb_idx) == 64, "rsb_idx disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, slow_val) == 72, "slow_val disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, link_resolve_ptr) == 80, "link_resolve disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, dispatch_stub_ptr) == 88, "dispatch_stub disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, exit_stub_ptr) == 96, "exit_stub disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, dispatch_resolve_ptr) == 104, "dispatch_res disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, link_stub_ptr) == 112, "link_stub disp8");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, rsb) == 384, "rsb offset");
+_Static_assert(offsetof(AotCtx, read_tlb) - offsetof(AotCtx, dyn_helpers) == 576, "dyn_helpers offset");
+_Static_assert(offsetof(AotCtx, write_tlb) - offsetof(AotCtx, read_tlb) == AOT_TLB_SIZE * 16, "write_tlb offset");
 
 /* Shared across vCPUs: physical frame code bitmap, verified AOT page cache & read-only zero page. */
 #ifdef CHRIX_AOT_DEFINE_RUNTIME
@@ -243,45 +305,72 @@ static __forceinline void aot_bump_exec_gen16(AotCtx *ctx) {
     }
 }
 
-static void aot_invalidate_write_tlb(AotCtx *ctx) {
-    if (++ctx->write_gen >= 4095u) {
-        __builtin_memset(ctx->write_tlb, 0, sizeof(ctx->write_tlb));
-        ctx->write_gen = 1u;
+static void aot_zero_fast(void *ptr, size_t bytes) {
+    uint8_t *p = (uint8_t *)ptr;
+#if defined(__AVX2__)
+    __m256i z = _mm256_setzero_si256();
+    while (bytes >= 128u) {
+        _mm256_storeu_si256((__m256i *)(p + 0), z);
+        _mm256_storeu_si256((__m256i *)(p + 32), z);
+        _mm256_storeu_si256((__m256i *)(p + 64), z);
+        _mm256_storeu_si256((__m256i *)(p + 96), z);
+        p += 128; bytes -= 128u;
     }
-    ctx->write_gen_shift = (uint64_t)ctx->write_gen << 52;
+    while (bytes >= 32u) {
+        _mm256_storeu_si256((__m256i *)p, z);
+        p += 32; bytes -= 32u;
+    }
+#endif
+    while (bytes >= 8u) {
+        uint64_t z64 = 0; __builtin_memcpy(p, &z64, 8);
+        p += 8; bytes -= 8u;
+    }
+    while (bytes--) *p++ = 0;
+}
+
+static void aot_invalidate_write_tlb(AotCtx *ctx) {
+    /* Unify write_tlb tag epoch with gen_shift so DynJIT needs ZERO dedicated write_gen register!
+     * Clearing 32 KiB write_tlb with AVX2 takes ~250 ns and only occurs on rare SMC/mark_code_frame. */
+    aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
+    ctx->stk_w_tag = 1ULL;
+    ctx->write_gen_shift = ctx->gen_shift;
+}
+
+static void aot_bump_exec_gen(AotCtx *ctx) {
+    ctx->exec_gen++;
+    if ((uint32_t)ctx->exec_gen == 0u) {
+        aot_zero_fast(ctx->pc_cache, sizeof(ctx->pc_cache));
+        ctx->exec_gen++;
+    }
+    aot_zero_fast(ctx->rsb, sizeof(ctx->rsb));
+    ctx->rsb_idx = 0ULL;
+    aot_bump_exec_gen16(ctx);
 }
 
 static void aot_sync_context(AotState *st, AotCtx *ctx) {
     uint32_t gsmc = __atomic_load_n(&g_global_smc_epoch, __ATOMIC_ACQUIRE);
     uint32_t combined_smc = st->smc_count ^ gsmc;
-    if (st->pgd != ctx->pgd || st->serial != ctx->serial) {
+    if (ctx->gen == 0u || st->pgd != ctx->pgd || st->serial != ctx->serial) {
         ctx->pgd = st->pgd;
         ctx->serial = st->serial;
         ctx->last_smc = combined_smc;
         if (++ctx->gen >= 4095u) {
-            __builtin_memset(ctx->read_tlb, 0, sizeof(ctx->read_tlb));
-            __builtin_memset(ctx->exec_tag, 0, sizeof(ctx->exec_tag));
-            __builtin_memset(ctx->pmd_tag, 0, sizeof(ctx->pmd_tag));
+            aot_zero_fast(ctx->read_tlb, sizeof(ctx->read_tlb));
+            aot_zero_fast(ctx->write_tlb, sizeof(ctx->write_tlb));
+            aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
+            aot_zero_fast(ctx->pmd_tag, sizeof(ctx->pmd_tag));
             ctx->gen = 1u;
         }
         ctx->gen_shift = (uint64_t)ctx->gen << 52;
-        aot_invalidate_write_tlb(ctx);
-        ctx->exec_gen++;
-        if (ctx->exec_gen == 0) {
-            __builtin_memset(ctx->pc_cache, 0, sizeof(ctx->pc_cache));
-            ctx->exec_gen = 1;
-        }
-        aot_bump_exec_gen16(ctx);
+        ctx->write_gen_shift = ctx->gen_shift;
+        ctx->stk_r_tag = 1ULL;
+        ctx->stk_w_tag = 1ULL;
+        aot_bump_exec_gen(ctx);
     } else if (combined_smc != ctx->last_smc) {
-        /* SMC-only change: keep read_tlb, exec_tag, and pmd_tag 100% warm! */
+        /* SMC-only change: keep read_tlb, exec_tag, stk_r_tag, and pmd_tag 100% warm! */
         ctx->last_smc = combined_smc;
         aot_invalidate_write_tlb(ctx);
-        ctx->exec_gen++;
-        if (ctx->exec_gen == 0) {
-            __builtin_memset(ctx->pc_cache, 0, sizeof(ctx->pc_cache));
-            ctx->exec_gen = 1;
-        }
-        aot_bump_exec_gen16(ctx);
+        aot_bump_exec_gen(ctx);
     }
 }
 
@@ -305,10 +394,12 @@ AOT_COLD_SLOW int aot_read1_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_read2_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_read4_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_read8_slow(AotState *st, AotCtx *ctx, uint64_t va);
+AOT_COLD_SLOW int aot_stk_read8_slow(AotState *st, AotCtx *ctx, uint64_t va);
 AOT_COLD_SLOW int aot_write1_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v);
 AOT_COLD_SLOW int aot_write2_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v);
 AOT_COLD_SLOW int aot_write4_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v);
 AOT_COLD_SLOW int aot_write8_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v);
+AOT_COLD_SLOW int aot_stk_write8_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v);
 AOT_COLD_SLOW int aot_read16_slow(AotState *st, AotCtx *ctx, uint64_t va, void *out16);
 AOT_COLD_SLOW int aot_write16_slow(AotState *st, AotCtx *ctx, uint64_t va, const void *in16);
 AOT_COLD_SLOW int aot_read32_slow(AotState *st, AotCtx *ctx, uint64_t va, void *out32);
@@ -893,7 +984,7 @@ static __forceinline int aot_translate_read(AotState *st, AotCtx *ctx, uint64_t 
 }
 
 int aot_translate_write(AotState *st, AotCtx *ctx, uint64_t va, uint32_t *out_paddr) {
-    uint64_t key = (va >> 12) | ctx->write_gen_shift;
+    uint64_t key = (va >> 12) | ctx->gen_shift;
     uint32_t idx = (uint32_t)key & AOT_TLB_MASK;
     if (__builtin_expect(ctx->write_tlb[idx].tag == key, 1)) {
         *out_paddr = ctx->write_frame[idx] + (uint32_t)(va & 4095u);
@@ -925,6 +1016,21 @@ static __forceinline int aot_translate_exec(AotState *st, AotCtx *ctx, uint64_t 
     return 1;
 }
 
+#ifdef CHRIX_AOT_PROFILE
+static uint64_t g_prof[12];
+/* 0=total_tsc, 1=compile_tsc, 2=vprot_tsc, 3=vprot_cnt, 4=slow_mem_tsc, 5=slow_mem_cnt,
+ * 6=vex_tsc, 7=vex_cnt, 8=aux_tsc, 9=aux_cnt, 10=disp_tsc, 11=disp_cnt */
+static __forceinline uint64_t aot_rdtsc(void) { return __builtin_ia32_rdtsc(); }
+#define AOT_PROF_START(var) uint64_t var = aot_rdtsc()
+#define AOT_PROF_END(var, idx, cidx) do { g_prof[idx] += (aot_rdtsc() - (var)); if ((cidx) >= 0) g_prof[cidx]++; } while (0)
+__declspec(dllexport) void chrix_aot_prof(uint64_t *out12) {
+    if (out12) __builtin_memcpy(out12, g_prof, sizeof(g_prof));
+}
+#else
+#define AOT_PROF_START(var) do {} while (0)
+#define AOT_PROF_END(var, idx, cidx) do {} while (0)
+#endif
+
 static __forceinline int aot_read_slow_core(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_t *out) {
     const uint8_t *ram = (const uint8_t *)(uintptr_t)st->ram_origin;
     uint32_t zero = st->ram_zero;
@@ -952,18 +1058,31 @@ static int aot_read_slow(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_t
     return aot_read_slow_core(st, ctx, va, n, out);
 }
 
-AOT_COLD_SLOW int aot_read1_slow(AotState *st, AotCtx *ctx, uint64_t va) { return aot_read_slow_core(st, ctx, va, 1, &ctx->slow_val); }
-AOT_COLD_SLOW int aot_read2_slow(AotState *st, AotCtx *ctx, uint64_t va) { return aot_read_slow_core(st, ctx, va, 2, &ctx->slow_val); }
-AOT_COLD_SLOW int aot_read4_slow(AotState *st, AotCtx *ctx, uint64_t va) { return aot_read_slow_core(st, ctx, va, 4, &ctx->slow_val); }
-AOT_COLD_SLOW int aot_read8_slow(AotState *st, AotCtx *ctx, uint64_t va) { return aot_read_slow_core(st, ctx, va, 8, &ctx->slow_val); }
+AOT_COLD_SLOW int aot_read1_slow(AotState *st, AotCtx *ctx, uint64_t va) { AOT_PROF_START(_t); int r = aot_read_slow_core(st, ctx, va, 1, &ctx->slow_val); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_read2_slow(AotState *st, AotCtx *ctx, uint64_t va) { AOT_PROF_START(_t); int r = aot_read_slow_core(st, ctx, va, 2, &ctx->slow_val); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_read4_slow(AotState *st, AotCtx *ctx, uint64_t va) { AOT_PROF_START(_t); int r = aot_read_slow_core(st, ctx, va, 4, &ctx->slow_val); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_read8_slow(AotState *st, AotCtx *ctx, uint64_t va) { AOT_PROF_START(_t); int r = aot_read_slow_core(st, ctx, va, 8, &ctx->slow_val); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_stk_read8_slow(AotState *st, AotCtx *ctx, uint64_t va) {
+    AOT_PROF_START(_t);
+    if (!aot_read_slow_core(st, ctx, va, 8, &ctx->slow_val)) { AOT_PROF_END(_t, 4, 5); return 0; }
+    if ((va & 7u) == 0u && (va >> 48) == 0u) {
+        uint32_t idx = (uint32_t)(va >> 12) & AOT_TLB_MASK;
+        uint64_t key = (va >> 12) | ctx->gen_shift;
+        if (ctx->read_tlb[idx].tag == key) {
+            ctx->stk_r_tag = (va & ~4095ULL) >> 3;
+            ctx->stk_r_delta = ctx->read_tlb[idx].delta;
+        }
+    }
+    AOT_PROF_END(_t, 4, 5);
+    return 1;
+}
 
 static int aot_write_commit_smc(AotState *st, AotCtx *ctx, uint32_t frame) {
     if (__builtin_expect(aot_clear_code_frame_on_write(frame), 0)) {
         st->smc_count++;
         st->fault_va = frame;
         aot_invalidate_write_tlb(ctx);
-        ctx->exec_gen++;
-        aot_bump_exec_gen16(ctx);
+        aot_bump_exec_gen(ctx);
         return AOT_WR_SMC;
     }
     return AOT_WR_OK;
@@ -995,10 +1114,24 @@ static int aot_write_slow(AotState *st, AotCtx *ctx, uint64_t va, int n, uint64_
     return aot_write_slow_core(st, ctx, va, n, v);
 }
 
-AOT_COLD_SLOW int aot_write1_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { return aot_write_slow_core(st, ctx, va, 1, v); }
-AOT_COLD_SLOW int aot_write2_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { return aot_write_slow_core(st, ctx, va, 2, v); }
-AOT_COLD_SLOW int aot_write4_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { return aot_write_slow_core(st, ctx, va, 4, v); }
-AOT_COLD_SLOW int aot_write8_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { return aot_write_slow_core(st, ctx, va, 8, v); }
+AOT_COLD_SLOW int aot_write1_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { AOT_PROF_START(_t); int r = aot_write_slow_core(st, ctx, va, 1, v); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_write2_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { AOT_PROF_START(_t); int r = aot_write_slow_core(st, ctx, va, 2, v); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_write4_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { AOT_PROF_START(_t); int r = aot_write_slow_core(st, ctx, va, 4, v); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_write8_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) { AOT_PROF_START(_t); int r = aot_write_slow_core(st, ctx, va, 8, v); AOT_PROF_END(_t, 4, 5); return r; }
+AOT_COLD_SLOW int aot_stk_write8_slow(AotState *st, AotCtx *ctx, uint64_t va, uint64_t v) {
+    AOT_PROF_START(_t);
+    int wr = aot_write_slow_core(st, ctx, va, 8, v);
+    if (wr == AOT_WR_OK && (va & 7u) == 0u && (va >> 48) == 0u) {
+        uint32_t idx = (uint32_t)(va >> 12) & AOT_TLB_MASK;
+        uint64_t key = (va >> 12) | ctx->gen_shift;
+        if (ctx->write_tlb[idx].tag == key) {
+            ctx->stk_w_tag = (va & ~4095ULL) >> 3;
+            ctx->stk_w_delta = ctx->write_tlb[idx].delta;
+        }
+    }
+    AOT_PROF_END(_t, 4, 5);
+    return wr;
+}
 
 AOT_COLD_SLOW int aot_read16_slow(AotState *st, AotCtx *ctx, uint64_t va, void *out16) {
     uint64_t a = 0, b = 0;
@@ -1174,7 +1307,7 @@ static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, Aot
             ctx->pc_cache[h].pc = pc;
             ctx->pc_cache[h].base_va = (uint64_t)(uintptr_t)code;
             ctx->pc_cache[h].fn = aot_dynjit_run_trampoline;
-            ctx->pc_cache[h].gen = ctx->exec_gen;
+            ctx->pc_cache[h].gen = (uint32_t)ctx->exec_gen;
             ctx->pc_cache[h].entry_id = AOT_DYNJIT_ENTRY_ID;
             st->aot_entries++;
             AOT_MUSTTAIL return aot_dynjit_run_trampoline(st, ctx, (uint64_t)(uintptr_t)code, AOT_DYNJIT_ENTRY_ID);
@@ -1182,7 +1315,7 @@ static __attribute__((noinline)) int aot_dispatch_dynjit_or_fb(AotState *st, Aot
     }
     uint32_t h = (uint32_t)((pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
     ctx->pc_cache[h].pc = pc;
-    ctx->pc_cache[h].gen = ctx->exec_gen;
+    ctx->pc_cache[h].gen = (uint32_t)ctx->exec_gen;
     ctx->pc_cache[h].fn = NULL;
     ctx->pc_cache[h].entry_id = 0u;
     st->aot_fallbacks++;
@@ -1197,6 +1330,9 @@ static __attribute__((noinline)) int aot_dispatch_slow_tail(AotState *st, AotCtx
     if (!aot_translate_exec(st, ctx, pc, &frame)) {
         st->exit_code = AOT_EXIT_FAULT;
         return AOT_EXIT_FAULT;
+    }
+    if (g_aot_page_count == 0u) {
+        AOT_MUSTTAIL return aot_dispatch_dynjit_or_fb(st, ctx, pc, frame);
     }
     int need_mark = 0;
     int32_t pidx = aot_verify_frame(st, frame, &need_mark);
@@ -1263,7 +1399,7 @@ static __attribute__((noinline)) int aot_dispatch_slow_tail(AotState *st, AotCtx
     uint32_t h = (uint32_t)((pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
     ctx->pc_cache[h].pc = pc;
     ctx->pc_cache[h].base_va = base_va;
-    ctx->pc_cache[h].gen = ctx->exec_gen;
+    ctx->pc_cache[h].gen = (uint32_t)ctx->exec_gen;
     ctx->pc_cache[h].fn = found->fn;
     ctx->pc_cache[h].entry_id = found->entry_id;
     st->aot_entries++;
@@ -1274,7 +1410,7 @@ int aot_call_ind_dispatch(AotState *st, AotCtx *ctx, uint64_t target_pc, uint32_
     (void)unused;
     uint32_t h = (uint32_t)((target_pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
     const AotPcCache *c = &ctx->pc_cache[h];
-    if (__builtin_expect(c->pc == target_pc && c->gen == ctx->exec_gen, 1)) {
+    if (__builtin_expect(c->pc == target_pc && c->gen == (uint32_t)ctx->exec_gen, 1)) {
         if (__builtin_expect(c->fn != NULL, 1)) {
             if (__builtin_expect(ctx->call_depth < AOT_MAX_CALL_DEPTH, 1)) {
                 AotFunc fn = c->fn;
@@ -1307,7 +1443,7 @@ int aot_jmp_ind_dispatch(AotState *st, AotCtx *ctx, uint64_t target_pc, uint32_t
     (void)unused;
     uint32_t h = (uint32_t)((target_pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
     const AotPcCache *c = &ctx->pc_cache[h];
-    if (__builtin_expect(c->pc == target_pc && c->gen == ctx->exec_gen, 1)) {
+    if (__builtin_expect(c->pc == target_pc && c->gen == (uint32_t)ctx->exec_gen, 1)) {
         if (__builtin_expect(c->fn != NULL, 1)) {
             st->aot_entries++;
             AOT_MUSTTAIL return c->fn(st, ctx, c->base_va, c->entry_id);
@@ -1846,6 +1982,7 @@ __declspec(dllexport) void chrix_aot_invalidate_frame(uint32_t frame) {
     aot_clear_code_frame_on_write(frame);
 }
 __declspec(dllexport) int chrix_aot_run(AotState *st) {
+    AOT_PROF_START(_tot);
     AotCtx *ctx = aot_ctx(st);
     aot_sync_context(st, ctx);
     ctx->call_depth = 0u;
@@ -1856,13 +1993,14 @@ __declspec(dllexport) int chrix_aot_run(AotState *st) {
         uint32_t h = (uint32_t)((pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
         AotPcCache *c = &ctx->pc_cache[h];
         int rc;
-        if (__builtin_expect(c->pc == pc && c->gen == ctx->exec_gen, 1)) {
+        if (__builtin_expect(c->pc == pc && c->gen == (uint32_t)ctx->exec_gen, 1)) {
             if (__builtin_expect(c->fn != NULL, 1)) {
                 st->aot_entries++;
                 rc = c->fn(st, ctx, c->base_va, c->entry_id);
             } else {
                 st->aot_fallbacks++;
                 st->exit_code = AOT_EXIT_FALLBACK;
+                AOT_PROF_END(_tot, 0, -1);
                 return AOT_EXIT_FALLBACK;
             }
         } else {
@@ -1870,9 +2008,11 @@ __declspec(dllexport) int chrix_aot_run(AotState *st) {
         }
         if (__builtin_expect(rc == AOT_CONT, 1)) continue;
         st->exit_code = (uint32_t)rc;
+        AOT_PROF_END(_tot, 0, -1);
         return rc;
     }
     st->exit_code = AOT_EXIT_BUDGET;
+    AOT_PROF_END(_tot, 0, -1);
     return AOT_EXIT_BUDGET;
 }
 #endif /* CHRIX_AOT_DEFINE_RUNTIME */

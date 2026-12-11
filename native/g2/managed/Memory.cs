@@ -477,6 +477,19 @@ internal sealed class Mmu
         }
         return false;
     }
+    internal void InvalidateCodeRange(ulong va,ulong len){
+        if(len==0||len>1048576||va>ulong.MaxValue-len)return;
+        ulong end=(va+len-1)&~4095UL;
+        for(ulong p=va&~4095UL;p<=end;p+=4096){
+            ulong pg=p>>12;int idx=(int)pg&TlbMask;
+            if(WriteTag[idx]==(pg|WriteGenShift))continue;
+            uint frame;
+            if(ReadTag[idx]==(pg|GenShift))frame=ReadFrame[idx];
+            else if(ExecTag[idx]==(pg|GenShift))frame=ExecFrame[idx]&~1U;
+            else if(!TryPeekWalkFrame(p,out frame))continue;
+            if(IsCodeFrame(frame))Modified(frame);
+        }
+    }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]internal void MarkCodeFrame(uint frame){
         uint pg=frame>>12;long mask=1L<<(int)(pg&63);
         if((Volatile.Read(ref isCodeFrame[pg>>6])&mask)==0){Interlocked.Or(ref isCodeFrame[pg>>6],mask);InvalidateWriteTlb();OnMarkCodeFrame?.Invoke(frame);}

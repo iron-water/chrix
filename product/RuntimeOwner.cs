@@ -27,7 +27,9 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
     internal static RuntimeOwner Start(string runtime, string initrd, uint machine, string? instance, string? kernelOverride = null, string? aotOverride = null, bool allowElevatedBroker = false, bool zeroCopyInitrd = false, bool standbyStage = false, string? stageRoot = null)
     {
         var exe = Environment.ProcessPath ?? throw new IOException("missing broker executable path");
-        var si = new ProcessStartInfo(exe)
+        string nativeOwner = Path.Combine(AppContext.BaseDirectory, "chrix-owner.exe");
+        bool useNativeOwner = File.Exists(nativeOwner) && File.Exists(Path.Combine(AppContext.BaseDirectory, "chrix-job.dll"));
+        var si = new ProcessStartInfo(useNativeOwner ? nativeOwner : exe)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -38,8 +40,12 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
         };
         if (!string.IsNullOrWhiteSpace(stageRoot) && Directory.Exists(stageRoot))
             si.Environment["CHRIX_STAGE_ROOT"] = Path.GetFullPath(stageRoot);
-        if (Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)) si.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "chrix.dll"));
-        foreach (var arg in new[] { "--internal-runtime-owner", runtime, initrd, machine.ToString(CultureInfo.InvariantCulture) }) si.ArgumentList.Add(arg);
+        if (!useNativeOwner)
+        {
+            if (Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)) si.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "chrix.dll"));
+            si.ArgumentList.Add("--internal-runtime-owner");
+        }
+        foreach (var arg in new[] { runtime, initrd, machine.ToString(CultureInfo.InvariantCulture) }) si.ArgumentList.Add(arg);
         uint flags = (allowElevatedBroker ? 1u : 0u) | (zeroCopyInitrd ? 2u : 0u) | (standbyStage ? 4u : 0u);
         if (!string.IsNullOrEmpty(kernelOverride) || !string.IsNullOrEmpty(aotOverride) || flags != 0u)
         {

@@ -25,13 +25,16 @@ internal interface IBlock:IDisposable
 }
 internal sealed class FileBlock(FileStream f,bool ro):IBlock
 {
-    public long Length=>f.Length;public bool ReadOnly=>ro;
-    public void Read(long at,Span<byte> b){f.Position=at;f.ReadExactly(b);}
-    public void Write(long at,ReadOnlySpan<byte>b){if(ro)throw new UnauthorizedAccessException();f.Position=at;f.Write(b);}public void Flush(){if(!ro)f.Flush(true);}public void Dispose()=>f.Dispose();
+    readonly long len=f.Length;
+    public long Length=>len;public bool ReadOnly=>ro;
+    public void Read(long at,Span<byte> b){int done=0;while(done<b.Length){int n=RandomAccess.Read(f.SafeFileHandle,b[done..],at+done);if(n==0)throw new EndOfStreamException();done+=n;}}
+    public void Write(long at,ReadOnlySpan<byte> b){if(ro)throw new UnauthorizedAccessException();RandomAccess.Write(f.SafeFileHandle,b,at);}
+    public void Flush(){if(!ro)f.Flush(true);}public void Dispose()=>f.Dispose();
 }
 internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<6)|(1u<<9)|(store.ReadOnly?1u<<5:0))
 {
     internal long Reads,Writes,Flushes;internal IBlock Store=>store;
+    byte[] readBuf=new byte[65536+1];
     internal bool Settled(Dma ram)=>Configured && Q[0].Ready && ram.U16(Q[0].Avail+2)==Q[0].Next;
     // Linux must split valid large I/O BEFORE it reaches our 2 MiB transport limit. Previously
     // SEG_MAX=120 without SIZE_MAX allowed a single legal request larger than the RPC aperture.
@@ -44,7 +47,7 @@ internal sealed class BlockDevice(IBlock store):Virtio(2,1,(1u<<1)|(1u<<2)|(1u<<
             if(type==4){if(header.Length!=16||c.Count(true)!=1)throw new InvalidDataException("flush payload");store.Flush();Flushes++;}
             else if(type==8){if(header.Length!=16||c.Count(true)<21)throw new InvalidDataException("ID payload");var id=new byte[20];"chrix-virtio"u8.CopyTo(id);c.Write(id);c.LastByte(0);return 21;}
             else if(type is 0 or 1){if(sector>(ulong)store.Length/512||n%512!=0||(uint)n>(ulong)store.Length-sector*512||type==1&&(store.ReadOnly||c.Count(true)!=1)||type==0&&header.Length!=16){c.LastByte(1);return 1;}
-                long at=(long)sector*512;if(type==0){var b=new byte[n+1];store.Read(at,b.AsSpan(0,n));c.Write(b);Reads++;return n+1;}else{store.Write(at,header.AsSpan(16));Writes++;}}
+                long at=(long)sector*512;if(type==0){if(readBuf.Length<n+1)readBuf=new byte[n+1];store.Read(at,readBuf.AsSpan(0,n));readBuf[n]=0;c.Write(readBuf,n+1);Reads++;return n+1;}else{store.Write(at,header.AsSpan(16));Writes++;}}
             else{c.LastByte(2);return 1;}c.LastByte(0);return 1;
         }catch(IOException){c.LastByte(1);return 1;}
     }

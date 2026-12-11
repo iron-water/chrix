@@ -73,6 +73,14 @@ static void apply_worker_scheduling(HANDLE job,HANDLE child,bool elevated,unsign
     if(s->appliedAffinity==0){
         DWORD_PTR pm=0,sm=0;if(GetProcessAffinityMask(child,&pm,&sm))s->appliedAffinity=(unsigned long long)pm;
     }
+    // Opt out of Windows 11 EcoQoS execution-speed throttling for hidden-desktop worker processes (non-privileged API).
+    {
+        PROCESS_POWER_THROTTLING_STATE pts{};
+        pts.Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask=0;
+        SetProcessInformation(child,ProcessPowerThrottling,&pts,sizeof(pts));
+    }
     if(opts->memPriority>=1u&&opts->memPriority<=5u){
         MEMORY_PRIORITY_INFORMATION mpi{};mpi.MemoryPriority=opts->memPriority;
         SetProcessInformation(child,ProcessMemoryPriority,&mpi,sizeof(mpi));

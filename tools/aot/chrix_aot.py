@@ -3737,7 +3737,8 @@ def _is_hot_libc_sym(name: str) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--elf", action="append", required=True, help="Input x86-64 ELF binary (repeatable)")
+    ap.add_argument("--elf", action="append", default=[], help="Input x86-64 ELF binary (repeatable; optional with --dynjit-only)")
+    ap.add_argument("--dynjit-only", action="store_true", help="Build compact pure-DynJIT v3 runtime DLL with zero offline ELF pages")
     ap.add_argument("--hotpages", type=Path, help="Optional hot-page log with SHA-256 hex strings to filter large ELFs")
     ap.add_argument("--max-hot-pages", type=int, default=2500, help="Max hot pages to include from hotpages filter")
     ap.add_argument("--hot-tier-pages", type=int, default=600, help="Top N hottest pages placed in -O2 .text$h hot tier")
@@ -3753,6 +3754,10 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True, help="Output chrix-aot.dll path")
     ap.add_argument("--rootfs", default="", help="WSL LLVM-22 rootfs path (default: CHRIX_AOT_ROOTFS or auto-detected)")
     args = ap.parse_args()
+    if not args.dynjit_only and not args.elf:
+        ap.error("at least one --elf is required unless --dynjit-only is specified")
+    if args.dynjit_only:
+        args.elf = []
     rootfs = resolve_wsl_rootfs(args.rootfs)
 
     t0 = time.monotonic()
@@ -4019,7 +4024,8 @@ def main() -> int:
     tlines.append(f"const uint32_t g_aot_page_hash_mask = {ht_mask}u;")
     tlines.append(f"const uint32_t g_aot_module_count = {len(args.elf)}u;")
     build_id = hashlib.sha256(
-        json.dumps(mod_summaries, sort_keys=True).encode("utf-8")
+        (json.dumps(mod_summaries, sort_keys=True) + ("|dynjit-v3" if args.dynjit_only else "") +
+         hashlib.sha256(RUNTIME_H.read_bytes() + DYNJIT_H.read_bytes()).hexdigest()[:16]).encode("utf-8")
     ).hexdigest()[:16]
     tlines.append(f'const char g_aot_build_id[] = "{build_id}";')
     tbl.write_text("\n".join(tlines) + "\n", encoding="utf-8")
@@ -4033,7 +4039,8 @@ def main() -> int:
     dll_sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
     manifest = {
         "abiVersion": 1,
-        "compilerVersion": 6,
+        "compilerVersion": 7,
+        "mode": "dynjit-only" if args.dynjit_only else "hybrid-aot-dynjit",
         "buildId": build_id,
         "dll": args.out.name,
         "dllSha256": dll_sha,

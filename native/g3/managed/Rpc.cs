@@ -8,17 +8,44 @@ namespace Chrix.Devices;
 internal sealed class ResourceClient:IDisposable
 {
     const int Max=2*1024*1024;readonly Stream input,output;readonly Guid epoch;readonly object callLock=new();uint seq;
+    byte[] txBuf=new byte[48+65536];
     internal ResourceClient(string readHandle,string writeHandle,Guid session){input=new AnonymousPipeClientStream(PipeDirection.In,readHandle);output=new AnonymousPipeClientStream(PipeDirection.Out,writeHandle);epoch=session;}
-    internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null){lock(callLock){payload??=[];if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");Span<byte> h=stackalloc byte[48];h.Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(h,0x58524843);BinaryPrimitives.WriteUInt16LittleEndian(h[4..],1);BinaryPrimitives.WriteUInt16LittleEndian(h[6..],op);epoch.TryWriteBytes(h[8..24]);uint serial=checked(++seq);BinaryPrimitives.WriteUInt32LittleEndian(h[24..],serial);BinaryPrimitives.WriteUInt32LittleEndian(h[28..],(uint)payload.Length);BinaryPrimitives.WriteUInt64LittleEndian(h[32..],off);BinaryPrimitives.WriteUInt32LittleEndian(h[40..],size);
-        output.Write(h);output.Write(payload);output.Flush();input.ReadExactly(h);if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||new Guid(h[8..24])!=epoch||BinaryPrimitives.ReadUInt16LittleEndian(h[4..])!=1||BinaryPrimitives.ReadUInt16LittleEndian(h[6..])!=op||BinaryPrimitives.ReadUInt32LittleEndian(h[24..])!=serial)throw new IOException("wrong RPC reply");uint len=BinaryPrimitives.ReadUInt32LittleEndian(h[28..]);if(len>Max)throw new IOException("invalid reply length");byte[] response=new byte[len];input.ReadExactly(response);if(BinaryPrimitives.ReadUInt32LittleEndian(h[44..])!=0)throw new IOException("broker denied request");return response;}}
+    void WriteReq(ushort op,ulong off,uint size,ReadOnlySpan<byte> payload,out uint serial){
+        if(payload.Length>Max||size>Max)throw new InvalidDataException("RPC limit");
+        int total=48+payload.Length;if(txBuf.Length<total)txBuf=new byte[total];
+        Span<byte> h=txBuf.AsSpan(0,48);h.Clear();
+        BinaryPrimitives.WriteUInt32LittleEndian(h,0x58524843);BinaryPrimitives.WriteUInt16LittleEndian(h[4..],1);BinaryPrimitives.WriteUInt16LittleEndian(h[6..],op);epoch.TryWriteBytes(h[8..24]);serial=checked(++seq);BinaryPrimitives.WriteUInt32LittleEndian(h[24..],serial);BinaryPrimitives.WriteUInt32LittleEndian(h[28..],(uint)payload.Length);BinaryPrimitives.WriteUInt64LittleEndian(h[32..],off);BinaryPrimitives.WriteUInt32LittleEndian(h[40..],size);
+        payload.CopyTo(txBuf.AsSpan(48));output.Write(txBuf,0,total);
+    }
+    uint ReadReplyHeader(ushort op,uint serial,out uint status){
+        Span<byte> h=stackalloc byte[48];input.ReadExactly(h);
+        if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||new Guid(h[8..24])!=epoch||BinaryPrimitives.ReadUInt16LittleEndian(h[4..])!=1||BinaryPrimitives.ReadUInt16LittleEndian(h[6..])!=op||BinaryPrimitives.ReadUInt32LittleEndian(h[24..])!=serial)throw new IOException("wrong RPC reply");
+        uint len=BinaryPrimitives.ReadUInt32LittleEndian(h[28..]);if(len>Max)throw new IOException("invalid reply length");
+        status=BinaryPrimitives.ReadUInt32LittleEndian(h[44..]);return len;
+    }
+    internal byte[] Call(ushort op,ulong off=0,uint size=0,byte[]? payload=null){lock(callLock){
+        WriteReq(op,off,size,payload==null?ReadOnlySpan<byte>.Empty:payload.AsSpan(),out uint serial);
+        uint len=ReadReplyHeader(op,serial,out uint status);
+        byte[] response=len==0?[]:new byte[len];if(len!=0)input.ReadExactly(response);
+        if(status!=0)throw new IOException("broker denied request");return response;}}
+    internal void CallInto(ushort op,ulong off,Span<byte> dst){lock(callLock){
+        WriteReq(op,off,(uint)dst.Length,ReadOnlySpan<byte>.Empty,out uint serial);
+        uint len=ReadReplyHeader(op,serial,out uint status);
+        if(status!=0){if(len!=0){byte[] drain=new byte[len];input.ReadExactly(drain);}throw new IOException("broker denied request");}
+        if(len!=(uint)dst.Length)throw new IOException("short block");
+        if(len!=0)input.ReadExactly(dst);}}
+    internal void CallSpan(ushort op,ulong off,ReadOnlySpan<byte> payload){lock(callLock){
+        WriteReq(op,off,(uint)payload.Length,payload,out uint serial);
+        uint len=ReadReplyHeader(op,serial,out uint status);
+        if(len!=0){byte[] drain=new byte[len];input.ReadExactly(drain);}
+        if(status!=0)throw new IOException("broker denied request");}}
     public void Dispose(){input.Dispose();output.Dispose();}
 }
 internal sealed class RemoteBlock(ResourceClient client,int disk,long length):IBlock
 {
     public long Length=>length;public bool ReadOnly=>disk==0;
-    public void Read(long at,Span<byte> b){var result=client.Call((ushort)(disk==0?2:3),(ulong)at,(uint)b.Length);if(result.Length!=b.Length)throw new IOException("short block");result.CopyTo(b);}
-    public void Write(long at,ReadOnlySpan<byte> b){if(ReadOnly)throw new IOException("read-only disk");client.Call(4,(ulong)at,(uint)b.Length,b.ToArray());}
+    public void Read(long at,Span<byte> b)=>client.CallInto((ushort)(disk==0?2:3),(ulong)at,b);
+    public void Write(long at,ReadOnlySpan<byte> b){if(ReadOnly)throw new IOException("read-only disk");client.CallSpan(4,(ulong)at,b);}
     public void Flush(){if(!ReadOnly)client.Call(5);}public void Dispose(){}
 }
 internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Guid session,Func<byte[],byte[]> control,NetworkBackend? network=null,Func<byte[],byte[]>? hostCmd=null,Func<byte[],byte[]>? shm=null,uint cpus=1)
@@ -29,11 +56,38 @@ internal sealed class ResourceSession(IBlock? ro,IBlock? rw,NinePShare? share,Gu
     internal Action? OnRevokeHostCmd{get;set;}
     internal Action? OnRevokeShm{get;set;}
     internal void Revoke(string kind){if(kind=="network"){network?.Dispose();return;}lock(grants){if(kind=="share"){shareRevoked=true;share?.Dispose();}else if(kind=="observe")Observe=null;else if(kind=="hostcmd"){hostCmdRevoked=true;OnRevokeHostCmd?.Invoke();}else if(kind=="shm"){shmRevoked=true;OnRevokeShm?.Invoke();}else throw new ArgumentException("unknown revocation");}}
-    internal void Serve(Stream input,Stream output){byte[] h=new byte[48];while(true){int first=input.ReadByte();if(first<0)return;h[0]=(byte)first;input.ReadExactly(h.AsSpan(1));uint id=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(24)),len=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(28)),size=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(40));ulong off=BinaryPrimitives.ReadUInt64LittleEndian(h.AsSpan(32));ushort op=BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(6));
-        if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(4))!=1||new Guid(h.AsSpan(8,16))!=session||id!=checked(++seq)||len>Max||size>Max||BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(44))!=0)throw new InvalidDataException("RPC header rejected");
-        byte[] data=new byte[len];input.ReadExactly(data);uint status=0;byte[] response=[];
-        try{response=Dispatch(op,off,size,data);Calls++;}catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){Interlocked.Increment(ref Denied);status=13;}
-        if(response.Length>Max)throw new IOException("RPC response overflow");BinaryPrimitives.WriteUInt32LittleEndian(h.AsSpan(28),(uint)response.Length);BinaryPrimitives.WriteUInt32LittleEndian(h.AsSpan(44),status);output.Write(h);output.Write(response);output.Flush();}}
+    internal void Serve(Stream input,Stream output){
+        byte[] h=new byte[48],inBuf=new byte[65536],outBuf=new byte[48+65536];
+        while(true){
+            int got=input.Read(h,0,48);if(got==0)return;
+            if(got<48)input.ReadExactly(h.AsSpan(got));
+            uint id=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(24)),len=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(28)),size=BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(40));ulong off=BinaryPrimitives.ReadUInt64LittleEndian(h.AsSpan(32));ushort op=BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(6));
+            if(BinaryPrimitives.ReadUInt32LittleEndian(h)!=0x58524843||BinaryPrimitives.ReadUInt16LittleEndian(h.AsSpan(4))!=1||new Guid(h.AsSpan(8,16))!=session||id!=checked(++seq)||len>Max||size>Max||BinaryPrimitives.ReadUInt32LittleEndian(h.AsSpan(44))!=0)throw new InvalidDataException("RPC header rejected");
+            uint status=0;int respLen=0;
+            if(op is 2 or 3 or 4){
+                if(len!=0){if(inBuf.Length<len)inBuf=new byte[len];input.ReadExactly(inBuf.AsSpan(0,(int)len));}
+                try{
+                    lock(grants){
+                        IBlock d=(op==2?ro:rw)??throw new UnauthorizedAccessException();
+                        if(off>(ulong)d.Length||size>(ulong)d.Length-off||off%512!=0||size%512!=0||size>Max||len!=(op==4?size:0))throw new UnauthorizedAccessException();
+                        if(op==4){d.Write((long)off,inBuf.AsSpan(0,(int)len));respLen=0;}
+                        else{if(outBuf.Length<48+(int)size)outBuf=new byte[48+(int)size];d.Read((long)off,outBuf.AsSpan(48,(int)size));respLen=(int)size;}
+                        Calls++;
+                    }
+                }catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){Interlocked.Increment(ref Denied);status=13;respLen=0;}
+            }else{
+                byte[] data=len==0?[]:new byte[len];if(len!=0)input.ReadExactly(data);byte[] response=[];
+                try{response=Dispatch(op,off,size,data);Calls++;}catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException){Interlocked.Increment(ref Denied);status=13;}
+                if(response.Length>Max)throw new IOException("RPC response overflow");
+                respLen=response.Length;if(outBuf.Length<48+respLen)outBuf=new byte[48+respLen];
+                if(respLen!=0)response.CopyTo(outBuf.AsSpan(48));
+            }
+            h.AsSpan().CopyTo(outBuf.AsSpan(0,48));
+            BinaryPrimitives.WriteUInt32LittleEndian(outBuf.AsSpan(28),(uint)respLen);
+            BinaryPrimitives.WriteUInt32LittleEndian(outBuf.AsSpan(44),status);
+            output.Write(outBuf,0,48+respLen);
+        }
+    }
     internal byte[] Dispatch(ushort op,ulong off,uint size,byte[] bytes){
         if(op is 8 or 9 or 14){if(network==null||off!=0||size!=0)throw new UnauthorizedAccessException();
             if(op==8){switch(network.Offer(bytes)){case NetworkBackend.Admission.Accepted:return [];case NetworkBackend.Admission.Busy:return [NetworkBackend.Retry];}}

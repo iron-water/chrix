@@ -1529,7 +1529,7 @@ internal sealed partial class Cpu(Physical ram)
     Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;Load();Left=budget;Count=count;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice(bumpCodeSlice);if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
         bool hasIrqPtr=M.Ram.IsSmp&&IrqWordPtr!=IntPtr.Zero;
         pollAt=(deadline==ulong.MaxValue&&!hasIrqPtr)?0:budget;try{
-        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?4096UL:(aotLib!=null?262144UL:4096UL);while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
+        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?(aotLib!=null?65536UL:4096UL):(aotLib!=null?262144UL:4096UL);while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
             if(EnableBlocks){
                 if(aotLib!=null){bool fromY=aotYield;aotYield=false;int ar=TryRunAot(fromY,out var aotKind);if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt)continue;}
                 RunBlocks();if(Left==0)return Kind.Budget;if((Left<=pollAt||aotYield)&&!M.Faulted)continue;

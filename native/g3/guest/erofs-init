@@ -9,18 +9,40 @@ exec </dev/hvc0 >/dev/hvc0 2>&1
 $BB mount -t proc proc /proc
 $BB mount -t sysfs sysfs /sys
 $BB mount -t erofs -o ro /dev/vda /lower
-$BB mount -t ext4 /dev/vdb /persist
-
 FORCE_SAFE=0
 FORCE_DISCARD=0
+STORAGE_RESIZE=0
 if [ -r /proc/cmdline ]; then
     for tok in $($BB cat /proc/cmdline); do
         case "$tok" in
             chrix.safe=1) FORCE_SAFE=1 ;;
             chrix.overlay=discard) FORCE_DISCARD=1 ;;
+            chrix.storage=resize) STORAGE_RESIZE=1 ;;
+            chrix.storage=resize-poweroff) STORAGE_RESIZE=2 ;;
         esac
     done
 fi
+if [ "$STORAGE_RESIZE" != 0 ]; then
+    $BB mount --bind /dev /lower/dev || true
+    $BB mount --bind /proc /lower/proc || true
+    $BB mount --bind /sys /lower/sys || true
+    FSCK_RC=0; RESIZE_RC=127
+    $BB chroot /lower /sbin/e2fsck -f -y /dev/vdb || FSCK_RC=$?
+    if [ "$FSCK_RC" -le 3 ]; then
+        RESIZE_RC=0
+        $BB chroot /lower /sbin/resize2fs /dev/vdb || RESIZE_RC=$?
+    fi
+    $BB umount /lower/sys 2>/dev/null || true
+    $BB umount /lower/proc 2>/dev/null || true
+    $BB umount /lower/dev 2>/dev/null || true
+    $BB sync
+    OK=0; [ "$FSCK_RC" -le 3 ] && [ "$RESIZE_RC" = 0 ] && OK=1
+    echo "CHRIX-STORAGE-RESIZE: ok=$OK device=/dev/vdb fsck=$FSCK_RC resize=$RESIZE_RC blocks=0 block_size=0 bytes=0"
+    if [ "$STORAGE_RESIZE" = 2 ]; then
+        $BB poweroff -f || exit 0
+    fi
+fi
+$BB mount -t ext4 /dev/vdb /persist
 
 if [ "$FORCE_DISCARD" = 1 ] || [ -e /persist/.chrix-discard ]; then
     if [ -d /persist/upper ]; then

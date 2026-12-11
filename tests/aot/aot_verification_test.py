@@ -90,6 +90,7 @@ def inspect_dll(dll: Path) -> dict:
             "abi": int(lib.chrix_aot_abi_version()),
             "pages": int(lib.chrix_aot_page_count()),
             "entries": int(lib.chrix_aot_entry_count()),
+            "hasDynJit": hasattr(lib, "chrix_aot_enable_dynjit"),
         }
     finally:
         ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
@@ -185,10 +186,13 @@ def main():
     worker = rt / "worker"
     prod_dll = rt / "x64/chrix-aot.dll"
 
-    # 1. Verify production chrix-aot.dll exports
+    # 1. Verify production chrix-aot.dll exports (either offline-AOT hybrid or pure DynJIT v3 runtime)
     prod_info = inspect_dll(prod_dll)
-    assert prod_info["abi"] == 1 and prod_info["pages"] >= 2000 and prod_info["entries"] >= 300000, f"Unexpected prod DLL: {prod_info}"
-    print(f"PASS prod AOT DLL: {prod_info['bytes']/(1024*1024):.2f} MiB, abi={prod_info['abi']}, pages={prod_info['pages']}, entries={prod_info['entries']}")
+    valid_prod = prod_info["abi"] == 1 and (
+        (prod_info["pages"] >= 2000 and prod_info["entries"] >= 300000) or prod_info["hasDynJit"]
+    )
+    assert valid_prod, f"Unexpected prod DLL: {prod_info}"
+    print(f"PASS prod AOT DLL: {prod_info['bytes']/(1024*1024):.2f} MiB, abi={prod_info['abi']}, pages={prod_info['pages']}, entries={prod_info['entries']}, dynJit={prod_info['hasDynJit']}")
 
     with tempfile.TemporaryDirectory(prefix="chrix-aot-gate-") as tmp:
         td = Path(tmp)

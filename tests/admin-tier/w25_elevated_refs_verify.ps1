@@ -36,15 +36,20 @@ if (-not (Test-Path -LiteralPath $chrix)) { throw "Missing $chrix; build first v
 
 $work = Join-Path $root '.work\w25-refs-verify'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-$mountPoint = Join-Path $work 'refs-mnt'
 $vhdx = if ($ExistingVhdx) { (Resolve-Path $ExistingVhdx).Path } else { Join-Path $work 'temp-chrix-refs.vhdx' }
 $createdTemp = -not [bool]$ExistingVhdx
+$usedDrives = [IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
+$freeDrive = @('Z','Y','X','W','V','U','T','S','Q','P','N','M') | Where-Object { $_ -notin $usedDrives } | Select-Object -First 1
+$mountPoint = if ($createdTemp -and $freeDrive) { "${freeDrive}:" } else { Join-Path $work 'refs-mnt' }
+$receiptPath = Join-Path $env:LOCALAPPDATA 'Chrix\admin-prep.json'
+$savedReceiptBytes = if ($createdTemp -and (Test-Path -LiteralPath $receiptPath)) { [IO.File]::ReadAllBytes($receiptPath) } else { $null }
+$hadReceiptBefore = $createdTemp -and (Test-Path -LiteralPath $receiptPath)
 
 if ($createdTemp -and (Test-Path -LiteralPath $vhdx)) {
-    try { & $chrix setup-admin --apply --detach-devdrive $vhdx | Out-Null } catch {}
+    try { & $chrix setup-admin --apply --detach-devdrive $vhdx --no-auto-mount | Out-Null } catch {}
     Remove-Item -LiteralPath $vhdx -Force -ErrorAction SilentlyContinue
 }
-if (Test-Path -LiteralPath $mountPoint) {
+if (-not ($mountPoint -match '^[A-Za-z]:$') -and (Test-Path -LiteralPath $mountPoint)) {
     Remove-Item -LiteralPath $mountPoint -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -59,7 +64,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "setup-admin failed: $resJson" }
     $res = $resJson | ConvertFrom-Json
     $refsDir = $res.receipt.DevDriveMountPath
-    if (-not $refsDir -or -not (Test-Path -LiteralPath $refsDir)) { $refsDir = $mountPoint }
+    if (-not $refsDir -or -not (Test-Path -LiteralPath $refsDir)) { $refsDir = if ($mountPoint -match '^[A-Za-z]:$') { "$mountPoint\" } else { $mountPoint } }
     $benchDir = Join-Path $refsDir 'chrix-w25-refs-bench'
     New-Item -ItemType Directory -Force -Path $benchDir | Out-Null
 
@@ -123,11 +128,20 @@ try {
 }
 finally {
     if (-not $KeepMounted) {
-        Write-Host "[W2.5] Detaching VHDX cleanly: $vhdx"
-        try { & $chrix setup-admin --apply --detach-devdrive $vhdx --no-auto-mount | Out-Null } catch { Write-Warning $_ }
+        if (Test-Path -LiteralPath $vhdx) {
+            Write-Host "[W2.5] Detaching VHDX cleanly: $vhdx"
+            try { & $chrix setup-admin --apply --detach-devdrive $vhdx --no-auto-mount | Out-Null } catch { Write-Warning $_ }
+        }
         if ($createdTemp) {
             Remove-Item -LiteralPath $vhdx -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $mountPoint -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not ($mountPoint -match '^[A-Za-z]:$')) {
+                Remove-Item -LiteralPath $mountPoint -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($hadReceiptBefore -and $null -ne $savedReceiptBytes) {
+                [IO.File]::WriteAllBytes($receiptPath, $savedReceiptBytes)
+            } elseif (-not $hadReceiptBefore -and (Test-Path -LiteralPath $receiptPath)) {
+                Remove-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }

@@ -171,6 +171,8 @@ def assemble(args):
     pack_sha = pack / f'{pack_id}.{args.runtime_version}.nupkg.sha512'
     sources = {n: inputs / n for n in (*NATIVE, *RECORDS, 'notices/upstream.txt',
                                          *(f'assets/{v}' for v in ASSETS.values()))}
+    if (inputs / 'chrix-owner.exe').is_file():
+        sources['chrix-owner.exe'] = inputs / 'chrix-owner.exe'
     sources.update({'COPYING': ROOT / 'COPYING', 'notices/managed-arm64.txt': ROOT / 'native/g2/NOTICE.md',
                     'notices/go.sum': NET / 'go.sum', **{f'notices/dotnet/{n}': pack / n for n in RUNTIME_NOTICES},
                     **{f: ROOT / f for f in SDK_FILES}})

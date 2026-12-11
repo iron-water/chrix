@@ -141,7 +141,7 @@ def main() -> int:
             mnt_res = json.loads(run_cli(cli, env, "mount", env_name, "--guest-root", "/root/workspace").stdout)
             print(f"[step] mounted: {mnt_res}", flush=True)
             assert mnt_res["mounted"] is True and mnt_res["backend"] == "projfs", f"unexpected mount result: {mnt_res}"
-            sync_root = Path(mnt_res["SyncRoot"])
+            sync_root = Path(mnt_res.get("syncRoot") or mnt_res["SyncRoot"])
             assert Path(mnt_res["workspace"]).is_file(), "missing generated .code-workspace"
 
             print("[step] os.listdir...", flush=True)

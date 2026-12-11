@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace Chrix.Product;
@@ -52,7 +54,9 @@ internal static class Storage
     internal static object Status(string name)
     {
         var x = Workspace.Get(name);
-        long disk = new FileInfo(Path.Combine(Dir(name), "overlay.ext4")).Length;
+        string diskPath = Path.Combine(Dir(name), "overlay.ext4");
+        long disk = new FileInfo(diskPath).Length;
+        long? hostSuperblockBytes = ReadHostExt4Bytes(diskPath);
         var record = Read(name);
         long? guestBytes = null;
         try
@@ -78,6 +82,7 @@ internal static class Storage
             stopped = TryLease(name),
             pendingResize = record?.Pending == true,
             targetBytes = record?.TargetBytes,
+            hostSuperblockBytes,
             guestFilesystemBytes = guestBytes,
         };
     }
@@ -107,7 +112,7 @@ internal static class Storage
             diskBytes = new FileInfo(disk).Length,
             pendingResize = PendingTarget(name) != null,
             finished = finishResult,
-            next = finish ? null : "chrix start " + name + " --safe  # or: chrix storage grow " + name + " --finish",
+            next = finish ? null : "chrix storage grow " + name + " --finish",
         };
     }
 
@@ -159,29 +164,37 @@ internal static class Storage
         Console.Error.WriteLine($"[storage] {target.Value >> 20} MiB pending; run `chrix storage grow {instance.Name} --finish` while stopped to grow the guest filesystem");
     }
 
-    // The guest init mounts the ext4 upper as the second virtio-blk device and then moves it
-    // (so it never appears under a fixed mount point in /proc/mounts). Identify it by the ext4
-    // superblock magic at offset 1080 instead of guessing, and never touch the read-only lower.
-    static string? LocateExt4Upper(GuestStream stream)
+    internal static long? ReadHostExt4Bytes(string diskPath)
     {
-        foreach (string candidate in new[] { "/dev/vdb", "/dev/vda" })
+        try
         {
-            var probe = stream.Run("/bin/sh", ["-c", "test -b \"$1\" || exit 9; od -An -tx1 -j1080 -N2 \"$1\"", "sh", candidate]);
-            if (probe.Exit != 0) continue;
-            string magic = System.Text.Encoding.ASCII.GetString(probe.Stdout).Replace(" ", "").Trim();
-            if (magic.Equals("53ef", StringComparison.OrdinalIgnoreCase)) return candidate;
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length < 1024 + 384) return null;
+            fs.Position = 1024;
+            Span<byte> sb = stackalloc byte[384];
+            fs.ReadExactly(sb);
+            if (sb[56] != 0x53 || sb[57] != 0xef) return null;
+            uint logBs = BinaryPrimitives.ReadUInt32LittleEndian(sb.Slice(24, 4));
+            if (logBs > 6) return null;
+            uint lo = BinaryPrimitives.ReadUInt32LittleEndian(sb.Slice(4, 4));
+            uint incompat = BinaryPrimitives.ReadUInt32LittleEndian(sb.Slice(0x60, 4));
+            uint hi = (incompat & 0x80u) != 0 ? BinaryPrimitives.ReadUInt32LittleEndian(sb.Slice(0x150, 4)) : 0u;
+            ulong blocks = ((ulong)hi << 32) | lo;
+            ulong bs = 1024UL << (int)logBs;
+            ulong total = checked(blocks * bs);
+            return total <= long.MaxValue ? (long)total : null;
         }
-        return null;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException) { return null; }
     }
 
     /*
-     * Growing ext4 needs the filesystem quiescent. The normal guest init mounts the ext4 upper and
-     * then moves it away, so it is reachable under no path at all and `resize2fs` sees either
-     * EBUSY (device held by the mount) or "mounted on /mnt/old-upper" (read-only bind). The only
-     * in-tree quiescent point is the W2.2 SAFE MODE boot: it mounts the real upper at /mnt/persist
-     * plus a read-only bind at /mnt/old-upper, and nothing executes from it. Detach both lazily,
-     * fsck, grow, verify by reading the superblock back, power off. A run that cannot finish leaves
-     * the marker pending (never a partially grown filesystem claimed as success).
+     * Growing ext4 requires `/dev/vdb` to be completely unmounted and quiescent.
+     * `chrix storage grow NAME --finish` launches a zero-network, zero-share maintenance boot with
+     * `--resize-storage` (`chrix.storage=resize-poweroff`). Guest PID 1 (`ubuntu-boot.c` / `ubuntu-init`
+     * / `erofs-init`) mounts only the read-only lower rootfs, runs `e2fsck -f -y` + `resize2fs` against
+     * the unmounted `/dev/vdb` BEFORE mounting upper, emits `CHRIX-STORAGE-RESIZE: ...`, syncs and powers
+     * off immediately. After exit, the host independently verifies the updated ext4 superblock directly
+     * in `overlay.ext4` before clearing `storage.json`.
      */
     internal static object FinishPending(string name, Instance instance, long target)
     {
@@ -192,63 +205,56 @@ internal static class Storage
             CreateNoWindow = true,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
+            RedirectStandardError = true,
             WorkingDirectory = AppContext.BaseDirectory,
         };
-        foreach (string argument in new[] { "start", name, "jit", "--safe" }) psi.ArgumentList.Add(argument);
+        foreach (string argument in new[] { "start", name, "jit", "--resize-storage", "--ram", "256" }) psi.ArgumentList.Add(argument);
         psi.Environment["CHRIX_HOME"] = Workspace.Home;
-        using var child = Process.Start(psi) ?? throw new IOException("failed to start the maintenance guest");
+        using var child = Process.Start(psi) ?? throw new IOException("failed to start the pre-mount resize guest");
         child.StandardInput.Close();
-        var drain = Task.Run(() => { try { child.StandardOutput.ReadToEnd(); } catch (IOException) { } });
+        var outTask = Task.Run(() => { try { return child.StandardOutput.ReadToEnd(); } catch (IOException) { return ""; } });
+        var errTask = Task.Run(() => { try { return child.StandardError.ReadToEnd(); } catch (IOException) { return ""; } });
         try
         {
-            var stream = new GuestStream(Workspace.Pipe(instance));
-            long deadline = Environment.TickCount64 + 180_000;
-            bool ready = false;
-            while (Environment.TickCount64 < deadline)
+            if (!child.WaitForExit(180_000))
             {
-                if (child.HasExited) throw new IOException($"maintenance guest exited ({child.ExitCode})");
-                try { if (stream.Run("/bin/echo", ["ready"], 10).Exit == 0) { ready = true; break; } }
-                catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException) { }
-                Thread.Sleep(500);
+                try { child.Kill(true); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                throw new TimeoutException("pre-mount storage resize guest timed out");
             }
-            if (!ready) throw new TimeoutException("maintenance guest did not answer");
-            string? device = LocateExt4Upper(stream);
-            if (device == null) throw new IOException("no ext4 upper detected in the maintenance guest");
-            var detach = stream.Run("/bin/sh", ["-c", "umount -l /mnt/old-upper 2>/dev/null; umount -l /mnt/persist 2>/dev/null; sleep 2; exit 0"], 60);
-            if (detach.Exit != 0) throw new IOException($"could not quiesce the upper ({detach.Exit})");
-            var fsck = stream.Run("/sbin/e2fsck", ["-f", "-y", device], 120);
-            if (fsck.Exit is > 3) throw new IOException($"guest e2fsck failed ({fsck.Exit}): {System.Text.Encoding.UTF8.GetString(fsck.Stdout).Trim()}");
-            var resize = stream.Run("/sbin/resize2fs", [device], 120);
-            if (resize.Exit != 0) resize = stream.Run("/usr/sbin/resize2fs", [device], 120);
-            long grown = Blocks(stream, device) * 4096;
-            bool complete = resize.Exit == 0 && grown >= target - (1L << 20);
-            try { _ = stream.Call(new Operation("shutdown", "poweroff"), 30); } catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException) { }
-            child.WaitForExit(180_000);
+            string combined = (outTask.Wait(5000) ? outTask.Result : "") + "\n" + (errTask.Wait(5000) ? errTask.Result : "");
+            var match = Regex.Match(combined, @"CHRIX-STORAGE-RESIZE:\s+ok=(\d+)\s+device=(\S+)\s+fsck=(\d+)\s+resize=(\d+)\s+blocks=(\d+)\s+block_size=(\d+)\s+bytes=(\d+)");
+            string device = match.Success ? match.Groups[2].Value : "/dev/vdb";
+            int fsckRc = match.Success ? int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture) : -1;
+            int resizeRc = match.Success ? int.Parse(match.Groups[4].Value, CultureInfo.InvariantCulture) : -1;
+            bool markerOk = match.Success && match.Groups[1].Value == "1";
+
+            // Independently read the ext4 superblock directly from overlay.ext4 on host (do not trust guest text alone).
+            string diskPath = Path.Combine(Dir(name), "overlay.ext4");
+            long hostBytes = ReadHostExt4Bytes(diskPath) ?? 0;
+            bool complete = markerOk && fsckRc is >= 0 and <= 3 && resizeRc == 0 && hostBytes >= target - (1L << 20);
             if (complete) Write(name, new StorageRecord(RecordVersion, name, target, DateTime.UtcNow.ToString("O"), false));
             return new
             {
                 grown = complete,
+                premount = true,
                 device,
-                filesystemBytes = grown,
-                e2fsck = fsck.Exit,
-                resize2fs = resize.Exit,
-                detail = complete ? null : "resize2fs refused; the filesystem is now clean and a second `chrix storage grow " + name + " --finish` will succeed",
+                filesystemBytes = hostBytes,
+                e2fsck = fsckRc,
+                resize2fs = resizeRc,
+                detail = complete
+                    ? null
+                    : (!match.Success
+                        ? "pre-mount resize hook marker missing (rebuild/update guest initramfs with chrix.storage=resize support)"
+                        : $"pre-mount resize did not reach target {target} bytes (fsck={fsckRc}, resize={resizeRc}, superblockBytes={hostBytes})"),
             };
         }
         finally
         {
             if (!child.HasExited)
             {
-                try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "stop", name } })?.WaitForExit(60_000); } catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
-                try { if (!child.WaitForExit(60_000)) child.Kill(true); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                try { child.Kill(true); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
             }
-            try { drain.Wait(5000); } catch (AggregateException) { }
+            try { Task.WaitAll([outTask, errTask], 5000); } catch (AggregateException) { }
         }
-    }
-
-    static long Blocks(GuestStream stream, string device)
-    {
-        var dump = stream.Run("/bin/sh", ["-c", "dumpe2fs -h \"$1\" 2>/dev/null | awk '/Block count/{print $3}'", "sh", device], 60);
-        return dump.Exit == 0 && long.TryParse(System.Text.Encoding.ASCII.GetString(dump.Stdout).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long blocks) ? blocks : 0;
     }
 }

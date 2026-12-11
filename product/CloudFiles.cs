@@ -160,7 +160,7 @@ internal static class CloudFiles
         var existing = CurrentMount(name);
         if (existing != null && force) Unmount(name);
         else if (existing != null)
-            return new { environment = name, mounted = true, backend = existing.Backend, existing.SyncRoot, existing.GuestRoot, existing.Pid, reconciled = true, note = "already mounted; unmount first to change options" };
+            return new { environment = name, mounted = true, backend = existing.Backend, syncRoot = existing.SyncRoot, guestRoot = existing.GuestRoot, existing.Pid, reconciled = true, note = "already mounted; unmount first to change options" };
 
         if (!EnvironmentReady(instance))
         {
@@ -216,7 +216,7 @@ internal static class CloudFiles
             if (ReadState(recordPath) is { } state)
             {
                 var workspace = WriteWorkspace(name);
-                return new { environment = name, mounted = true, backend = state.Backend, state.SyncRoot, state.GuestRoot, state.Pid, workspace = workspace.Path, folder = workspace.Folder };
+                return new { environment = name, mounted = true, backend = state.Backend, syncRoot = state.SyncRoot, guestRoot = state.GuestRoot, state.Pid, workspace = workspace.Path, folder = workspace.Folder };
             }
             Thread.Sleep(100);
         }

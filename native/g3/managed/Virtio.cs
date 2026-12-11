@@ -25,7 +25,8 @@ internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
     internal readonly List<Segment> Parts=segments;internal readonly ushort Head=head;
     internal int Count(bool write)=>Parts.Where(s=>s.Write==write).Sum(s=>s.Size);
     internal byte[] Read(){var b=new byte[Count(false)];int off=0;foreach(var s in Parts){if(!s.Write){ram.Copy(s.Address,b,off,s.Size,false);off+=s.Size;}}return b;}
-    internal void Write(byte[] b){if(b.Length>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<b.Length){int n=Math.Min(s.Size,b.Length-off);ram.Copy(s.Address,b,off,n,true);off+=n;}}
+    internal void Write(byte[] b)=>Write(b,b.Length);
+    internal void Write(byte[] b,int count){if(count>Count(true))throw new InvalidDataException("short receive chain");int off=0;foreach(var s in Parts)if(s.Write&&off<count){int n=Math.Min(s.Size,count-off);ram.Copy(s.Address,b,off,n,true);off+=n;}}
     internal void LastByte(byte v){var s=Parts[^1];if(!s.Write||s.Size!=1)throw new InvalidDataException("no status byte");ram.Copy(s.Address,[v],0,1,true);}
 }
 internal sealed class VQueue

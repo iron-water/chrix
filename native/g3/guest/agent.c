@@ -25,6 +25,7 @@ static long long clockms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&
 #include "exec-argv.h"
 #include "file-stream.h"
 #include "terminal.h"
+#include "tcp-stream.h"
 static int guest_http_loopback(const char *port_str,const unsigned char *data,uint32_t len,int seconds,int *used){
     char *endp=NULL;long port=strtol(port_str,&endp,10);
     if(!port_str[0]||!endp||*endp||port<1||port>65535||len==0||len>49152)return EINVAL;
@@ -76,8 +77,8 @@ static int command(char *s,int seconds,int *n,int sock,uint32_t id){int pipes[2]
     if(reason){kill(-child,SIGKILL);if(!done)waitpid(child,&status,0);}close(pipes[0]);return reason?reason:WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);}
 static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id),0)!=sizeof(agent_id))return -1;int tagged=1;long long last_active=clockms();
     for(int i=0;i<XFER_SLOTS;i++)if(slots[i].active)xfer_close(&slots[i]);
-    pty_expire(1);
-    for(;;){xfer_expire();pty_expire(0);req[0]=1;memcpy(req+1,&agent_id,8);int n=frame(f,req,tagged?9:1);if(n<1)return -1;
+    pty_expire(1);stream_expire(1);
+    for(;;){xfer_expire();pty_expire(0);stream_expire(0);req[0]=1;memcpy(req+1,&agent_id,8);int n=frame(f,req,tagged?9:1);if(n<1)return -1;
         /* Older brokers do not recognize the tagged poll. Only negotiate polling:
          * never emulate run with a shell, or replay a rejected file transfer. */
         if(tagged&&n==4&&!memcmp(reply,"DENY",4)){tagged=0;continue;}
@@ -89,6 +90,7 @@ static int work(int f){uint64_t agent_id;if(getrandom(&agent_id,sizeof(agent_id)
         else if(op>=9&&op<=13)rc=xfer(op,path,reply+12+plen,len,&used);
         else if(op>=14&&op<=17)rc=pty_op(op,path,reply+12+plen,len,&used,f);
         else if(op==18)rc=guest_http_loopback(path,reply+12+plen,len,deadline,&used);
+        else if(op>=19&&op<=21)rc=stream_op(op,path,reply+12+plen,len,&used,deadline);
         else if(op==3&&path[0]=='/'){int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;if(fd<0)rc=errno;else{if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>LIMIT)rc=27;else if(stream(fd,result,(size_t)st.st_size,0))rc=EIO;else used=st.st_size;close(fd);}}
         else if(op==4&&path[0]=='/'){/* Never implicitly overwrite a guest file. */int fd=open(path,O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY,0600);if(fd<0)rc=errno;else{if(stream(fd,reply+12+plen,len,1)||fsync(fd))rc=EIO;close(fd);if(rc)unlink(path);}}
         else if(op==7&&!strcmp(path,"poweroff")&&len==0)rc=kill(1,0)?errno:0;

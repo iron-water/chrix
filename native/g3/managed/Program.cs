@@ -74,9 +74,18 @@ internal static class Program
     }
     static int FromStandby(string machineArg){
         if(!uint.TryParse(machineArg,out uint machine)||g2_version()!=1||g3_select_machine(machine)!=1)return 252;
-        // Pre-warm runtime primitives & optional read-only AOT image while zero-capability sandbox is idle.
+        // Pre-warm runtime primitives, JSON/device types & optional read-only AOT image while zero-capability sandbox is idle.
         _ = SHA256.HashData(ReadOnlySpan<byte>.Empty);
-        if(machine==62)_ = Chrix.X64.Cpu.PreloadAot();
+        using (JsonDocument.Parse("{\"digest\":\"\",\"cmdline\":\"\",\"ram\":64,\"mode\":\"jit\",\"epoch\":\"\",\"cin\":0,\"cout\":0,\"req\":0,\"rsp\":0,\"initrd\":0,\"ramSection\":0}")) { }
+        _ = JsonSerializer.Serialize(new { rc = 0, machine = 62u, cpus = 1u, mode = "jit", largePages = false, retired = 0UL, compiled = 0UL, aot = true, aotSteps = 0UL, hostMath = true, mathSteps = 0UL, handoffs = 0UL, mmio = 0UL, devices = Array.Empty<object>() }, new JsonSerializerOptions { IncludeFields = true });
+        _ = new DeviceBus(Array.Empty<Virtio?>());
+        if (machine == 62)
+        {
+            _ = Chrix.X64.Cpu.PreloadAot();
+            RuntimeHelpers.RunClassConstructor(typeof(Chrix.X64.Cpu).TypeHandle);
+            foreach (var m in typeof(Chrix.X64.Cpu).GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
+                if (m.Name is "RunNative" or "EnableAot" or "EnableHostMath" && !m.IsGenericMethodDefinition) RuntimeHelpers.PrepareMethod(m.MethodHandle);
+        }
         Console.WriteLine("WARM");
         Console.Out.Flush();
         string? line=Console.ReadLine();
@@ -186,7 +195,8 @@ internal static class Program
                         if(!refMode){x64.EnableHostMath();if(jit&&!noAot)x64.EnableAot(prefetch:prefetchAot);}
                         if(vcpuId==0)cpu0X64=x64;
                     }
-                    x64.M.Context(Field(8),Field(16));
+                    // Low 32 bits of Field(16) track TLB flushes/PGD switches; upper 32 bits are ARM64 LL/SC reservation epochs.
+                    x64.M.Context(Field(8),(uint)Field(16));
                     x64.IrqWordPtr=g2_irq_ptr();
                     ulong curRsp=(ulong)Marshal.ReadInt64(box,120+248);
                     bool bumpSlice=needCodeBump||cpus>1||(curRsp!=prevRsp&&x64.M.RangeTouchesCodeFrame(curRsp,2048));
@@ -195,7 +205,12 @@ internal static class Program
                     prevRsp=(ulong)Marshal.ReadInt64(box,120+248);
                     if(cpus>1)needCodeBump=true;
                     else if(trap is Kind.Interrupt or Kind.Budget or Kind.Fault)needCodeBump=false;
-                    else if(trap==Kind.Syscall)needCodeBump=SyscallMayTouchCode(x64.M,Marshal.ReadInt64(box,120+64),(ulong)Marshal.ReadInt64(box,120+0),(ulong)Marshal.ReadInt64(box,120+8),(ulong)Marshal.ReadInt64(box,120+16),(ulong)Marshal.ReadInt64(box,120+24),(ulong)Marshal.ReadInt64(box,120+32));
+                    else if(trap==Kind.Syscall){
+                        long snr=Marshal.ReadInt64(box,120+64);
+                        ulong sa0=(ulong)Marshal.ReadInt64(box,120+0),sa1=(ulong)Marshal.ReadInt64(box,120+8),sa2=(ulong)Marshal.ReadInt64(box,120+16),sa3=(ulong)Marshal.ReadInt64(box,120+24),sa4=(ulong)Marshal.ReadInt64(box,120+32);
+                        needCodeBump=SyscallMayTouchCode(x64.M,snr,sa0,sa1,sa2,sa3,sa4);
+                        if(needCodeBump&&snr is 0 or 17 or 89 or 217)x64.M.InvalidateCodeRange(sa1,sa2);
+                    }
                     else needCodeBump=true;
                     localHandoffs++;if(observe!=null)Sample(trap);
                     rc=g2_resume(trap,x64.Direction,x64.Address,x64.Instruction,x64.Left,x64.Count);

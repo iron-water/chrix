@@ -22,6 +22,7 @@ internal sealed partial class Cpu
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotRunFn(nint state);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AotEnableDynJitFn(nint valloc, nint vprotect, nint vfree, uint maxMiB);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotDynJitStatsFn(uint vcpuId, out ulong compiles, out ulong steps, out ulong bytes, out ulong flushes);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void AotProfFn([Out] ulong[] out12);
 
     sealed class AotLibrary
     {
@@ -30,10 +31,11 @@ internal sealed partial class Cpu
         internal readonly AotMarkFn MarkCode;
         internal readonly AotInvFn Invalidate;
         internal readonly AotDynJitStatsFn? DynJitStats;
+        internal readonly AotProfFn? Prof;
         internal readonly bool HasDynJit;
         internal readonly uint Pages, Entries;
-        internal AotLibrary(nint h, AotRunFn r, AotMarkFn m, AotInvFn inv, uint pages, uint entries, bool hasDynJit, AotDynJitStatsFn? dynStats)
-        { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; HasDynJit = hasDynJit; DynJitStats = dynStats; }
+        internal AotLibrary(nint h, AotRunFn r, AotMarkFn m, AotInvFn inv, uint pages, uint entries, bool hasDynJit, AotDynJitStatsFn? dynStats, AotProfFn? prof)
+        { Handle = h; Run = r; MarkCode = m; Invalidate = inv; Pages = pages; Entries = entries; HasDynJit = hasDynJit; DynJitStats = dynStats; Prof = prof; }
     }
 
     [DllImport("chrix-device-shim", ExactSpelling = true)] static extern int g3_prefetch_module(nint hmod);
@@ -166,6 +168,9 @@ internal sealed partial class Cpu
             var inv = Marshal.GetDelegateForFunctionPointer<AotInvFn>(NativeLibrary.GetExport(h, "chrix_aot_invalidate_frame"));
             bool hasDynJit = false;
             AotDynJitStatsFn? dynStats = null;
+            AotProfFn? profFn = null;
+            if (NativeLibrary.TryGetExport(h, "chrix_aot_prof", out nint prPtr))
+                profFn = Marshal.GetDelegateForFunctionPointer<AotProfFn>(prPtr);
             if (Environment.GetEnvironmentVariable("CHRIX_NO_DYNJIT") != "1" &&
                 NativeLibrary.TryGetExport(h, "chrix_aot_enable_dynjit", out nint enPtr) &&
                 NativeLibrary.TryLoad("kernel32.dll", out nint k32) &&
@@ -174,11 +179,11 @@ internal sealed partial class Cpu
                 NativeLibrary.TryGetExport(k32, "VirtualFree", out nint vfPtr))
             {
                 var enFn = Marshal.GetDelegateForFunctionPointer<AotEnableDynJitFn>(enPtr);
-                hasDynJit = enFn(vaPtr, vpPtr, vfPtr, 160u) != 0;
+                hasDynJit = enFn(vaPtr, vpPtr, vfPtr, 448u) != 0;
                 if (hasDynJit && NativeLibrary.TryGetExport(h, "chrix_aot_dynjit_stats", out nint stPtr))
                     dynStats = Marshal.GetDelegateForFunctionPointer<AotDynJitStatsFn>(stPtr);
             }
-            return new AotLibrary(h, run, mark, inv, pages, entries, hasDynJit, dynStats);
+            return new AotLibrary(h, run, mark, inv, pages, entries, hasDynJit, dynStats, profFn);
         }
         catch
         {
@@ -206,7 +211,7 @@ internal sealed partial class Cpu
             }
         }
         if (lib == null) return false;
-        if (prefetch) TriggerAotPrefetchAsync(lib.Handle);
+        if (prefetch && lib.Pages > 0) TriggerAotPrefetchAsync(lib.Handle);
         if (!aotStateHandle.IsAllocated)
         {
             aotStateHandle = GCHandle.Alloc(r, GCHandleType.Pinned);
@@ -430,6 +435,17 @@ internal sealed partial class Cpu
         var lib = aotLib;
         if (lib == null || !lib.HasDynJit || lib.DynJitStats == null) return "";
         lib.DynJitStats(VcpuId, out ulong comp, out ulong stp, out ulong bytes, out ulong flushes);
-        return $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes}";
+        string s = $" dynJit=1 dynComp={comp} dynSteps={stp} dynKB={bytes >> 10} dynFlush={flushes}";
+        if (lib.Prof != null)
+        {
+            ulong[] p = new ulong[12];
+            lib.Prof(p);
+            double tot = Math.Max(1.0, p[0]);
+            double compPct = p[1] * 100.0 / tot, vpPct = p[2] * 100.0 / tot, memPct = p[4] * 100.0 / tot;
+            double vexPct = p[6] * 100.0 / tot, auxPct = p[8] * 100.0 / tot, dispPct = p[10] * 100.0 / tot;
+            double hotPct = Math.Max(0.0, 100.0 - compPct - memPct - vexPct - auxPct - dispPct);
+            s += $" prof[comp={compPct:F1}%(vp={vpPct:F1}%/{p[3]}),mem={memPct:F1}%/{p[5]},vex={vexPct:F1}%/{p[7]},aux={auxPct:F1}%/{p[9]},disp={dispPct:F1}%/{p[11]},hot={hotPct:F1}%]";
+        }
+        return s;
     }
 }

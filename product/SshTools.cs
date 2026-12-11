@@ -21,9 +21,10 @@ namespace Chrix.Product;
  *   3. the old stanza carried no User/IdentityFile, so nothing could authenticate -> the managed key
  *      and the guest authorized_keys entry are now produced by `chrix ssh enable`.
  *
- * `chrix ssh proxy` is a ProxyCommand relay: it never publishes a new port and never runs a shell.
- * It reuses the loopback forward the environment already declares for guest port 22, which keeps the
- * listening socket bounded by the same grant that `--forward` already validated.
+ * `chrix ssh proxy` is a ProxyCommand relay: it never publishes a host listening port and never runs a shell.
+ * When a loopback forward (`127.0.0.1:<port>=<guestPort>`) is declared and reachable, `--transport auto`
+ * uses it directly; otherwise (including `--offline` and `restricted` environments with zero host ports)
+ * it relays stdio directly over the guest agent's controlled loopback TCP stream (`127.0.0.1:<guestPort>`).
  */
 internal static class SshTools
 {
@@ -230,7 +231,9 @@ internal static class SshTools
 
         if (hostKey.Length != 0) WriteKnownHosts(name, hostKey);
         int forward = ForwardPort(instance, port) ?? 0;
-        bool reachable = forward != 0 && Probe(IPAddress.Loopback, forward);
+        bool forwardReachable = forward != 0 && Probe(IPAddress.Loopback, forward);
+        bool proxyReachable = startSshd && GuestTcpStream.ProbeLoopback(name, port);
+        bool reachable = forwardReachable || proxyReachable;
         return new
         {
             environment = name,
@@ -239,9 +242,11 @@ internal static class SshTools
             hostKey = hostKey.Length == 0 ? null : hostKey,
             keyPath = PrivateKeyPath(name),
             forward,
+            forwardReachable,
+            proxyReachable,
             reachable,
             next = forward == 0
-                ? "no loopback forward for this port; run `chrix configure " + name + " trusted --forward 127.0.0.1:<port>=" + port + "` (stopped) or use `chrix mount`"
+                ? "run `chrix ssh config " + name + " --proxy` (portless ProxyCommand works in --offline / restricted without host port forwards)"
                 : "run `chrix ssh config " + name + "`",
         };
     }
@@ -282,7 +287,7 @@ internal static class SshTools
 
     // OpenSSH is first-match-wins, so exactly one stanza is emitted and it never says `ask`:
     // a pinned host key is verified, and the first connection opts into `accept-new` explicitly.
-    internal static string ConfigBlock(string name, Instance instance, int? overridePort = null, string user = "root", bool proxy = false, bool? acceptNew = null)
+    internal static string ConfigBlock(string name, Instance instance, int? overridePort = null, string user = "root", bool proxy = false, bool? acceptNew = null, string? proxyTransport = null)
     {
         int port = overridePort ?? ForwardPort(instance, 22) ?? 0;
         bool pinned = KnownHostKey(name) != null;
@@ -299,10 +304,12 @@ internal static class SshTools
         text.Append("  ServerAliveCountMax 3\n");
         if (proxy)
         {
+            int guestPort = overridePort ?? 22;
             text.Append("  HostName chrix-").Append(name).Append('\n');
             text.Append("  ProxyCommand \"").Append(Environment.ProcessPath ?? "chrix").Append("\" ssh proxy ")
-                .Append(name);
-            if (port != 0) text.Append(" --guest-port 22");
+                .Append(name).Append(" --guest-port ").Append(guestPort);
+            if (!string.IsNullOrWhiteSpace(proxyTransport) && proxyTransport != "auto")
+                text.Append(" --transport ").Append(proxyTransport);
             text.Append('\n');
         }
         else
@@ -318,6 +325,7 @@ internal static class SshTools
         var instance = Workspace.Get(name);
         string user = "root";
         string? export = null;
+        string? proxyTransport = null;
         bool proxy = false;
         bool? acceptNew = null;
         int? port = null;
@@ -327,14 +335,19 @@ internal static class SshTools
                 case "--user" when i + 1 < a.Length: user = a[++i]; break;
                 case "--export" when i + 1 < a.Length: export = a[++i]; break;
                 case "--proxy": proxy = true; break;
+                case "--transport" when i + 1 < a.Length: proxyTransport = a[++i]; proxy = true; break;
                 case "--port" when i + 1 < a.Length: port = int.Parse(a[++i]); break;
                 case "--strict": acceptNew = false; break;
                 case "--accept-new": acceptNew = true; break;
                 default: throw new ArgumentException("unknown ssh config option: " + a[i]);
             }
+        if (proxyTransport is not (null or "auto" or "control" or "forward"))
+            throw new ArgumentException("--transport must be auto, control, or forward");
         if (port is not (null or > 0 and <= 65535)) throw new ArgumentException("ssh port 1..65535");
+        // Automatically use portless ProxyCommand when no host loopback forward is declared for guest port 22.
+        if (!proxy && port == null && ForwardPort(instance, 22) == null) proxy = true;
         if (!File.Exists(PrivateKeyPath(name))) EnsureKey(name, false);
-        string stanza = ConfigBlock(name, instance, port, user, proxy, acceptNew);
+        string stanza = ConfigBlock(name, instance, port, user, proxy, acceptNew, proxyTransport);
         List<string> files = [];
         if (export != null)
         {
@@ -361,7 +374,9 @@ internal static class SshTools
             hostKeyPinned = KnownHostKey(name) != null,
             proxy,
             files,
-            note = "run `chrix ssh enable " + name + "` before connecting: the guest needs sshd, an authorized key and a forwarding grant",
+            note = proxy
+                ? "portless ProxyCommand enabled; run `chrix ssh enable " + name + "` (works in --offline / restricted with zero host listening ports)"
+                : "run `chrix ssh enable " + name + "` before connecting: the guest needs sshd and an authorized key",
         };
     }
 
@@ -369,14 +384,19 @@ internal static class SshTools
     {
         var instance = Workspace.Get(name);
         int forward = ForwardPort(instance, 22) ?? 0;
+        bool running = EnvironmentReady(instance);
+        bool forwardReachable = forward != 0 && Probe(IPAddress.Loopback, forward);
+        bool proxyReachable = running && GuestTcpStream.ProbeLoopback(name, 22);
         return new
         {
             environment = name,
             key = File.Exists(PrivateKeyPath(name)),
             hostKeyPinned = KnownHostKey(name) != null,
             forward,
-            reachable = forward != 0 && Probe(IPAddress.Loopback, forward),
-            running = EnvironmentReady(instance),
+            forwardReachable,
+            proxyReachable,
+            reachable = forwardReachable || proxyReachable,
+            running,
         };
     }
 
@@ -421,16 +441,37 @@ internal static class SshTools
     static int Proxy(string name, string[] a)
     {
         int guestPort = 22;
+        string transport = "auto";
         for (int i = 3; i < a.Length; i++)
             switch (a[i])
             {
                 case "--guest-port" when i + 1 < a.Length: guestPort = int.Parse(a[++i]); break;
+                case "--transport" when i + 1 < a.Length: transport = a[++i]; break;
                 default: throw new ArgumentException("unknown ssh proxy option: " + a[i]);
             }
+        if (guestPort is < 1 or > 65535) throw new ArgumentException("guest port 1..65535");
+        if (transport is not ("auto" or "control" or "forward"))
+            throw new ArgumentException("--transport must be auto, control, or forward");
         var instance = Workspace.Get(name);
-        int port = ForwardPort(instance, guestPort)
-            ?? throw new IOException($"environment '{name}' has no 127.0.0.1:<port>={guestPort} loopback forward; "
-                + $"add one with `chrix configure {name} trusted --forward 127.0.0.1:<port>={guestPort}` while stopped");
+        int? forward = ForwardPort(instance, guestPort);
+        if (transport == "control")
+            return GuestTcpStream.RelayStdio(name, guestPort);
+        if (transport == "forward")
+        {
+            int fport = forward
+                ?? throw new IOException($"environment '{name}' has no 127.0.0.1:<port>={guestPort} loopback forward; "
+                    + "omit `--transport forward` to use the portless control stream, or configure a forward while stopped");
+            return RelayForwardTcp(fport);
+        }
+        // auto: prefer an active declared loopback forward if present; otherwise use the portless control stream
+        // directly (works in --offline and restricted profiles with zero host listening sockets).
+        if (forward is int hostPort && Probe(IPAddress.Loopback, hostPort))
+            return RelayForwardTcp(hostPort);
+        return GuestTcpStream.RelayStdio(name, guestPort);
+    }
+
+    static int RelayForwardTcp(int port)
+    {
         using var client = new TcpClient();
         try { client.Connect(IPAddress.Loopback, port); }
         catch (SocketException e) { throw new IOException($"cannot reach the guest through 127.0.0.1:{port}: {e.Message}"); }

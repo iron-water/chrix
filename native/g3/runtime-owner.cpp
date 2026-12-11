@@ -157,7 +157,7 @@ static bool wants_retirement(HANDLE parent){
     // Never let a stray duplicate of stdin keep the real broker's resources alive. The
     // process object, not pipe EOF/PID reuse, is the death signal. Only "retire" is graceful.
     auto pipe=GetStdHandle(STD_INPUT_HANDLE);char line[12]{};DWORD used=0;
-    for(;;){auto w=WaitForSingleObject(parent,50);if(w==WAIT_OBJECT_0)return false;check(w==WAIT_TIMEOUT,"owner wait");
+    for(;;){auto w=WaitForSingleObject(parent,2);if(w==WAIT_OBJECT_0)return false;check(w==WAIT_TIMEOUT,"owner wait");
         DWORD n=0;if(!PeekNamedPipe(pipe,nullptr,0,nullptr,&n,nullptr))return false;if(!n)continue;
         DWORD got=0;if(!ReadFile(pipe,line+used,(std::min)(n,(DWORD)sizeof(line)-1-used),&got,nullptr)||!got)return false;used+=got;
         if(strchr(line,'\n'))return strcmp(line,"retire\r\n")==0||strcmp(line,"retire\n")==0;

@@ -34,7 +34,11 @@ internal static class AdminScheduler
         if (!string.IsNullOrWhiteSpace(affinitySpec))
         {
             string s = affinitySpec.Trim().ToLowerInvariant();
-            if (s is "pcores" or "p-cores" or "auto")
+            if (s is "all" or "none" or "default")
+            {
+                mask = 0;
+            }
+            else if (s is "pcores" or "p-cores" or "auto")
             {
                 mask = topo.PerformanceCoreMask != 0 ? topo.PerformanceCoreMask : topo.RecommendedSmpAffinityMask;
                 // Keep at least max(vcpus, 1) bits, never starving the UI if all cores are equal.
@@ -49,7 +53,7 @@ internal static class AdminScheduler
             {
                 string hex = s.StartsWith("0x", StringComparison.Ordinal) ? s[2..] : s;
                 if (!ulong.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out mask) || mask == 0)
-                    throw new ArgumentException("invalid --cpu-affinity (use pcores|ecores|auto|0xHEXMASK)");
+                    throw new ArgumentException("invalid --cpu-affinity (use pcores|ecores|all|auto|0xHEXMASK)");
                 mask &= topo.AllCoresMask;
                 if (mask == 0) throw new ArgumentException("affinity mask has no bits on this host");
             }

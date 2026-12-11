@@ -6,6 +6,33 @@ exec </dev/hvc0 >/dev/hvc0 2>&1
 $BB mount -t proc proc /proc
 $BB mount -t sysfs sysfs /sys
 $BB mount -t squashfs -o ro /dev/wda /lower
+STORAGE_RESIZE=0
+for tok in $($BB cat /proc/cmdline); do
+    case "$tok" in
+        chrix.storage=resize) STORAGE_RESIZE=1 ;;
+        chrix.storage=resize-poweroff) STORAGE_RESIZE=2 ;;
+    esac
+done
+if [ "$STORAGE_RESIZE" != 0 ]; then
+    $BB mount --bind /dev /lower/dev || true
+    $BB mount --bind /proc /lower/proc || true
+    $BB mount --bind /sys /lower/sys || true
+    FSCK_RC=0; RESIZE_RC=127
+    $BB chroot /lower /sbin/e2fsck -f -y /dev/wdb || FSCK_RC=$?
+    if [ "$FSCK_RC" -le 3 ]; then
+        RESIZE_RC=0
+        $BB chroot /lower /sbin/resize2fs /dev/wdb || RESIZE_RC=$?
+    fi
+    $BB umount /lower/sys 2>/dev/null || true
+    $BB umount /lower/proc 2>/dev/null || true
+    $BB umount /lower/dev 2>/dev/null || true
+    $BB sync
+    OK=0; [ "$FSCK_RC" -le 3 ] && [ "$RESIZE_RC" = 0 ] && OK=1
+    echo "CHRIX-STORAGE-RESIZE: ok=$OK device=/dev/wdb fsck=$FSCK_RC resize=$RESIZE_RC blocks=0 block_size=0 bytes=0"
+    if [ "$STORAGE_RESIZE" = 2 ]; then
+        $BB poweroff -f || exit 0
+    fi
+fi
 $BB mount -t ext4 /dev/wdb /persist
 $BB mkdir -p /persist/upper /persist/work
 $BB mount -t overlay overlay -o lowerdir=/lower,upperdir=/persist/upper,workdir=/persist/work /newroot

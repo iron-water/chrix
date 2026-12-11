@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,84 @@ static const char *const masked[]={"e2scrub_reap.service","e2scrub_all.timer","e
     "snapd.snap-repair.timer","snapd.system-shutdown.service","snapd.failure.service"};
 static void local_policy(void){dir("/newroot/etc/systemd/system");for(size_t i=0;i<sizeof(masked)/sizeof(masked[0]);i++){char link[192];snprintf(link,sizeof(link),"/newroot/etc/systemd/system/%s",masked[i]);if(symlink("/dev/null",link)&&errno!=EEXIST)fail(link);}}
 static void ipv4(struct sockaddr *p,const char *s){struct sockaddr_in a={.sin_family=AF_INET};if(inet_pton(AF_INET,s,&a.sin_addr)!=1)fail("IPv4");memcpy(p,&a,sizeof(a));}
+static uint32_t le32(const unsigned char *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+static int read_ext4_size(const char *dev,uint64_t *blocks_out,uint32_t *bs_out){
+    int fd=open(dev,O_RDONLY|O_CLOEXEC);
+    if(fd<0)return 0;
+    unsigned char sb[384];
+    ssize_t got=pread(fd,sb,sizeof(sb),1024);
+    close(fd);
+    if(got!=(ssize_t)sizeof(sb)||sb[56]!=0x53||sb[57]!=0xef)return 0;
+    uint32_t log_bs=le32(sb+24);
+    if(log_bs>6)return 0;
+    uint32_t lo=le32(sb+4);
+    uint32_t incompat=le32(sb+0x60);
+    uint32_t hi=(incompat&0x80u)?le32(sb+0x150):0u;
+    *blocks_out=((uint64_t)hi<<32)|(uint64_t)lo;
+    *bs_out=1024u<<log_bs;
+    return 1;
+}
+static int run_in_lower(const char *const argv[]){
+    pid_t pid=fork();
+    if(pid<0)return 125;
+    if(pid==0){
+        if(chroot("/lower")||chdir("/"))_exit(120);
+        setenv("PATH","/usr/sbin:/sbin:/usr/bin:/bin",1);
+        setenv("LC_ALL","C",1);
+        execv(argv[0],(char *const *)argv);
+        _exit(127);
+    }
+    int st=0;
+    if(waitpid(pid,&st,0)!=pid)return 125;
+    return WIFEXITED(st)?WEXITSTATUS(st):128+WTERMSIG(st);
+}
+static const char *pick_lower_tool(const char *a,const char *b){
+    char p[128];
+    snprintf(p,sizeof(p),"/lower%s",a);
+    if(access(p,X_OK)==0)return a;
+    snprintf(p,sizeof(p),"/lower%s",b);
+    if(access(p,X_OK)==0)return b;
+    return a;
+}
+static void premount_resize_upper(int poweroff_after){
+    uint64_t before_blocks=0,after_blocks=0;uint32_t before_bs=0,after_bs=0;
+    if(!read_ext4_size("/dev/vdb",&before_blocks,&before_bs)){
+        fprintf(stderr,"CHRIX-STORAGE-RESIZE: ok=0 device=/dev/vdb fsck=127 resize=127 blocks=0 block_size=0 bytes=0 reason=not-ext4\n");
+        if(poweroff_after){fflush(stderr);sync();reboot(RB_POWER_OFF);_exit(2);}
+        return;
+    }
+    int m_dev=(mount("/dev","/lower/dev",NULL,MS_BIND,NULL)==0);
+    int m_proc=(mount("/proc","/lower/proc",NULL,MS_BIND,NULL)==0);
+    int m_sys=(mount("/sys","/lower/sys",NULL,MS_BIND,NULL)==0);
+    const char *fsck_bin=pick_lower_tool("/sbin/e2fsck","/usr/sbin/e2fsck");
+    const char *resize_bin=pick_lower_tool("/sbin/resize2fs","/usr/sbin/resize2fs");
+    const char *const fsck_argv[]={fsck_bin,"-f","-y","/dev/vdb",NULL};
+    const char *const resize_argv[]={resize_bin,"/dev/vdb",NULL};
+    int fsck_rc=run_in_lower(fsck_argv);
+    int resize_rc=127;
+    if(fsck_rc<=3){
+        resize_rc=run_in_lower(resize_argv);
+        if(resize_rc!=0&&(fsck_rc==1||fsck_rc==2)){
+            fsck_rc=run_in_lower(fsck_argv);
+            if(fsck_rc<=3)resize_rc=run_in_lower(resize_argv);
+        }
+    }
+    if(m_sys)(void)umount("/lower/sys");
+    if(m_proc)(void)umount("/lower/proc");
+    if(m_dev)(void)umount("/lower/dev");
+    sync();
+    int have_after=read_ext4_size("/dev/vdb",&after_blocks,&after_bs);
+    unsigned long long bytes=have_after?(unsigned long long)after_blocks*(unsigned long long)after_bs:0ULL;
+    int ok=(fsck_rc<=3&&resize_rc==0&&have_after)?1:0;
+    fprintf(stderr,"CHRIX-STORAGE-RESIZE: ok=%d device=/dev/vdb fsck=%d resize=%d blocks=%llu block_size=%u bytes=%llu\n",
+            ok,fsck_rc,resize_rc,(unsigned long long)after_blocks,after_bs,bytes);
+    fflush(stderr);
+    if(poweroff_after){
+        sync();
+        reboot(RB_POWER_OFF);
+        _exit(ok?0:1);
+    }
+}
 static int probe_merged_root(void){
     pid_t pid=fork();
     if(pid<0)return 0;
@@ -56,19 +135,22 @@ static int probe_merged_root(void){
 int main(void){if(getpid()!=1)return 126;dir("/dev");mountfs("devtmpfs","/dev","devtmpfs",MS_NOSUID,NULL);int con=open("/dev/hvc0",O_RDWR);if(con<0)fail("guest console");for(int i=0;i<3;i++)if(dup2(con,i)<0)fail("dup");if(con>2)close(con);
     dir("/proc");dir("/sys");dir("/lower");dir("/data");dir("/newroot");mountfs("proc","/proc","proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);mountfs("sysfs","/sys","sysfs",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL);
     char cmd[512]={0},slot[8]={0};FILE *fp=fopen("/proc/cmdline","r");if(!fp||!fgets(cmd,sizeof(cmd),fp))fail("cmdline");fclose(fp);
-    int sysinit=0,early=0,rw=0,net=0,force_safe=0,force_discard=0,job=access("/job",R_OK)==0;
+    int sysinit=0,early=0,rw=0,net=0,force_safe=0,force_discard=0,storage_resize=0,job=access("/job",R_OK)==0;
     for(char *s=strtok(cmd," \n");s;s=strtok(NULL," \n")){
         if(!strcmp(s,"chrix.init=systemd"))sysinit=1;
         if(!strcmp(s,"chrix.early-agent=1"))early=1;
         if(!strcmp(s,"chrix.net=ipv4"))net=1;
         if(!strcmp(s,"chrix.safe=1"))force_safe=1;
         if(!strcmp(s,"chrix.overlay=discard"))force_discard=1;
+        if(!strcmp(s,"chrix.storage=resize"))storage_resize=1;
+        if(!strcmp(s,"chrix.storage=resize-poweroff"))storage_resize=2;
         if(!strncmp(s,"chrix.share=",12)){const char *m=s+12;if(strncmp(m,"ro:",3)&&strncmp(m,"rw:",3))fail("share mode");const char *v=m+3;if(slot[0]||(!(strlen(v)==1&&*v>='a'&&*v<='z')&&strcmp(v,"host")))fail("share slot");strcpy(slot,v);rw=m[1]=='w';}}
     const char *lower_type="squashfs";
     if(mount("/dev/vda","/lower","squashfs",MS_RDONLY,NULL)!=0){
         if(mount("/dev/vda","/lower","erofs",MS_RDONLY,NULL)!=0)fail("/lower");
         lower_type="erofs";
     }
+    if(storage_resize)premount_resize_upper(storage_resize==2);
     mountfs("/dev/vdb","/data","ext4",0,NULL);
     if(force_discard||access("/data/.chrix-discard",F_OK)==0){
         struct stat st;
