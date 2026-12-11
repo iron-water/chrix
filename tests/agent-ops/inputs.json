@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "fixture": "agent-ops",
+  "prepare": {
+    "file": "prepare.sh",
+    "sha256": "77ccbe0f9c7d608888c0428e341e39ec4562d1a42a2b96e83b19b24fd241b5c0",
+    "summary": [
+      "git=bcd997bde55bae8c34d042c0e1a2e08b3994d618",
+      "files=240"
+    ]
+  },
+  "ops": [
+    {
+      "name": "grep-tree",
+      "timeout": 60,
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "LC_ALL=C grep -rn --include='*.c' chrix_needle src | LC_ALL=C sort"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "fdfad82daa2a79a17d172527a66fd64156b34ecb8954cb7cc95f69422b9475b8",
+        "bytes": 1575,
+        "exit": 0
+      }
+    },
+    {
+      "name": "find-count",
+      "timeout": 60,
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "find src -type f -name '*.c' | wc -l"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "acbf3426054eb2943640b7d941b8181fe3cc9c00a2f396a4ebaa7647d493e420",
+        "bytes": 4,
+        "exit": 0
+      }
+    },
+    {
+      "name": "awk-tally",
+      "timeout": 60,
+      "argv": [
+        "/usr/bin/awk",
+        "-f",
+        "tools/tally.awk",
+        "src/index.txt"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "0187a434859a87bb6df10f03c3186520278d2f1b6d976a4771f3d30a4d9b076e",
+        "bytes": 37,
+        "exit": 0
+      }
+    },
+    {
+      "name": "shell-loop",
+      "timeout": 60,
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "i=0; s=0; while [ $i -lt 2000 ]; do s=$((s+i)); i=$((i+1)); done; printf '%s\\n' \"$s\""
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "3e6380e30f793bd62523e23d9586f1691e4ea5aced7272aa4b2672936ccec7df",
+        "bytes": 8,
+        "exit": 0
+      }
+    },
+    {
+      "name": "python-scan",
+      "timeout": 90,
+      "argv": [
+        "/usr/bin/python3",
+        "-c",
+        "import hashlib,pathlib;d=[hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(pathlib.Path(\"src\").rglob(\"*.c\"))];print(len(d),sum(map(len,d)))"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "8f0b385712acef14fd283326ad3436583127a72cb02f2031beb6e3d160400e78",
+        "bytes": 10,
+        "exit": 0
+      }
+    },
+    {
+      "name": "git-status",
+      "timeout": 60,
+      "requires": "/usr/bin/git",
+      "argv": [
+        "/usr/bin/git",
+        "status",
+        "--porcelain"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "3501a48e87e0560691ec201f9b702a2a5303ec1022fe55f806417e059f3b36e8",
+        "bytes": 38,
+        "exit": 0
+      }
+    },
+    {
+      "name": "git-log",
+      "timeout": 60,
+      "requires": "/usr/bin/git",
+      "argv": [
+        "/usr/bin/git",
+        "log",
+        "--format=%H %s"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "b9f993ad9ec6ef8f0e5a0a845a96ac7d02e644b753012a15849ceb50ca685f94",
+        "bytes": 125,
+        "exit": 0
+      }
+    },
+    {
+      "name": "git-diff",
+      "timeout": 60,
+      "requires": "/usr/bin/git",
+      "argv": [
+        "/usr/bin/git",
+        "diff"
+      ],
+      "cwd": ".",
+      "expect": {
+        "sha256": "38df6152bffa7da94e1544672c69f4f1c4a8f1106a933dd75cc70e3d9016d171",
+        "bytes": 362,
+        "exit": 0
+      }
+    }
+  ],
+  "probes": [
+    {
+      "argv": [
+        "/usr/bin/uname",
+        "-r"
+      ],
+      "stdout": "6.18.58.1-microsoft-standard-WSL2\n"
+    },
+    {
+      "argv": [
+        "/usr/bin/grep",
+        "--version"
+      ],
+      "stdout": "grep (GNU grep) 3.12\nCopyright (C) 2025 Free Software Foundation, Inc.\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n\nWritten by Mike Haertel and others; see\n<https://git.savannah.gnu.org/cgit/grep.git/tree/AUTHORS>.\n\ngrep -P uses PCRE2 10.46 2025-08-27\n"
+    },
+    {
+      "argv": [
+        "/usr/bin/python3",
+        "--version"
+      ],
+      "stdout": "Python 3.14.4\n"
+    }
+  ],
+  "classification": "development diagnostic; host->guest latency of agent CLI operations, not a whole-product certificate"
+}
