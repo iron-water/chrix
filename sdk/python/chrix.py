@@ -194,6 +194,17 @@ class Runtime:
         self.cli(*opts)
         return Environment(self, name)
 
+    def host_info(self):
+        return json.loads(self.cli('host-info').stdout)
+
+    def admin_cache_status(self, *, pipe=None, root=None):
+        args = ['admin-cache', 'status']
+        if pipe:
+            args.extend(['--pipe', pipe])
+        if root:
+            args.extend(['--root', str(Path(root).resolve())])
+        return json.loads(self.cli(*args).stdout)
+
     def kernel_status(self, name):
         return json.loads(self.cli('kernel', 'status', name).stdout)
 
@@ -315,7 +326,7 @@ class Environment:
         self._cb_thread = None
         self.shm = _ShmClient(self)
 
-    def start(self, log_path=None, timeout=330, *, mode='interp', ram=None, cpus=None, safe_mode=False, discard_upper=False, shm=False, host_commands=None):
+    def start(self, log_path=None, timeout=330, *, mode='interp', ram=None, cpus=None, safe_mode=False, discard_upper=False, shm=False, host_commands=None, cpu_affinity=None, priority=None, cpu_cap_pct=None, large_pages=False, net_fast=False, admin_opt_in=False, shared_aot=None):
         if self.broker is not None or self.channel is not None:
             raise ChrixError('environment already started or attached by this object')
         if log_path is None:
@@ -332,6 +343,20 @@ class Environment:
             start_args.append('--discard-upper')
         if shm:
             start_args.append('--shm')
+        if cpu_affinity:
+            start_args.extend(['--cpu-affinity', str(cpu_affinity)])
+        if priority:
+            start_args.extend(['--priority', str(priority)])
+        if cpu_cap_pct is not None:
+            start_args.extend(['--cpu-cap-pct', str(cpu_cap_pct)])
+        if large_pages:
+            start_args.append('--large-pages')
+        if net_fast:
+            start_args.append('--net-fast')
+        if admin_opt_in:
+            start_args.append('--admin-opt-in')
+        if shared_aot:
+            start_args.extend(['--shared-aot', str(shared_aot)])
         callbacks = {}
         if host_commands:
             start_args.append('--enable-host-cmds')

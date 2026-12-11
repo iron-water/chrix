@@ -20,14 +20,17 @@ internal static class Program
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_select_machine(uint machine);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_cpus(uint cpus);
     [DllImport(Shim,ExactSpelling=true)]static extern int g3_secondary_boot(uint cpuId);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_set_ram_section(nint sectionHandle);
+    [DllImport(Shim,ExactSpelling=true)]static extern int g3_large_pages_active();
     [DllImport("kernel32",ExactSpelling=true)]static extern uint GetCurrentThreadId();
     internal static int Main(string[] a){try{return Run(a);}catch(Exception ex){Console.Error.WriteLine("[chrix] "+ex.Message);return 1;}}
     static int Run(string[] a){
         if(a is ["--selftest"])return DeviceChecks.Run();
-        if(a.Length==9&&a[0]=="--broker")return FromBroker(a);
+        if((a.Length is 9 or 10)&&a[0]=="--broker")return FromBroker(a);
         Console.Error.WriteLine("Start this worker through chrix; no direct disk, share or network mode.");return 2;
     }
     static int FromBroker(string[] a){if(!Guid.TryParseExact(a[5],"N",out var session)||a[4] is not ("interp" or "jit")||!uint.TryParse(a[3],out uint mib)||mib<48||mib>1536||a[2].Length>450||a[2].Any(c=>c<' '||c>'~'))return 2;
+        if(a.Length==10&&nuint.TryParse(a[9],out nuint sec)&&sec!=0)g3_set_ram_section((nint)sec);
         string path=Path.Combine(AppContext.BaseDirectory,"boot.cpio");if(new FileInfo(path).Length>(long)mib<<19)return 2;byte[] b=File.ReadAllBytes(path);if(!Convert.ToHexString(SHA256.HashData(b)).Equals(a[1],StringComparison.OrdinalIgnoreCase))return 3;
         if(!uint.TryParse(a[6],out uint machine)||g3_select_machine(machine)!=1)return 252;using var client=new ResourceClient(a[7],a[8],session);var limits=client.Call(1);if(limits.Length!=24)return 252;long lo=BinaryPrimitives.ReadInt64LittleEndian(limits),hi=BinaryPrimitives.ReadInt64LittleEndian(limits.AsSpan(8));
         if(lo<0||hi<0||lo%512!=0||hi%512!=0)return 252;
@@ -152,7 +155,7 @@ internal static class Program
             int rc=RunVcpuLoop(0U,rc0);
             foreach(var th in secThreads)th.Join(5000);
             if(secError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+secError.Message);
-            Console.Error.WriteLine("[devices] "+JsonSerializer.Serialize(new{rc,machine,cpus,mode=jit?"jit":"interp",retired=(ulong)totalRetired,compiled=(ulong)totalCompiled,aot=anyAot,aotSteps=(ulong)totalAotSteps,hostMath=anyHostMath,mathSteps=(ulong)totalMathSteps,handoffs=(ulong)totalHandoffs,mmio=bus.Accesses,devices=ds.OfType<Virtio>().Select(v=>new{v.Id,v.Status,v.Completions,v.Rejects,v.Resets,tx=(v as ConsoleDevice)?.Tx,rx=(v as ConsoleDevice)?.Rx,reads=(v as BlockDevice)?.Reads,writes=(v as BlockDevice)?.Writes,flush=(v as BlockDevice)?.Flushes})},new JsonSerializerOptions{IncludeFields=true}));
+            Console.Error.WriteLine("[devices] "+JsonSerializer.Serialize(new{rc,machine,cpus,mode=jit?"jit":"interp",largePages=g3_large_pages_active()!=0,retired=(ulong)totalRetired,compiled=(ulong)totalCompiled,aot=anyAot,aotSteps=(ulong)totalAotSteps,hostMath=anyHostMath,mathSteps=(ulong)totalMathSteps,handoffs=(ulong)totalHandoffs,mmio=bus.Accesses,devices=ds.OfType<Virtio>().Select(v=>new{v.Id,v.Status,v.Completions,v.Rejects,v.Resets,tx=(v as ConsoleDevice)?.Tx,rx=(v as ConsoleDevice)?.Rx,reads=(v as BlockDevice)?.Reads,writes=(v as BlockDevice)?.Writes,flush=(v as BlockDevice)?.Flushes})},new JsonSerializerOptions{IncludeFields=true}));
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-tBoot)} runMs={ms(runTicks)} kernelMs={ms(kernelTicks)} ioMs={ms(ioTicks)} copyMs={ms(copyTicks)} handoffs={totalHandoffs}");}
             if(cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+cpu0X64.StatsLine());
             if(cpu0X64!=null&&hotPages)cpu0X64.DumpHotPages(Console.Error);

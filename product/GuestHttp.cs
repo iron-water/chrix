@@ -53,6 +53,21 @@ internal static class GuestHttp
 
     internal static object ParseResponse(byte[] raw, string method)
     {
+        var (status, statusText, headers, body) = Read(raw, method);
+        return new
+        {
+            status,
+            statusText,
+            headers,
+            bodyBase64 = Convert.ToBase64String(body),
+            bodyText = Encoding.UTF8.GetString(body),
+        };
+    }
+
+    // Same framing rules as ParseResponse without the anonymous-object allocation, for internal
+    // callers (the resident Cloud Files helper answers dozens of requests per Explorer folder).
+    internal static (int Status, string StatusText, Dictionary<string, string> Headers, byte[] Body) Read(byte[] raw, string method)
+    {
         int end = raw.AsSpan().IndexOf("\r\n\r\n"u8);
         if (end < 0 || end > 8192) throw new InvalidDataException("malformed guest HTTP response headers");
         string[] lines = Encoding.Latin1.GetString(raw, 0, end).Split("\r\n");
@@ -110,13 +125,6 @@ internal static class GuestHttp
             if (!int.TryParse(cl, out int expected) || expected < 0 || body.Length != expected)
                 throw new InvalidDataException("guest HTTP content-length mismatch");
         }
-        return new
-        {
-            status,
-            statusText,
-            headers,
-            bodyBase64 = Convert.ToBase64String(body),
-            bodyText = Encoding.UTF8.GetString(body),
-        };
+        return (status, statusText, headers, body);
     }
 }

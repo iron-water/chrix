@@ -143,6 +143,17 @@ export class Runtime {
     return name;
   }
 
+  async hostInfo() {
+    return JSON.parse((await this.cli(['host-info'])).stdout.toString('utf8'));
+  }
+
+  async adminCacheStatus({ pipe, root } = {}) {
+    const args = ['admin-cache', 'status'];
+    if (pipe) args.push('--pipe', pipe);
+    if (root) args.push('--root', resolve(root));
+    return JSON.parse((await this.cli(args)).stdout.toString('utf8'));
+  }
+
   async kernelStatus(name) {
     return JSON.parse((await this.cli(['kernel', 'status', name])).stdout.toString('utf8'));
   }
@@ -214,7 +225,7 @@ export class Runtime {
 
   async connect(name) { return Session.open(this, name); }
 
-  async start(name, { logPath, mode = 'interp', timeout = 330000, ram, cpus, safeMode = false, discardUpper = false, shm = false, hostCommands } = {}) {
+  async start(name, { logPath, mode = 'interp', timeout = 330000, ram, cpus, safeMode = false, discardUpper = false, shm = false, hostCommands, cpuAffinity, priority, cpuCapPct, largePages = false, netFast = false, adminOptIn = false, sharedAot } = {}) {
     check(['jit', 'interp'].includes(mode), 'mode must be jit or interp');
     const resolvedLog = logPath ?? join(this.home, `${name}-${Date.now()}.boot.log`);
     const log = await open(resolvedLog, 'wx');
@@ -224,6 +235,13 @@ export class Runtime {
     if (safeMode) startArgs.push('--safe');
     if (discardUpper) startArgs.push('--discard-upper');
     if (shm) startArgs.push('--shm');
+    if (cpuAffinity) startArgs.push('--cpu-affinity', String(cpuAffinity));
+    if (priority) startArgs.push('--priority', String(priority));
+    if (cpuCapPct != null) startArgs.push('--cpu-cap-pct', String(cpuCapPct));
+    if (largePages) startArgs.push('--large-pages');
+    if (netFast) startArgs.push('--net-fast');
+    if (adminOptIn) startArgs.push('--admin-opt-in');
+    if (sharedAot) startArgs.push('--shared-aot', String(sharedAot));
     const cbMap = new Map();
     if (hostCommands && Object.keys(hostCommands).length > 0) {
       startArgs.push('--enable-host-cmds');

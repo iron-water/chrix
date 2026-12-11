@@ -14,7 +14,7 @@ internal sealed class EthernetDevice(Func<byte[],byte[]> submit,Func<byte[]> rec
             if(c.Count(true)!=0)throw new InvalidDataException("network TX direction");var b=c.Read();if(b.Length<26||b.Length>1530||b[0]!=0||b[1]!=0||!b.AsSpan(18,6).SequenceEqual(Mac))throw new InvalidDataException("network TX envelope");
             var result=submit(b[12..]);if(result is [NetworkBackend.Retry]){nextTx=now+1;return null;} // keep this descriptor; no duplicate admission
             if(result.Length!=0)throw new InvalidDataException("network TX reply");Sent++;return 0;}
-        if(c.Count(false)!=0||c.Count(true)<26)throw new InvalidDataException("network RX direction");if(frame==null){long now=Environment.TickCount64;if(now<nextCheck)return null;nextCheck=now+1;var b=receive();if(b.Length==0)return null;if(b.Length is <14 or >1518)throw new InvalidDataException("network RX length");frame=b;}
+        if(c.Count(false)!=0||c.Count(true)<26)throw new InvalidDataException("network RX direction");if(frame==null){long now=Environment.TickCount64;if(now<nextCheck)return null;var b=receive();if(b.Length==0){nextCheck=now+1;return null;}if(b.Length is <14 or >1518)throw new InvalidDataException("network RX length");frame=b;}
         byte[] ret=new byte[12+frame.Length];frame.CopyTo(ret,12);if(c.Count(true)<ret.Length)throw new InvalidDataException("network RX short buffer");c.Write(ret);frame=null;Received++;return ret.Length;
     }
 }
@@ -27,11 +27,17 @@ internal sealed class NetworkBackend:IDisposable
     const int GraceMs=2000, CloseMs=3500;
     static readonly byte[] SourceMac=[2,0,0,0,3,1];
     readonly Process proc;
-    readonly Channel<byte[]> inbound=Channel.CreateBounded<byte[]>(128),outbound=Channel.CreateBounded<byte[]>(1);
+    readonly Channel<byte[]> inbound,outbound;
     readonly CancellationTokenSource stop=new();readonly object gate=new();
-    readonly Task tx,rx;Task? closing;bool occupied; // includes the frame currently in the pipe write
-    internal NetworkBackend(string exe,IEnumerable<string> forwards){
+    readonly Task tx,rx;Task? closing;readonly int maxInFlight;int inFlight; // includes frames currently in the pipe write
+    internal bool FastMode{get;}
+    internal NetworkBackend(string exe,IEnumerable<string> forwards,bool fastMode=false){
+        FastMode=fastMode;
+        maxInFlight=fastMode?64:1;
+        inbound=Channel.CreateBounded<byte[]>(fastMode?512:128);
+        outbound=Channel.CreateBounded<byte[]>(maxInFlight);
         var start=new ProcessStartInfo(Path.GetFullPath(exe)){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true};
+        if(fastMode)start.ArgumentList.Add("--fast");
         foreach(string f in forwards)start.ArgumentList.Add(f);proc=Process.Start(start)??throw new IOException("network helper did not start");
         tx=Task.Run(Transmit);rx=Task.Run(Receive);
         _=Task.WhenAny(tx,rx).ContinueWith(_=>{BeginClose();},TaskScheduler.Default); // either pipe ending retires this generation
@@ -40,17 +46,18 @@ internal sealed class NetworkBackend:IDisposable
     internal bool Enabled {get{lock(gate)return Live;}}
     internal Admission Offer(byte[] b){
         if(b.Length is <14 or >1518||!b.AsSpan(6,6).SequenceEqual(SourceMac))throw new UnauthorizedAccessException("invalid ethernet source/frame");
-        lock(gate){if(!Live)return Admission.Retired;if(occupied)return Admission.Busy;
+        lock(gate){if(!Live)return Admission.Retired;if(inFlight>=maxInFlight)return Admission.Busy;
             var packet=new byte[4+b.Length];BinaryPrimitives.WriteUInt32BigEndian(packet,(uint)b.Length);b.CopyTo(packet,4);
-            if(!outbound.Writer.TryWrite(packet))throw new IOException("network TX mailbox closed");occupied=true;return Admission.Accepted;}
+            if(!outbound.Writer.TryWrite(packet))throw new IOException("network TX mailbox closed");inFlight++;return Admission.Accepted;}
     }
     internal bool Poll(out byte[] bytes){lock(gate){bytes=[];if(!Live)return false;
         if(inbound.Reader.TryRead(out var frame))bytes=frame;return true;}}
     async Task Transmit(){
         try{using var stream=proc.StandardInput.BaseStream;await foreach(var packet in outbound.Reader.ReadAllAsync(stop.Token)){
             lock(gate){if(closing!=null)break;} // claimed before cutoff: at most this one write may be in flight
-            await stream.WriteAsync(packet,stop.Token);await stream.FlushAsync(stop.Token);
-            lock(gate){occupied=false;}
+            await stream.WriteAsync(packet,stop.Token);
+            if(!FastMode||!outbound.Reader.TryPeek(out _))await stream.FlushAsync(stop.Token);
+            lock(gate){inFlight--;}
         }}catch(Exception e)when(e is IOException or OperationCanceledException or ObjectDisposedException){}
     }
     async Task Receive(){

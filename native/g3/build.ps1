@@ -16,6 +16,14 @@ try{
     if($LASTEXITCODE){throw 'shim build failed'}
     & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD chrix-launch.cpp userenv.lib advapi32.lib ole32.lib user32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:chrix-job.dll
     if($LASTEXITCODE){throw 'isolated launcher build failed'}
+    & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD "$root/native/g3/projfsbridge.cpp" ProjectedFSLib.lib ole32.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:projfsbridge.dll
+    if($LASTEXITCODE){throw 'projfs bridge build failed'}
+    $cfSrc=Join-Path $root 'native/cloudfiles/cfbridge.cpp'
+    if(-not (Test-Path -LiteralPath $cfSrc)){$cfSrc=Join-Path $root 'probes/explorer-vscode/cfbridge.cpp'}
+    if(Test-Path -LiteralPath $cfSrc){
+        & cl.exe /nologo /W4 /WX /O2 /Zi /MT /EHsc /std:c++20 /guard:cf /LD $cfSrc cldapi.lib /link /DEBUG:FULL /INCREMENTAL:NO /CETCOMPAT /OUT:cfbridge.dll
+        if($LASTEXITCODE){throw 'cloud files bridge build failed'}
+    }
     & dotnet build "$PSScriptRoot/managed/Chrix.Worker.csproj" -c Release --artifacts-path "$root/.work/product/obj/worker" -o $out --nologo
     if($LASTEXITCODE){throw 'managed device build failed'}
 }finally{Pop-Location}

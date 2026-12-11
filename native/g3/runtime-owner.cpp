@@ -75,9 +75,10 @@ struct OwnedStage {
         acl(f.name,owner,reader);out.close();open_file(f.pin,f.name,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
         check(same(f.id,identity(f.pin.v,false)),"stage file changed");
     }
-    void prepare(const fs::path &base,const fs::path &initrd,unsigned machine,const wchar_t *kernelOverride=nullptr){
+    void prepare(const fs::path &base,const fs::path &initrd,unsigned machine,const wchar_t *kernelOverride=nullptr,const wchar_t *aotOverride=nullptr,unsigned flags=0){
         H token;check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.v),"owner token");
-        auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);check(!((TOKEN_ELEVATION*)elev.data())->TokenIsElevated,"non-elevated owner required");
+        auto elev=info(token.v,TokenElevation),u=info(token.v,TokenUser);
+        if(!(flags&1u))check(!((TOKEN_ELEVATION*)elev.data())->TokenIsElevated,"non-elevated owner required");
         owner=sidtext(((TOKEN_USER*)u.data())->User.Sid);check(SUCCEEDED(CoCreateGuid(&id)),"new session GUID");name=profile_name(id);path=stage_path(id);
         check(SUCCEEDED(CreateAppContainerProfile(name.c_str(),L"Chrix ephemeral worker",name.c_str(),nullptr,0,&sid)),"new session profile");ownsProfile=true;reader=sidtext(sid);
         PWSTR folder=nullptr;check(SUCCEEDED(GetAppContainerFolderPath(reader.c_str(),&folder)),"profile folder");fs::path pf(folder);CoTaskMemFree(folder);
@@ -93,7 +94,10 @@ struct OwnedStage {
         if(!fs::exists(base/L"self-contained-v1"))for(auto f:{L"Chrix.Worker.dll",L"Chrix.Worker.runtimeconfig.json",L"Chrix.Worker.deps.json"})copy(base/f,f);
         if(kernelOverride&&*kernelOverride)copy(fs::path(kernelOverride),L"chrix-kernel.dll");
         else copy((machine==62?base.parent_path()/L"x64":base)/L"chrix-kernel.dll",L"chrix-kernel.dll");
-        if(machine==62){auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_aot(aot);}
+        if(machine==62){
+            if(aotOverride&&*aotOverride&&fs::exists(fs::path(aotOverride)))stage_aot(fs::path(aotOverride));
+            else{auto aot=(base.parent_path()/L"x64")/L"chrix-aot.dll";if(fs::exists(aot))stage_aot(aot);}
+        }
         copy(initrd,L"boot.cpio");
     }
     bool retire(){bool ok=true;auto deadline=GetTickCount64()+10000; // a terminated PE mapping may still be winding down
@@ -130,14 +134,14 @@ static bool wants_retirement(HANDLE parent){
         if(strchr(line,'\n'))return strcmp(line,"retire\r\n")==0||strcmp(line,"retire\n")==0;
         if(used==sizeof(line)-1)return false;}
 }
-extern "C" __declspec(dllexport) int chrix_runtime_owner_ex(const wchar_t *runtime,const wchar_t *initrd,unsigned machine,const wchar_t *kernelOverride){
+extern "C" __declspec(dllexport) int chrix_runtime_owner_ex2(const wchar_t *runtime,const wchar_t *initrd,unsigned machine,const wchar_t *kernelOverride,const wchar_t *aotOverride,unsigned flags){
     try{if(machine!=183&&machine!=62)return 2;H job,parent;job.v=CreateJobObjectW(nullptr,nullptr);check(job.v!=nullptr,"new lifetime job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         check(!!SetInformationJobObject(job.v,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),"broker tree job limit");reply(std::to_string((uintptr_t)job.v).c_str());
         char line[64];if(!fgets(line,sizeof(line),stdin))return 1;char *end=nullptr;parent.v=(HANDLE)(uintptr_t)strtoull(line,&end,10);
         BOOL member=FALSE;check(end&&*end=='\n'&&parent.v&&IsProcessInJob(parent.v,job.v,&member)&&member,"broker not in owner job");
         OwnedStage state;bool cleaned=false;
-        try{state.prepare(runtime,initrd,machine,kernelOverride);printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
+        try{state.prepare(runtime,initrd,machine,kernelOverride,aotOverride,flags);printf("%ls\n",id_text(state.id).c_str());fflush(stdout);
             if(wants_retirement(parent.v)){
                 check(WaitForSingleObject(parent.v,0)==WAIT_TIMEOUT&&active_count(job.v)==1,"broker still owns live children");
                 cleaned=state.retire();reply(cleaned?"retired":"refused");}
@@ -150,6 +154,9 @@ extern "C" __declspec(dllexport) int chrix_runtime_owner_ex(const wchar_t *runti
         return cleaned||state.retire()?0:1;
     }catch(const std::exception &e){fprintf(stderr,"[owner] %s\n",e.what());return 1;}
 }
+extern "C" __declspec(dllexport) int chrix_runtime_owner_ex(const wchar_t *runtime,const wchar_t *initrd,unsigned machine,const wchar_t *kernelOverride){
+    return chrix_runtime_owner_ex2(runtime,initrd,machine,kernelOverride,nullptr,0u);
+}
 extern "C" __declspec(dllexport) int chrix_runtime_owner(const wchar_t *runtime,const wchar_t *initrd,unsigned machine){
-    return chrix_runtime_owner_ex(runtime,initrd,machine,nullptr);
+    return chrix_runtime_owner_ex2(runtime,initrd,machine,nullptr,nullptr,0u);
 }

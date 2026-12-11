@@ -9,3 +9,5 @@ if($WithNetwork){Push-Location -LiteralPath "$root/native/g3/net";try{& go build
 & dotnet build "$root/product/Chrix.csproj" -c Release --artifacts-path "$root/.work/product/obj/broker" -o $out --nologo
 if($LASTEXITCODE){throw 'broker build'}
 Copy-Item -LiteralPath "$worker/chrix-job.dll" -Destination (Join-Path $out 'chrix-job.dll') -Force
+if(Test-Path -LiteralPath "$worker/projfsbridge.dll"){Copy-Item -LiteralPath "$worker/projfsbridge.dll" -Destination (Join-Path $out 'projfsbridge.dll') -Force}
+if(Test-Path -LiteralPath "$worker/cfbridge.dll"){Copy-Item -LiteralPath "$worker/cfbridge.dll" -Destination (Join-Path $out 'cfbridge.dll') -Force}

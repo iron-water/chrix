@@ -1,18 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Diagnostics;
-using System.Net;
 using System.Text.Json;
+
 namespace Chrix.Product;
 
 internal static class Desktop
 {
-    internal static object Describe(string name){var x=Workspace.Get(name);var exe=Environment.ProcessPath??throw new IOException("missing executable path");
-        var profile=new{guid=Guid.ParseExact(x.Id,"N").ToString("B"),name="Chrix · "+name,commandline="\""+exe+"\" start "+name,hidden=false};
-        // Only advertise SSH for a user-declared TCP loopback mapping, never publish a new port.
-        string? ssh=x.Forwards.FirstOrDefault(f=>f.StartsWith("127.0.0.1:",StringComparison.Ordinal)&&f.EndsWith("=22",StringComparison.Ordinal));
-        int port=0;if(ssh!=null)int.TryParse(ssh.AsSpan(10,ssh.Length-13),out port);
-        return new{terminalProfile=profile,explorer=x.Share,codeWorkspace=x.Share==null?null:new{folders=new[]{new{path=x.Share}}},sshConfig=port is >0 and <=65535?$"Host chrix-{name}\n  HostName 127.0.0.1\n  Port {port}\n  StrictHostKeyChecking ask\n":null,
-            note="SSH requires a guest sshd, user credentials and Remote-SSH. A host-side editor sees host file permissions. No settings installed."};}
-    internal static int Open(string n,string app){var x=Workspace.Get(n);if(x.Share==null||!Directory.Exists(x.Share))throw new IOException("no host share; use chrix get/put instead");if(app is not ("explorer" or "code"))throw new ArgumentException("choose explorer or code");
-        var si=new ProcessStartInfo(app=="explorer"?Path.Combine(Environment.SystemDirectory,"..","explorer.exe"):"code"){UseShellExecute=true};si.ArgumentList.Add(x.Share);Process.Start(si);return 0;}
+    // The descriptor is data only: it never installs settings, never starts an app and never
+    // publishes a port. `ssh enable` / `mount` own those (single-use, explicitly requested) actions.
+    internal static object Describe(string name)
+    {
+        var x = Workspace.Get(name);
+        var exe = Environment.ProcessPath ?? throw new IOException("missing executable path");
+        var profile = new { guid = Guid.ParseExact(x.Id, "N").ToString("B"), name = "Chrix · " + name, commandline = "\"" + exe + "\" start " + name, hidden = false };
+        var mount = CloudFiles.CurrentMount(name);
+        string? folder = mount?.SyncRoot ?? x.Share;
+        // A stanza is advertised only for a user-declared loopback mapping of guest port 22; the CLI
+        // never invents a listener, and `chrix ssh enable` is what makes sshd answer on that grant.
+        string? sshConfig = SshTools.ForwardPort(x, 22) != null ? SshTools.ConfigBlock(name, x) : null;
+        return new
+        {
+            terminalProfile = profile,
+            explorer = folder,
+            mounted = mount != null,
+            mountRoot = mount?.SyncRoot,
+            codeWorkspace = folder == null ? null : new { folders = new[] { new { path = folder } } },
+            sshConfig,
+            ssh = sshConfig == null ? null : new
+            {
+                keyPath = SshTools.PrivateKeyPath(name),
+                knownHosts = SshTools.KnownHostsPath(name),
+                hostKeyPinned = SshTools.KnownHostKey(name) != null,
+            },
+            note = "SSH needs `chrix ssh enable " + name + "` (guest sshd + authorized managed key) and Remote-SSH. "
+                + "`chrix mount " + name + "` gives a driverless Explorer workspace without sshd. "
+                + "A host-side editor sees host file permissions. No settings installed.",
+        };
+    }
+
+    internal static int Open(string n, string app)
+    {
+        var x = Workspace.Get(n);
+        if (app is not ("explorer" or "code")) throw new ArgumentException("choose explorer or code");
+        // A live Cloud Files mount is the richest target: real files, lazy hydration, no sshd.
+        if (CloudFiles.CurrentMount(n) != null) return CloudFiles.Open(n, app);
+        if (x.Share == null || !Directory.Exists(x.Share))
+            throw new IOException("no host share and no mount; run `chrix mount " + n + "` or add --share-ro/--share-rw");
+        var si = new ProcessStartInfo(app == "explorer" ? Path.Combine(Environment.SystemDirectory, "..", "explorer.exe") : "code") { UseShellExecute = true };
+        si.ArgumentList.Add(x.Share);
+        Process.Start(si);
+        return 0;
+    }
 }

@@ -19,6 +19,34 @@ static volatile unsigned int * volatile wait_addrs[CHRIX_MAX_CPUS];
 static volatile LONG g_halted;
 static volatile LONG g_halt_code;
 static SRWLOCK console_lock=SRWLOCK_INIT;
+static HANDLE g_ram_section=NULL;
+static int g_large_pages_active=0;
+static size_t g_large_page_bytes=0;
+
+__declspec(dllexport) int g3_set_ram_section(void *section_handle){
+    if(!section_handle||section_handle==INVALID_HANDLE_VALUE)return 0;
+    g_ram_section=(HANDLE)section_handle;
+    return 1;
+}
+__declspec(dllexport) int g3_large_pages_active(void){return g_large_pages_active;}
+__declspec(dllexport) size_t g3_large_page_size(void){return g_large_page_bytes;}
+static void *chrix_alloc_guest_ram(size_t need_bytes,const char *args){
+    g_large_pages_active=0;g_large_page_bytes=0;
+    size_t lp_min=GetLargePageMinimum();
+    if(g_ram_section&&lp_min>=4096){
+        size_t map_bytes=(need_bytes+lp_min-1)&~(lp_min-1);
+        void *mapped=MapViewOfFile(g_ram_section,FILE_MAP_READ|FILE_MAP_WRITE,0,0,map_bytes);
+        CloseHandle(g_ram_section);g_ram_section=NULL;
+        if(mapped){g_large_pages_active=1;g_large_page_bytes=lp_min;return mapped;}
+    }
+    if(g_ram_section){CloseHandle(g_ram_section);g_ram_section=NULL;}
+    if(args&&strstr(args,"chrix.largepages=1")!=NULL&&lp_min>=4096){
+        size_t alloc_bytes=(need_bytes+lp_min-1)&~(lp_min-1);
+        void *lp=VirtualAlloc(NULL,alloc_bytes,MEM_RESERVE|MEM_COMMIT|MEM_LARGE_PAGES,PAGE_READWRITE);
+        if(lp){g_large_pages_active=1;g_large_page_bytes=lp_min;return lp;}
+    }
+    return VirtualAlloc(NULL,need_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+}
 
 __declspec(dllexport) int g3_select_machine(uint32_t id){if(machine||(id!=62&&id!=183))return 0;machine=id;return 1;}
 __declspec(dllexport) int g3_set_cpus(uint32_t count){

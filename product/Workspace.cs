@@ -19,7 +19,7 @@ internal static class Workspace
     const int MaxRecordBytes=16*1024;
     const long MaxDiskBytes=4L<<30, MaxArchiveBytes=MaxDiskBytes+(8L<<20), SpaceReserve=16L<<20;
     internal static readonly JsonSerializerOptions Json=new(){WriteIndented=true};
-    internal static string Home=>Path.GetFullPath(Environment.GetEnvironmentVariable("CHRIX_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Chrix","environments"));
+    internal static string Home => HostCapabilities.ResolveEffectiveHome().HomePath;
     static string AssetsPath(string? arch)=>Path.GetFullPath(Environment.GetEnvironmentVariable("CHRIX_ASSETS")??(arch=="amd64"?Path.Combine(AppContext.BaseDirectory,"assets","amd64","manifest.json"):Path.Combine(AppContext.BaseDirectory,"assets","manifest.json")));
     internal static string Name(string s){if(!Regex.IsMatch(s,"^[a-z][a-z0-9-]{0,39}$",RegexOptions.CultureInvariant)||Regex.IsMatch(s,"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$"))throw new ArgumentException("Use a short lowercase environment name, starting with a letter.");return s;}
     static string Dir(string n)=>Path.Combine(Home,Name(n));
@@ -40,11 +40,16 @@ internal static class Workspace
     static Instance New(string n,string root,string profile,string? share,bool write,string[] forwards){if(profile is not ("trusted" or "restricted"))throw new ArgumentException("unknown profile");if(profile=="restricted"&&(write||forwards.Length!=0))throw new ArgumentException("restricted profile cannot publish ports or write host shares");if(share!=null&&!Directory.Exists(share))throw new ArgumentException("missing share root");return new(1,Name(n),Guid.NewGuid().ToString("N"),"arm64",root,profile,share==null?null:Path.GetFullPath(share),write,profile=="trusted",forwards);}
     static string Populate(string n,Instance meta,Action<string> fill){string final=Dir(n),s=Stage(final);try{fill(Path.Combine(s,"overlay.ext4"));Write(Path.Combine(s,"environment.json"),meta);Directory.Move(s,final);}catch{RemoveStage(s);throw;}return final;}
     static Instance Offline(Instance x,bool off){if(off&&x.Forwards.Length!=0)throw new ArgumentException("offline cannot publish ports");foreach(string f in x.Forwards){var s=f.StartsWith("udp:",StringComparison.Ordinal)?f[4..]:f;var m=Regex.Match(s,@"^([0-9.]+):([0-9]{1,5})=([0-9]{1,5})$");if(!m.Success||!System.Net.IPAddress.TryParse(m.Groups[1].Value,out var ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork||ip.ToString()!=m.Groups[1].Value||!ushort.TryParse(m.Groups[2].Value,out var h)||h==0||!ushort.TryParse(m.Groups[3].Value,out var g)||g==0)throw new ArgumentException("invalid IPv4 port mapping");}return off?x with{Network=false}:x;}
-    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0,uint defaultCpus=1){
+    internal static object Create(string n,string profile,string? share,bool write,string[] forwards,bool offline=false,string distro="default",string? arch=null,bool lightweight=false,uint defaultRam=0,uint defaultCpus=1,string? diskSize=null){
         if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
         if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
         if(defaultCpus is <1 or >8)throw new ArgumentException("CPUs must be 1..8");
-        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u),DefaultCpus=defaultCpus};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));return new{name=n,profile=meta.Profile,lightweight=meta.Lightweight,defaultRam=meta.DefaultRam,defaultCpus=meta.DefaultCpus,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest)};}
+        long? disk=diskSize==null?null:Storage.ParseSize(diskSize);
+        var a=ReadAssets(arch);if(a.Architecture=="amd64"&&distro!="default"&&RangeImageStore.FindByName(distro,"amd64")==null)throw new InvalidDataException("select a matching architecture root/manifest; no cross-ISA fallback");string digest=DistroImages.Select(distro,a);string blank=Asset(a,a.Blank);if(Program.Hash(blank)!=a.BlankSha)throw new IOException("template digest mismatch");var meta=Offline(New(n,digest,profile,share,write,forwards),offline) with{Architecture=a.Architecture,Lightweight=lightweight,DefaultRam=defaultRam!=0?defaultRam:(lightweight?64u:512u),DefaultCpus=defaultCpus};string backend="";Populate(n,meta,d=>backend=DiskCopy.Copy(blank,d));
+        // A bigger tool disk is extended sparsely now; the ext4 filesystem inside is grown by
+        // `chrix storage grow NAME --finish` (safe-mode maintenance boot) before the first use.
+        if(disk!=null){Storage.SetLength(Path.Combine(Dir(n),"overlay.ext4"),disk.Value);Storage.MarkPending(n,disk.Value);}
+        return new{name=n,profile=meta.Profile,lightweight=meta.Lightweight,defaultRam=meta.DefaultRam,defaultCpus=meta.DefaultCpus,backend,architecture=meta.Architecture,distribution=DistroImages.NameOf(digest),diskMiB=disk==null?null:(long?)(disk.Value>>20),pendingResize=disk!=null,next=disk==null?null:"chrix storage grow "+n+" --finish"};}
     internal static object Configure(string n,string profile,string? share,bool write,string[] forwards,bool offline,bool? lightweight=null,uint defaultRam=0,uint defaultCpus=0){
         if(profile=="lightweight"){profile="restricted";offline=true;lightweight=true;if(defaultRam==0)defaultRam=64;}
         if(defaultRam!=0&&defaultRam is <48 or >1536)throw new ArgumentException("RAM must be 48..1536 MiB");
@@ -69,9 +74,11 @@ internal static class Workspace
         return new{environment=n,discarded=true,archived=Path.GetFileName(archived),backend};
     }
     internal static string GrantArgs(Instance x){var result=x.Network?" chrix.net=ipv4":"";if(x.Share!=null){string? volume=Path.GetPathRoot(x.Share);string slot=volume?.Length==3&&char.IsAsciiLetter(volume[0])?char.ToLowerInvariant(volume[0]).ToString():"host";result+=$" chrix.share={(x.ShareWrite?"rw":"ro")}:{slot}";}return result;}
-    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false,uint cpus=0){
+    internal static int Start(string n,string mode,uint ram,int timeout,bool observe=false,string? init=null,bool safeMode=false,bool discardUpper=false,bool autoRecover=false,string[]? allowHostCmds=null,bool allowShm=false,uint cpus=0,bool adminOptIn=false,bool largePages=false,string? cpuAffinity=null,string? priority=null,uint cpuRateCapPct=0,bool fastNetwork=false,bool adminFirewall=false,string? etwDir=null,string? sharedAotName=null){
         // Configure replaces grants under the same lease. Read once after acquiring it and keep it through shutdown.
         using var lease=Lock(n);var x=Get(n);var a=ReadAssets(x.Architecture);var root=DistroImages.Resolve(x.RootSha,a);using var ctl=new Control(Pipe(x));using var cts=new CancellationTokenSource();ConsoleCancelEventHandler end=(_,e)=>{e.Cancel=true;cts.Cancel();};Console.CancelKeyPress+=end;
+        // A leftover `storage grow` marker is completed once the guest agent answers (background).
+        Storage.ScheduleResize(x,cts.Token);
         try{if(x.Architecture!=a.Architecture||x.Architecture=="amd64"&&root.Erofs&&!root.RangeBacked)throw new InvalidDataException("wrong runtime architecture");if(init!=null&&(x.Architecture!="amd64"||init is not ("chrix" or "systemd")))throw new ArgumentException("--init chrix|systemd requires native amd64 assets");
             string envDir=Dir(n);
             uint effectiveRam=ram!=0?ram:(x.DefaultRam is >=48 and <=1536?x.DefaultRam:(x.Lightweight?64u:512u));
@@ -81,7 +88,7 @@ internal static class Workspace
                 uint slotCpus=sel.CpusOverride??effectiveCpus;
                 string boot=x.Architecture=="amd64"?"console=hvc0 rdinit=/init"+(init=="systemd"&&!x.Lightweight&&!safeMode?" chrix.init=systemd systemd.unit=multi-user.target systemd.getty_auto=no":""):root.Erofs?"console=hvc0 rdinit=/chrix-erofs-init":"console=hvc0 rdinit=/init systemd.unit=multi-user.target systemd.show_status=0 systemd.getty_auto=no";
                 string extra=(!root.Erofs&&a.ForeignAbis?" chrix.abi=local":"")+(!Console.IsInputRedirected?" chrix.tty=1":"")+(safeMode?" chrix.safe=1":"")+(discardUpper?" chrix.overlay=discard":"")+(string.IsNullOrEmpty(sel.CmdlineExtra)?"":" "+sel.CmdlineExtra)+GrantArgs(x);
-                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm,Cpus:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
+                return Broker.Run(new(Program.Runtime,sel.InitrdPath,sel.InitrdSha256,boot+extra,slotRam,mode,root.Path,x.RootSha,Path.Combine(envDir,"overlay.ext4"),x.Share,x.ShareWrite,x.Network,x.Forwards,timeout,Arch:x.Architecture,Observe:observe,InstanceId:x.Id,AllowHostCmds:allowHostCmds,AllowShm:allowShm,Cpus:slotCpus,KernelPath:sel.KernelPath,KernelSha256:sel.KernelSha256,AdminOptIn:adminOptIn,LargePages:largePages,CpuAffinity:cpuAffinity,Priority:priority,CpuRateCapPct:cpuRateCapPct,FastNetwork:fastNetwork,AdminFirewall:adminFirewall,EtwDir:etwDir,SharedAotName:sharedAotName),Console.OpenStandardInput(),Console.OpenStandardOutput(),ctl,cts.Token);
             }
             var selected=SlotManager.PrepareBoot(envDir,Asset(a,a.Initrd),a.InitrdSha);
             int exitCode=RunSlot(selected);
@@ -187,7 +194,20 @@ internal static class Workspace
         }
         return result;
     }
-    internal static object TemplateFork(string templateName,string newEnv,string profile="restricted",string? cacheDir=null){
+    internal static object TemplateFork(string templateName,string newEnv,string profile="restricted",string? cacheDir=null,bool fromSharedCache=false,string? arch="amd64"){
+        if(fromSharedCache){
+            string? sharedDisk=SharedCacheService.TryResolveReadOnlyArtifact("template",templateName,arch??"amd64");
+            if(string.IsNullOrEmpty(sharedDisk))throw new FileNotFoundException("shared cache template not found: "+templateName);
+            CheckExt4Superblock(sharedDisk);
+            var a=ReadAssets(arch);
+            string? roShareShared=cacheDir==null?null:Path.GetFullPath(cacheDir);
+            var metaShared=Offline(New(newEnv,a.RootSha,profile,roShareShared,false,[]),profile=="restricted") with{Architecture=a.Architecture,DefaultRam=512u};
+            long t0s=System.Diagnostics.Stopwatch.GetTimestamp();
+            string backendShared="";
+            Populate(newEnv,metaShared,d=>backendShared=DiskCopy.Copy(sharedDisk,d));
+            double msShared=Math.Round((System.Diagnostics.Stopwatch.GetTimestamp()-t0s)*1000.0/System.Diagnostics.Stopwatch.Frequency,2);
+            return new{name=Name(newEnv),fromTemplate=templateName,fromSharedCache=true,architecture=a.Architecture,profile=metaShared.Profile,backend=backendShared,bytes=new FileInfo(sharedDisk).Length,forkMs=msShared,cacheShare=roShareShared!=null,grantsRebound=false};
+        }
         string dir=TemplateDir(templateName);if(!Directory.Exists(dir)||File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))throw new DirectoryNotFoundException("template not found: "+templateName);
         var t=Read<TemplateRecord>(Path.Combine(dir,"template.json"));
         if(t.Version!=1||t.Name!=Name(templateName)||t.Architecture is not ("arm64" or "amd64")||t.Bytes<=0||t.Bytes>MaxDiskBytes||t.Bytes%512!=0)throw new InvalidDataException("incompatible template");
