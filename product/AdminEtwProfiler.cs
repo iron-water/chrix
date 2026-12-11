@@ -229,15 +229,15 @@ internal sealed class AdminEtwSession : IDisposable
         };
 
         // EVENT_TRACE_LOGFILEW on x64 is 448 bytes:
-        // LogFileName(0, ptr), LoggerName(8, ptr), ProcessTraceMode(32, uint), EventRecordCallback(408, ptr)
-        byte[] logfile = new byte[512];
+        // LogFileName(0, ptr), LoggerName(8, ptr), ProcessTraceMode(28, uint), EventRecordCallback(424, ptr)
+        byte[] logfile = new byte[448];
         nint pathPtr = Marshal.StringToHGlobalUni(full);
         nint cbPtr = Marshal.GetFunctionPointerForDelegate(cb);
         try
         {
             MemoryMarshal.Write(logfile.AsSpan(0), in pathPtr);
-            BinaryPrimitives.WriteUInt32LittleEndian(logfile.AsSpan(32), ProcessTraceModeEventRecord);
-            MemoryMarshal.Write(logfile.AsSpan(408), in cbPtr);
+            BinaryPrimitives.WriteUInt32LittleEndian(logfile.AsSpan(28), ProcessTraceModeEventRecord);
+            MemoryMarshal.Write(logfile.AsSpan(424), in cbPtr);
             ulong th = OpenTraceW(logfile);
             if (th == ulong.MaxValue) throw new IOException($"OpenTraceW failed (win32={Marshal.GetLastWin32Error()})");
             try
@@ -272,8 +272,8 @@ internal sealed class AdminEtwSession : IDisposable
         stopped = true;
         byte[] props = BuildPropertiesBuffer(sessionName, etlPath);
         uint qrc = ControlTraceW(handle, sessionName, props, EventTraceControlQuery);
-        uint buffersWritten = qrc == 0 ? BinaryPrimitives.ReadUInt32LittleEndian(props.AsSpan(84)) : 0u;
-        uint eventsLost = qrc == 0 ? BinaryPrimitives.ReadUInt32LittleEndian(props.AsSpan(96)) : 0u;
+        uint buffersWritten = qrc == 0 ? BinaryPrimitives.ReadUInt32LittleEndian(props.AsSpan(92)) : 0u;
+        uint eventsLost = qrc == 0 ? BinaryPrimitives.ReadUInt32LittleEndian(props.AsSpan(88)) : 0u;
 
         byte[] stopProps = BuildPropertiesBuffer(sessionName, etlPath);
         ControlTraceW(handle, sessionName, stopProps, EventTraceControlStop);

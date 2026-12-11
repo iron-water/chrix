@@ -29,7 +29,15 @@ if (-not $isAdmin) {
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $RuntimeDir) { $RuntimeDir = Join-Path $root '.work\w25-runtime' }
-if (-not $AssetsManifest) { $AssetsManifest = Join-Path $root '.work\native-amd64-20261208\locked-workbench\manifest.json' }
+if (-not $AssetsManifest) {
+    $AssetsManifest = @(
+        '.work\w13-aot\amd64-assets-git\manifest.json',
+        '.work\w13-aot\bundle-v7\assets\amd64\manifest.json',
+        '.work\w24-bundle-live\assets\amd64\manifest.json',
+        '.work\native-amd64-20261208\locked-workbench\manifest.json'
+    ) | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $AssetsManifest) { $AssetsManifest = Join-Path $root '.work\w13-aot\amd64-assets-git\manifest.json' }
+}
 if (-not $OutReport) { $OutReport = Join-Path $root '.work\w25-reports\w25-elevated-refs-report.json' }
 $chrix = Join-Path $RuntimeDir 'chrix.exe'
 if (-not (Test-Path -LiteralPath $chrix)) { throw "Missing $chrix; build first via tools/chrix-build.ps1 -WithNetwork -Out .work/w25-runtime" }
@@ -82,8 +90,9 @@ try {
     $capJson = & $chrix etw capture --seconds 2 --profile full --out $etwDir
     if ($LASTEXITCODE -ne 0) { throw "etw capture --profile full failed: $capJson" }
     $cap = $capJson | ConvertFrom-Json
-    if (-not $cap.redacted -or -not (Test-Path -LiteralPath $cap.etlPath)) { throw "ETW capture missing redacted .etl: $capJson" }
-    $anaJson = & $chrix etw analyze $cap.etlPath
+    $etlPath = if ($cap.etlPath) { $cap.etlPath } elseif ($cap.etlFile) { Join-Path $etwDir $cap.etlFile } else { $null }
+    if (-not $cap.redacted -or -not $etlPath -or -not (Test-Path -LiteralPath $etlPath)) { throw "ETW capture missing redacted .etl: $capJson" }
+    $anaJson = & $chrix etw analyze $etlPath
     if ($LASTEXITCODE -ne 0) { throw "etw analyze failed: $anaJson" }
     $ana = $anaJson | ConvertFrom-Json
     Write-Host "[W2.5] ETW full capture+analyze OK: bytes=$($cap.etlBytes) events=$($ana.totalEvents) profile=$($cap.profile)"

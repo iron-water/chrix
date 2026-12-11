@@ -76,6 +76,8 @@ class GuestRunner:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log_f = self.log_path.open("wb")
         args = [str(self.cli), "start", self.name, "jit", "--init", "chrix", *self.extra_args]
+        if ctypes.windll.shell32.IsUserAnAdmin() and "--admin-opt-in" not in args:
+            args.append("--admin-opt-in")
         self.proc = subprocess.Popen(
             args,
             env=self.env,
@@ -590,7 +592,16 @@ def test_1b_etw(cli: Path, env: dict, host_info: dict, work_dir: Path, report: d
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--runtime", type=Path, default=ROOT / ".work/w25-runtime")
-    ap.add_argument("--assets", type=Path, default=ROOT / ".work/native-amd64-20261208/locked-workbench/manifest.json")
+    default_assets = next(
+        (p for p in (
+            ROOT / ".work/w13-aot/amd64-assets-git/manifest.json",
+            ROOT / ".work/w13-aot/bundle-v7/assets/amd64/manifest.json",
+            ROOT / ".work/w24-bundle-live/assets/amd64/manifest.json",
+            ROOT / ".work/native-amd64-20261208/locked-workbench/manifest.json",
+        ) if p.is_file()),
+        ROOT / ".work/w13-aot/amd64-assets-git/manifest.json",
+    )
+    ap.add_argument("--assets", type=Path, default=default_assets)
     ap.add_argument("--refs-dir", type=Path, help="Optional existing mounted ReFS directory to run real ReFS block-clone gate")
     ap.add_argument("--out", type=Path, help="Optional JSON report path")
     args = ap.parse_args()

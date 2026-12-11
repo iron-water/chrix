@@ -82,8 +82,11 @@ class GuestSession:
 
     def __enter__(self):
         t0 = time.perf_counter()
+        start_cmd = [str(self.cli), "start", self.name, self.mode, "--init", self.init]
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            start_cmd.append("--admin-opt-in")
         self.proc = subprocess.Popen(
-            [str(self.cli), "start", self.name, self.mode, "--init", self.init],
+            start_cmd,
             env=self.env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

@@ -134,23 +134,47 @@ extern "C" __declspec(dllexport) void *chrix_launch_owned_ex(const GUID *id,HAND
             if(ramSec)cmd+=L" "+std::to_wstring((uintptr_t)ramSec);
         }
         PROCESS_INFORMATION pi={};
-        const DWORD cflags=EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED;
+        const DWORD cflags=EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED|(brokerElevated?DETACHED_PROCESS:CREATE_NO_WINDOW);
         if(brokerElevated){
             // Hard security invariant: even when the broker holds admin rights (Tier 1B opt-in),
-            // drop elevation into a restricted non-elevated token before spawning the zero-cap AppContainer worker.
+            // drop elevation into a non-elevated Medium-IL token before spawning the zero-cap AppContainer worker.
             H dupTok,restricted;
-            check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY,&dupTok.v),"broker primary token");
+            check(!!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY|TOKEN_ADJUST_DEFAULT,&dupTok.v),"broker primary token");
             check(!!CreateRestrictedToken(dupTok.v,DISABLE_MAX_PRIVILEGE|LUA_TOKEN,0,nullptr,0,nullptr,0,nullptr,&restricted.v),"drop elevation for worker");
+            // Elevated UAC tokens default to Owner=BA and DefaultDacl=D:(A;;GA;;;BA)(A;;GA;;;SY), which breaks DLL init once BA becomes deny-only.
+            PSID ownerSid=((TOKEN_USER*)user.data())->User.Sid;
+            TOKEN_OWNER to{ownerSid};
+            check(!!SetTokenInformation(restricted.v,TokenOwner,&to,sizeof(to)),"worker token owner");
+            std::wstring tdSpec=L"D:(A;;GA;;;SY)(A;;GA;;;"+sidtext(ownerSid)+L")(A;;GA;;;"+sidtext(s->sid)+L")";
+            PSECURITY_DESCRIPTOR tdSd=nullptr;
+            check(!!ConvertStringSecurityDescriptorToSecurityDescriptorW(tdSpec.c_str(),SDDL_REVISION_1,&tdSd,nullptr),"worker default dacl sddl");
+            BOOL tdPresent=FALSE,tdDef=FALSE;PACL tdAcl=nullptr;
+            bool tdOk=!!GetSecurityDescriptorDacl(tdSd,&tdPresent,&tdAcl,&tdDef)&&tdPresent&&tdAcl!=nullptr;
+            if(tdOk){
+                TOKEN_DEFAULT_DACL tdd{tdAcl};
+                tdOk=!!SetTokenInformation(restricted.v,TokenDefaultDacl,&tdd,sizeof(tdd));
+            }
+            DWORD tdErr=GetLastError();LocalFree(tdSd);SetLastError(tdErr);
+            check(tdOk,"worker default dacl");
+            BYTE medSidBuf[SECURITY_MAX_SID_SIZE]{};DWORD medSidLen=sizeof(medSidBuf);
+            check(!!CreateWellKnownSid(WinMediumLabelSid,nullptr,(PSID)medSidBuf,&medSidLen),"medium integrity sid");
+            TOKEN_MANDATORY_LABEL tml{};tml.Label.Sid=(PSID)medSidBuf;tml.Label.Attributes=SE_GROUP_INTEGRITY;
+            check(!!SetTokenInformation(restricted.v,TokenIntegrityLevel,&tml,sizeof(tml)),"worker medium integrity");
             check(!!CreateProcessAsUserW(restricted.v,exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,cflags,env.data(),app.c_str(),&si.StartupInfo,&pi),"start worker non-elevated");
         }else{
             check(!!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,cflags,env.data(),app.c_str(),&si.StartupInfo,&pi),"start worker");
         }
         s->child.v=pi.hProcess;s->workerPid=pi.dwProcessId;H th;th.v=pi.hThread;
         H tok;check(!!OpenProcessToken(s->child.v,TOKEN_QUERY,&tok.v),"check worker token");
-        auto ac=info(tok.v,TokenIsAppContainer),cp=info(tok.v,TokenCapabilities),sid=info(tok.v,TokenAppContainerSid),we=info(tok.v,TokenElevation);
+        auto ac=info(tok.v,TokenIsAppContainer),cp=info(tok.v,TokenCapabilities),sid=info(tok.v,TokenAppContainerSid),we=info(tok.v,TokenElevation),gr=info(tok.v,TokenGroups);
+        BYTE admSidBuf[SECURITY_MAX_SID_SIZE]{};DWORD admSidLen=sizeof(admSidBuf);
+        check(!!CreateWellKnownSid(WinBuiltinAdministratorsSid,nullptr,(PSID)admSidBuf,&admSidLen),"admin sid");
+        const auto *tg=(const TOKEN_GROUPS*)gr.data();bool adminEnabled=false;
+        for(DWORD gi=0;gi<tg->GroupCount;++gi)
+            if(EqualSid(tg->Groups[gi].Sid,(PSID)admSidBuf)&&(tg->Groups[gi].Attributes&SE_GROUP_ENABLED)!=0)adminEnabled=true;
         BOOL member=FALSE;
         s->workerElevated=*(DWORD*)we.data();
-        check(*(DWORD*)ac.data()==1&&((TOKEN_GROUPS*)cp.data())->GroupCount==0&&s->workerElevated==0&&EqualSid(((TOKEN_APPCONTAINER_INFORMATION*)sid.data())->TokenAppContainer,s->sid)&&IsProcessInJob(s->child.v,s->job.v,&member)&&member&&IsProcessInJob(s->child.v,outer.v,&member)&&member,"unexpected worker privileges/jobs");
+        check(*(DWORD*)ac.data()==1&&((TOKEN_GROUPS*)cp.data())->GroupCount==0&&s->workerElevated==0&&!adminEnabled&&EqualSid(((TOKEN_APPCONTAINER_INFORMATION*)sid.data())->TokenAppContainer,s->sid)&&IsProcessInJob(s->child.v,s->job.v,&member)&&member&&IsProcessInJob(s->child.v,outer.v,&member)&&member,"unexpected worker privileges/jobs");
         apply_worker_scheduling(s->job.v,s->child.v,brokerElevated,ram,opts,s.get());
         check(ResumeThread(th.v)!=DWORD(-1),"resume");return s.release();
     }catch(const std::exception &e){fprintf(stderr,"[broker] launch: %s\n",e.what());return nullptr;}

@@ -10,6 +10,7 @@
   7. Multi-provider ETW status & redacted policy checks
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -65,7 +66,16 @@ def wait_vm_ready(cli: Path, env: dict, name: str, proc: subprocess.Popen, deadl
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--runtime", type=Path, default=ROOT / ".work/w25-runtime")
-    ap.add_argument("--assets", type=Path, default=ROOT / ".work/native-amd64-20261208/locked-workbench/manifest.json")
+    default_assets = next(
+        (p for p in (
+            ROOT / ".work/w13-aot/amd64-assets-git/manifest.json",
+            ROOT / ".work/w13-aot/bundle-v7/assets/amd64/manifest.json",
+            ROOT / ".work/w24-bundle-live/assets/amd64/manifest.json",
+            ROOT / ".work/native-amd64-20261208/locked-workbench/manifest.json",
+        ) if p.is_file()),
+        ROOT / ".work/w13-aot/amd64-assets-git/manifest.json",
+    )
+    ap.add_argument("--assets", type=Path, default=default_assets)
     ap.add_argument("--refs-dir", type=Path, default=None, help="Optional directory on a real ReFS/Dev Drive volume; defaults to R:\\ if mounted")
     ap.add_argument("--out", type=Path, default=ROOT / ".work/w25-reports/admin-accel-report.json")
     args = ap.parse_args()
@@ -104,7 +114,8 @@ def main() -> int:
     print("[PASS] Policy checks: WinTUN inspect, SHM dual-ring advertisement, multi-provider ETW status")
 
     # 2. Benchmark Cold Zero-Copy Boot vs Pinned Digest + Warm Standby AppContainer Pool
-    boot_cmd = [str(cli), "boot", str(initrd), init_sha, "console=hvc0 rdinit=/init chrix.x64-stats=1", "64", "jit", "--arch", "amd64", "--offline", "--timeout", "30"]
+    opt_in = ["--admin-opt-in"] if ctypes.windll.shell32.IsUserAnAdmin() else []
+    boot_cmd = [str(cli), "boot", str(initrd), init_sha, "console=hvc0 rdinit=/init chrix.x64-stats=1", "64", "jit", "--arch", "amd64", "--offline", "--timeout", "30", *opt_in]
     env_cold = {**base_env, "CHRIX_NO_WARM_POOL": "1"}
     cold_ms = []
     cold_worker_ms = []
@@ -117,7 +128,15 @@ def main() -> int:
         m_ws = re.search(r"\[worker-stats\] totalMs=([0-9.]+)", r.stdout)
         if m_ws:
             cold_worker_ms.append(float(m_ws.group(1)))
-        assert "wsBoost=True" in r.stderr, f"expected wsBoost=True: {r.stderr}"
+        # try_boost_working_set() skips boosting when host free physical RAM < 512 MiB.
+        class _MemStatEx(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32), ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64), ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64), ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64), ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+        ms = _MemStatEx(dwLength=ctypes.sizeof(_MemStatEx))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+        if ms.ullAvailPhys >= (512 << 20):
+            assert "wsBoost=True" in r.stderr, f"expected wsBoost=True (availMiB={ms.ullAvailPhys >> 20}): {r.stderr}"
+        else:
+            assert "wsBoost=" in r.stderr, f"missing wsBoost field: {r.stderr}"
     print(f"[PASS] Zero-Copy Cold Boot (kernel.path+initrd.path): median={statistics.median(cold_ms):.1f} ms (runs={cold_ms}, workerMedian={statistics.median(cold_worker_ms):.1f} ms)")
 
     work_dir = Path(tempfile.mkdtemp(prefix="accel-verify-", dir=str(ROOT / ".work")))
@@ -207,7 +226,7 @@ def main() -> int:
                     cdt = round((time.perf_counter() - tc0) * 1000.0, 1)
                     assert cr["backend"] == "block-clone" or i >= 0
                     refs_create_ms.append({"ms": cdt, "backend": cr["backend"]})
-                print(f"[PASS] chrix create on ReFS R: (768 MiB blank): {refs_create_ms}")
+                print(f"[PASS] chrix create on ReFS {refs_root.drive or refs_root} (768 MiB blank): {refs_create_ms}")
             finally:
                 shutil.rmtree(refs_home, ignore_errors=True)
 
@@ -241,13 +260,15 @@ def main() -> int:
                 run_cli(cli, env_vm, "create", "refs9p", "trusted", "--arch", "amd64", "--offline", "--share-rw", str(refs_9p_share), "--ram", "256")
                 log_f = (work_dir / "vm9p.log").open("wb")
                 vm_proc = subprocess.Popen(
-                    [str(cli), "start", "refs9p", "jit", "--init", "chrix"],
+                    [str(cli), "start", "refs9p", "jit", "--init", "chrix", *opt_in],
                     env=env_vm, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 wait_vm_ready(cli, env_vm, "refs9p", vm_proc)
+                drive = refs_9p_share.drive
+                guest_mnt = f"/mnt/{drive[0].lower()}" if len(drive) >= 2 and drive[0].isascii() and drive[0].isalpha() else "/mnt/host"
                 # Verify ReFS atomic overwrite rename (mv src.txt dest.txt)
-                r_mv = run_cli(cli, env_vm, "exec", "refs9p", "cd /mnt/r && mv src.txt dest.txt && cat dest.txt")
+                r_mv = run_cli(cli, env_vm, "exec", "refs9p", f"cd {guest_mnt} && mv src.txt dest.txt && cat dest.txt")
                 assert r_mv.stdout.strip() == "NEW_ATOMIC_REFS_CONTENT", f"ReFS 9P mv failed: {r_mv.stdout}"
                 assert (refs_9p_share / "dest.txt").read_text(encoding="utf-8") == "NEW_ATOMIC_REFS_CONTENT"
                 assert not (refs_9p_share / "src.txt").exists()
@@ -255,7 +276,7 @@ def main() -> int:
                 # Verify safe relative symlink creation, readlink, cat through symlink, and unlinkat!
                 r_sym = run_cli(
                     cli, env_vm, "exec", "refs9p",
-                    "cd /mnt/r && "
+                    f"cd {guest_mnt} && "
                     "if ln -s target.txt link_ok 2>/tmp/symerr; then "
                     "  echo SYM_CREATED=1; "
                     "  echo TARGET=$(readlink link_ok); "
@@ -278,7 +299,7 @@ def main() -> int:
                     assert "UP=HELLO_REFS_9P_SYMLINK" in r_sym.stdout
                     assert "UNLINK_OK=1" in r_sym.stdout
                 # Also verify unlinkat on a regular file even if unprivileged symlinks require Developer Mode / 1A grant
-                r_rm = run_cli(cli, env_vm, "exec", "refs9p", "cd /mnt/r && printf tmp > to_del.txt && rm to_del.txt && test ! -e to_del.txt && echo RM_OK")
+                r_rm = run_cli(cli, env_vm, "exec", "refs9p", f"cd {guest_mnt} && printf tmp > to_del.txt && rm to_del.txt && test ! -e to_del.txt && echo RM_OK")
                 assert "RM_OK" in r_rm.stdout
                 report["refs9pLive"] = {
                     "atomicRenameOverwriteOnReFS": True,
@@ -288,7 +309,7 @@ def main() -> int:
                     "absoluteSymlinkDenied": True,
                     "note": "Symlink creation succeeds immediately when Developer Mode or 1A SeCreateSymbolicLinkPrivilege is enabled." if not sym_created else "Full relative symlink create/readlink/follow/unlink verified on ReFS!",
                 }
-                print(f"[PASS] Live Ubuntu --share-rw on ReFS R:: atomicRename=True unlinkat=True symlinkCreated={sym_created} escapesDenied=True")
+                print(f"[PASS] Live Ubuntu --share-rw on ReFS {refs_root.drive or refs_root}: atomicRename=True unlinkat=True symlinkCreated={sym_created} escapesDenied=True")
             finally:
                 if vm_proc is not None:
                     run_cli(cli, env_vm, "stop", "refs9p", check=False, timeout=30)
