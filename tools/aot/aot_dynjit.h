@@ -20,7 +20,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define AOT_DYNJIT_ENTRY_ID    0xFFFFFFFFu
 #define DYN_RESERVE_BYTES      (512u * 1024u * 1024u)
 #define DYN_MAX_USED_BYTES     (448u * 1024u * 1024u)
 #define DYN_SLAB_BYTES         (256u * 1024u)
@@ -70,6 +69,10 @@ enum {
     DYN_H_DISPATCH_RES    = 20,
     DYN_H_READ32_SLOW     = 21,
     DYN_H_WRITE32_SLOW    = 22,
+    DYN_H_LINK_RESOLVE_RO = 23,
+    DYN_H_STK_READ4_SLOW  = 24,
+    DYN_H_STK_WRITE4_SLOW = 25,
+    DYN_H_IND_RESOLVE     = 26,
 };
 
 /* Aux opcodes for dyn_aux_helper(st, ctx, packed_op, arg) */
@@ -95,15 +98,18 @@ enum {
 typedef struct DynLinkSlot {
     uint64_t exec_gen;
     void    *target;
+    uint64_t tgt_page_va;
+    uint32_t tgt_frame;
+    uint32_t tgt_fg;
 } DynLinkSlot;
-_Static_assert(sizeof(DynLinkSlot) == 16, "DynLinkSlot must be 16 bytes");
+_Static_assert(sizeof(DynLinkSlot) == 32, "DynLinkSlot must be 32 bytes");
 
 typedef struct DynBlockEnt {
-    uint64_t pc;
+    uint32_t pa;        /* frame | (pc & 4095u) — ASLR-immune physical address */
+    uint32_t frame_gen; /* (g_frame_gen[pg] << 2) | ((v3_active & 1u) << 1) | (ro & 1u) */
     void    *code;
-    uint32_t frame;
-    uint32_t frame_gen;
 } DynBlockEnt;
+_Static_assert(sizeof(DynBlockEnt) == 16, "DynBlockEnt must be 16 bytes");
 
 typedef struct __attribute__((aligned(128))) DynVcpuState {
     uint8_t     *base;
@@ -121,13 +127,25 @@ typedef struct __attribute__((aligned(128))) DynVcpuState {
     uint8_t      rr_way;
     DynEnterFn   enter_fn;
     void        *exit_stub;
+    void        *budget_exit_stub;
     void        *dispatch_stub;
     void        *link_stub;
+    void        *link_ro_stub;
+    void        *ind_stub;
+    void        *cold_rd_tramp[6];   /* 0=r1, 1=r2, 2=r4, 3=r8, 4=stk_r8, 5=stk_r4 */
+    void        *cold_wr_tramp[6];   /* 0=w1, 1=w2, 2=w4, 3=w8, 4=stk_w8, 5=stk_w4 */
+    void        *cold_rd16_tramp;
+    void        *cold_wr16_tramp;
+    void        *cold_rd32_tramp;
+    void        *cold_wr32_tramp;
+    void        *cold_probe_tramp;
+    void        *cold_cross_tramp;
     uint64_t     stat_blocks;
     uint64_t     stat_compiles;
     uint64_t     stat_flushes;
     uint64_t     stat_steps;
-    DynBlockEnt *tab;            /* dynamically allocated PAGE_READWRITE 1M-entry 8-way block table (24 MiB) */
+    DynBlockEnt *tab;            /* dynamically allocated PAGE_READWRITE 1M-entry 8-way block table (16 MiB) */
+    uint64_t    *frame_va;       /* per-vCPU dual-VA alias detector for sound 1-branch PIC DynLinkSlots (3 MiB) */
     void        *scratch;        /* per-vCPU 64 KiB compile scratch (keeps stack frame < 1 KiB with -mno-stack-arg-probe!) */
 } DynVcpuState;
 
@@ -138,6 +156,7 @@ static DynVProtectFn g_dyn_vprotect = NULL;
 static DynVFreeFn    g_dyn_vfree    = NULL;
 static uint32_t      g_dyn_enabled  = 0u;
 static uint32_t      g_dyn_max_used = DYN_MAX_USED_BYTES;
+static uint8_t       g_host_has_shani = 0u;
 static DynVcpuState  g_dyn_vcpus[AOT_MAX_VCPUS];
 
 /* ---------- Tiny x86-64 Host Machine-Code Emitter ---------- */
@@ -404,6 +423,17 @@ static uint32_t em_jmp_rel8(EmitBuf *e) {
 static uint32_t em_jcc_rel8(EmitBuf *e, int cc) {
     eb_u8(e, (uint8_t)(0x70 + (cc & 15))); uint32_t at = e->pos; eb_u8(e, 0); return at;
 }
+/* call/jmp rel32 directly to permanent Slab-0 stubs (5 bytes, direct branch, always within +-512 MiB!) */
+static void em_call_slab0(EmitBuf *e, const void *target) {
+    eb_u8(e, 0xE8);
+    int64_t diff = (intptr_t)target - (intptr_t)(e->buf + e->pos + 4u);
+    eb_u32(e, (uint32_t)(int32_t)diff);
+}
+static void em_jmp_slab0(EmitBuf *e, const void *target) {
+    eb_u8(e, 0xE9);
+    int64_t diff = (intptr_t)target - (intptr_t)(e->buf + e->pos + 4u);
+    eb_u32(e, (uint32_t)(int32_t)diff);
+}
 /* movdqu xmm, [base + disp] / [base + disp], xmm */
 static void em_movdqu_ld(EmitBuf *e, int xmm, int base, int32_t disp) {
     eb_u8(e, 0xF3); em_rex(e, 0, xmm, 0, base); eb_u8(e, 0x0F); eb_u8(e, 0x6F); em_mem_disp(e, xmm, base, disp);
@@ -411,11 +441,18 @@ static void em_movdqu_ld(EmitBuf *e, int xmm, int base, int32_t disp) {
 static void em_movdqu_st(EmitBuf *e, int base, int32_t disp, int xmm) {
     eb_u8(e, 0xF3); em_rex(e, 0, xmm, 0, base); eb_u8(e, 0x0F); eb_u8(e, 0x7F); em_mem_disp(e, xmm, base, disp);
 }
-/* DynJIT v3: 5 permanently pinned hottest SysV x86-64 guest GPRs in Win64 callee-saved host GPRs!
- * RAX(0)=R14, RSP(4)=R13, RBP(5)=R12, RSI(6)=RSI, RDI(7)=RDI; RBP=st, RBX=&ctx->read_tlb[0], R15d=rflags. */
+/* DynJIT v4.0: ALL 8 legacy x86-64 guest GPRs permanently pinned in host hardware registers!
+ * Callee-saved (survive C calls): RAX(0)=R14, RBX(3)=R15, RSP(4)=R13, RBP(5)=R12, RSI(6)=RSI, RDI(7)=RDI.
+ * Caller-saved (preserved in Slab-0 cold trampolines & em_flush_pinned): RCX(1)=R11, RDX(2)=R10.
+ * Fixed runtime regs: RBP=st, RBX=&ctx->read_tlb[0], RSP=host stack; scratch={RAX,RCX,RDX,R8,R9}.
+ * Guest rflags lives directly in [rbp + offsetof(AotState, rflags)] (dead at ~85% of ALU ops!). */
+#define AOT_OFF_ST_RFLAGS ((int32_t)offsetof(AotState, rflags))
 static __forceinline int dyn_pin_hr(int greg) {
     switch (greg) {
         case 0: return HR_R14; /* guest RAX */
+        case 1: return HR_R11; /* guest RCX (volatile -> saved in Slab-0 trampolines) */
+        case 2: return HR_R10; /* guest RDX (volatile -> saved in Slab-0 trampolines) */
+        case 3: return HR_R15; /* guest RBX */
         case 4: return HR_R13; /* guest RSP */
         case 5: return HR_R12; /* guest RBP */
         case 6: return HR_RSI; /* guest RSI */
@@ -425,6 +462,9 @@ static __forceinline int dyn_pin_hr(int greg) {
 }
 static void em_flush_pinned(EmitBuf *e) {
     em_st64(e, HR_RBP, 0 * 8, HR_R14);
+    em_st64(e, HR_RBP, 1 * 8, HR_R11);
+    em_st64(e, HR_RBP, 2 * 8, HR_R10);
+    em_st64(e, HR_RBP, 3 * 8, HR_R15);
     em_st64(e, HR_RBP, 4 * 8, HR_R13);
     em_st64(e, HR_RBP, 5 * 8, HR_R12);
     em_st64(e, HR_RBP, 6 * 8, HR_RSI);
@@ -432,10 +472,21 @@ static void em_flush_pinned(EmitBuf *e) {
 }
 static void em_reload_pinned(EmitBuf *e) {
     em_ld64(e, HR_R14, HR_RBP, 0 * 8);
+    em_ld64(e, HR_R11, HR_RBP, 1 * 8);
+    em_ld64(e, HR_R10, HR_RBP, 2 * 8);
+    em_ld64(e, HR_R15, HR_RBP, 3 * 8);
     em_ld64(e, HR_R13, HR_RBP, 4 * 8);
     em_ld64(e, HR_R12, HR_RBP, 5 * 8);
     em_ld64(e, HR_RSI, HR_RBP, 6 * 8);
     em_ld64(e, HR_RDI, HR_RBP, 7 * 8);
+}
+static void em_save_vol_pinned(EmitBuf *e) {
+    em_st64(e, HR_RBP, 1 * 8, HR_R11);
+    em_st64(e, HR_RBP, 2 * 8, HR_R10);
+}
+static void em_load_vol_pinned(EmitBuf *e) {
+    em_ld64(e, HR_R11, HR_RBP, 1 * 8);
+    em_ld64(e, HR_R10, HR_RBP, 2 * 8);
 }
 /* sub qword ptr [rbx + AOT_OFF_REM], steps (sets SF/ZF/OF for immediate jle!) */
 static void em_sub_rem(EmitBuf *e, int32_t steps) {
@@ -446,20 +497,18 @@ static void em_sub_rem(EmitBuf *e, int32_t steps) {
         eb_u8(e, 0x48); eb_u8(e, 0x81); em_mem_disp(e, 5, HR_RBX, AOT_OFF_REM); eb_u32(e, (uint32_t)steps);
     }
 }
-/* Call helper index in ctx->dyn_helpers[hi] (via RBX - 576 + hi*8) */
+/* Call helper index in ctx->dyn_helpers[hi] */
 static void em_call_helper(EmitBuf *e, int hi) {
     em_call_mem(e, HR_RBX, AOT_OFF_HELPERS_BASE + hi * 8);
 }
-/* Guest GPR load/store (transparently uses pinned host regs or [rbp + greg*8]) */
+/* Guest GPR load/store (transparently uses all 8 pinned host regs or [rbp + greg*8]) */
 static void em_get_gr(EmitBuf *e, int hreg, int greg, int w, int is_hi8) {
     if (is_hi8) {
-        if (greg == 4) { /* AH = bits[15:8] of pinned guest RAX (HR_R14) */
-            em_mov32_rr(e, hreg, HR_R14);
-            em_shift_ri(e, 0, 5, hreg, 8);
-            em_alu_ri(e, 0, 4, hreg, 0xFF);
-            return;
-        }
-        em_ld8z(e, hreg, HR_RBP, (int32_t)((greg - 4) * 8 + 1));
+        /* AH(4)=gRAX(0=R14), CH(5)=gRCX(1=R11), DH(6)=gRDX(2=R10), BH(7)=gRBX(3=R15) — all 4 pinned! */
+        int hp = dyn_pin_hr(greg - 4);
+        em_mov32_rr(e, hreg, hp);
+        em_shift_ri(e, 0, 5, hreg, 8);
+        em_alu_ri(e, 0, 4, hreg, 0xFF);
         return;
     }
     int p = dyn_pin_hr(greg);
@@ -483,15 +532,14 @@ static void em_get_gr(EmitBuf *e, int hreg, int greg, int w, int is_hi8) {
 }
 static void em_put_gr(EmitBuf *e, int greg, int hreg, int w, int is_hi8) {
     if (is_hi8) {
-        if (greg == 4) { /* AH -> bits[15:8] of pinned guest RAX (HR_R14), clobbers HR_R11 */
-            em_mov32_rr(e, HR_R11, hreg);
-            em_alu_ri(e, 0, 4, HR_R11, 0xFF);
-            em_shift_ri(e, 0, 4, HR_R11, 8);
-            em_alu_ri(e, 1, 4, HR_R14, ~(int32_t)0xFF00);
-            em_alu_rr(e, 8, 1, HR_R14, HR_R11);
-            return;
-        }
-        em_st8(e, HR_RBP, (int32_t)((greg - 4) * 8 + 1), hreg);
+        /* AH(4)=R14, CH(5)=R11, DH(6)=R10, BH(7)=R15; clobbers tmp in {RCX, RAX} != hreg */
+        int hp = dyn_pin_hr(greg - 4);
+        int tmp = (hreg == HR_RCX) ? HR_RAX : HR_RCX;
+        em_mov32_rr(e, tmp, hreg);
+        em_alu_ri(e, 0, 4, tmp, 0xFF);
+        em_shift_ri(e, 0, 4, tmp, 8);
+        em_alu_ri(e, 1, 4, hp, ~(int32_t)0xFF00);
+        em_alu_rr(e, 8, 1, hp, tmp);
         return;
     }
     int p = dyn_pin_hr(greg);
@@ -518,9 +566,36 @@ static void em_put_gr(EmitBuf *e, int greg, int hreg, int w, int is_hi8) {
     else em_st8(e, HR_RBP, off, hreg);
 }
 
-/* Capture host hardware flags into r15d (clobbers rax, rcx) */
+/* Update [rbp + AOT_OFF_ST_RFLAGS] = (old & ~clear_mask) | val_reg; clobbers tmp (in {RAX, RCX} != val_reg). */
+static void em_update_rflags(EmitBuf *e, uint32_t clear_mask, int val_reg) {
+    int tmp = (val_reg == HR_RAX) ? HR_RCX : HR_RAX;
+    em_ld32(e, tmp, HR_RBP, AOT_OFF_ST_RFLAGS);
+    em_alu_ri(e, 0, 4, tmp, ~(int32_t)clear_mask);
+    em_alu_rr(e, 4, 1, tmp, val_reg);
+    em_st32(e, HR_RBP, AOT_OFF_ST_RFLAGS, tmp);
+}
+static void em_update_rflags_imm(EmitBuf *e, uint32_t clear_mask, uint32_t set_mask) {
+    if (clear_mask == 0u && set_mask != 0u) {
+        /* or dword ptr [rbp + AOT_OFF_ST_RFLAGS], imm32 (1 insn, 0 clobbered regs!) */
+        eb_u8(e, 0x81); em_mem_disp(e, 1, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(e, set_mask);
+        return;
+    }
+    if (set_mask == 0u && clear_mask != 0u) {
+        /* and dword ptr [rbp + AOT_OFF_ST_RFLAGS], ~imm32 (1 insn, 0 clobbered regs!) */
+        eb_u8(e, 0x81); em_mem_disp(e, 4, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(e, ~clear_mask);
+        return;
+    }
+    em_ld32(e, HR_RAX, HR_RBP, AOT_OFF_ST_RFLAGS);
+    if (clear_mask) em_alu_ri(e, 0, 4, HR_RAX, ~(int32_t)clear_mask);
+    if (set_mask)   em_alu_ri(e, 0, 1, HR_RAX, (int32_t)set_mask);
+    em_st32(e, HR_RBP, AOT_OFF_ST_RFLAGS, HR_RAX);
+}
+/* Load guest CF into host CF with ZERO clobbered registers: bt dword ptr [rbp + AOT_OFF_ST_RFLAGS], 0 */
+static void em_bt_cf_rflags(EmitBuf *e) {
+    eb_u8(e, 0x0F); eb_u8(e, 0xBA); em_mem_disp(e, 4, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u8(e, 0);
+}
+/* Capture host hardware flags into [rbp + AOT_OFF_ST_RFLAGS] (clobbers rax, rcx) */
 static void em_save_flags_arith(EmitBuf *e) {
-    /* lahf; seto al; movzx ecx, ah; and ecx, 0xd5; and eax, 1; shl eax, 11; or ecx, eax; and r15d, ~0x8d5; or r15d, ecx */
     eb_u8(e, 0x9F);                                     /* lahf */
     eb_u8(e, 0x0F); eb_u8(e, 0x90); eb_u8(e, 0xC0);     /* seto al */
     eb_u8(e, 0x0F); eb_u8(e, 0xB6); eb_u8(e, 0xCC);     /* movzx ecx, ah */
@@ -528,16 +603,13 @@ static void em_save_flags_arith(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);                      /* and eax, 1 */
     em_shift_ri(e, 0, 4, HR_RAX, 11);                   /* shl eax, 11 */
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);                 /* or ecx, eax */
-    em_alu_ri(e, 0, 4, HR_R15, ~(int32_t)0x8D5);        /* and r15d, ~0x8d5 */
-    em_alu_rr(e, 4, 1, HR_R15, HR_RCX);                 /* or r15d, ecx */
+    em_update_rflags(e, 0x8D5u, HR_RCX);
 }
 static void em_save_flags_logic(EmitBuf *e) {
-    /* lahf; movzx ecx, ah; and ecx, 0xc4; and r15d, ~0x8d5; or r15d, ecx */
     eb_u8(e, 0x9F);                                     /* lahf */
     eb_u8(e, 0x0F); eb_u8(e, 0xB6); eb_u8(e, 0xCC);     /* movzx ecx, ah */
     em_alu_ri(e, 0, 4, HR_RCX, 0xC4);                   /* and ecx, 0xc4 */
-    em_alu_ri(e, 0, 4, HR_R15, ~(int32_t)0x8D5);        /* and r15d, ~0x8d5 */
-    em_alu_rr(e, 4, 1, HR_R15, HR_RCX);                 /* or r15d, ecx */
+    em_update_rflags(e, 0x8D5u, HR_RCX);
 }
 static void em_save_flags_incdec(EmitBuf *e) {
     /* preserves CF! mask = 0x8d4 */
@@ -548,8 +620,7 @@ static void em_save_flags_incdec(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);                      /* and eax, 1 */
     em_shift_ri(e, 0, 4, HR_RAX, 11);                   /* shl eax, 11 */
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);                 /* or ecx, eax */
-    em_alu_ri(e, 0, 4, HR_R15, ~(int32_t)0x8D4);        /* and r15d, ~0x8d4 */
-    em_alu_rr(e, 4, 1, HR_R15, HR_RCX);                 /* or r15d, ecx */
+    em_update_rflags(e, 0x8D4u, HR_RCX);
 }
 static void em_save_flags_shift1(EmitBuf *e) {
     /* shift by 1: updates CF|PF|ZF|SF|OF (0x8c5), preserves AF */
@@ -560,45 +631,47 @@ static void em_save_flags_shift1(EmitBuf *e) {
     em_alu_ri(e, 0, 4, HR_RAX, 1);
     em_shift_ri(e, 0, 4, HR_RAX, 11);
     em_alu_rr(e, 4, 1, HR_RCX, HR_RAX);
-    em_alu_ri(e, 0, 4, HR_R15, ~(int32_t)0x8C5);
-    em_alu_rr(e, 4, 1, HR_R15, HR_RCX);
+    em_update_rflags(e, 0x8C5u, HR_RCX);
 }
 static void em_save_flags_shiftN(EmitBuf *e) {
     /* shift by >1: updates CF|PF|ZF|SF (0x0c5), preserves OF & AF */
     eb_u8(e, 0x9F);
     eb_u8(e, 0x0F); eb_u8(e, 0xB6); eb_u8(e, 0xCC);
     em_alu_ri(e, 0, 4, HR_RCX, 0xC5);
-    em_alu_ri(e, 0, 4, HR_R15, ~(int32_t)0x0C5);
-    em_alu_rr(e, 4, 1, HR_R15, HR_RCX);
+    em_update_rflags(e, 0x0C5u, HR_RCX);
 }
 
-/* Test guest condition cc (0..15) in r15d; sets host ZF so that returning host_cc
- * (either 5=JNZ or 4=JZ) is TRUE iff guest condition cc is TRUE! Clobbers rax, rcx. */
-static int em_test_cond_r15(EmitBuf *e, int cc) {
+/* Test guest condition cc (0..15) in [rbp + AOT_OFF_ST_RFLAGS]; sets host ZF so that returning host_cc
+ * (either 5=JNZ or 4=JZ) is TRUE iff guest condition cc is TRUE! Clobbers rax, rcx (for signed cc >= 12 only). */
+static int em_test_cond_rflags(EmitBuf *e, int cc) {
     int inv = cc & 1;
+    uint32_t mask = 0u;
     switch (cc >> 1) {
-        case 0: em_test32_ri(e, HR_R15, 0x800u); break;          /* OF */
-        case 1: em_test32_ri(e, HR_R15, 0x001u); break;          /* CF */
-        case 2: em_test32_ri(e, HR_R15, 0x040u); break;          /* ZF */
-        case 3: em_test32_ri(e, HR_R15, 0x041u); break;          /* CF|ZF */
-        case 4: em_test32_ri(e, HR_R15, 0x080u); break;          /* SF */
-        case 5: em_test32_ri(e, HR_R15, 0x004u); break;          /* PF */
-        case 6: /* SF != OF: ((r15 >> 4) ^ r15) & 0x80 */
-            em_mov32_rr(e, HR_RAX, HR_R15);
-            em_shift_ri(e, 0, 5, HR_RAX, 4);
-            em_alu_rr(e, 4, 6, HR_RAX, HR_R15);
+        case 0: mask = 0x800u; break; /* OF */
+        case 1: mask = 0x001u; break; /* CF */
+        case 2: mask = 0x040u; break; /* ZF */
+        case 3: mask = 0x041u; break; /* CF|ZF */
+        case 4: mask = 0x080u; break; /* SF */
+        case 5: mask = 0x004u; break; /* PF */
+        case 6: /* SF != OF: ((fl >> 4) ^ fl) & 0x80 */
+            em_ld32(e, HR_RAX, HR_RBP, AOT_OFF_ST_RFLAGS);
+            em_mov32_rr(e, HR_RCX, HR_RAX);
+            em_shift_ri(e, 0, 5, HR_RCX, 4);
+            em_alu_rr(e, 4, 6, HR_RAX, HR_RCX);
             em_test32_ri(e, HR_RAX, 0x080u);
-            break;
-        default: /* (SF != OF) | ZF: (((r15 >> 4) ^ r15) & 0x80) | (r15 & 0x40) */
-            em_mov32_rr(e, HR_RAX, HR_R15);
+            return inv ? 4 : 5;
+        default: /* (SF != OF) | ZF: (((fl >> 4) ^ fl) & 0x80) | (fl & 0x40) */
+            em_ld32(e, HR_RAX, HR_RBP, AOT_OFF_ST_RFLAGS);
+            em_mov32_rr(e, HR_RCX, HR_RAX);
             em_shift_ri(e, 0, 5, HR_RAX, 4);
-            em_alu_rr(e, 4, 6, HR_RAX, HR_R15);
+            em_alu_rr(e, 4, 6, HR_RAX, HR_RCX);
             em_alu_ri(e, 0, 4, HR_RAX, 0x080);
-            em_mov32_rr(e, HR_RCX, HR_R15);
             em_alu_ri(e, 0, 4, HR_RCX, 0x040);
             em_alu_rr(e, 4, 1, HR_RAX, HR_RCX); /* sets ZF=0 iff true */
-            break;
+            return inv ? 4 : 5;
     }
+    /* Single-instruction test dword ptr [rbp + AOT_OFF_ST_RFLAGS], mask (zero regs clobbered!) */
+    eb_u8(e, 0xF7); em_mem_disp(e, 0, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(e, mask);
     return inv ? 4 : 5; /* 4=JZ (E), 5=JNZ (NE) */
 }
 
@@ -1724,7 +1797,10 @@ static __attribute__((noinline)) int dyn_vex_helper_impl(AotState *st, AotCtx *c
 
 static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc, uint32_t frame, int allow_flush);
 static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_addr, uint32_t entry_id);
-static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint64_t pc, uint32_t frame, uint32_t fg);
+static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_t fg);
+static __forceinline uint32_t dyn_make_fg(uint32_t pg, uint32_t v3, uint8_t ro) {
+    return (__atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE) << 2) | ((v3 & 1u) << 1) | ((uint32_t)ro & 1u);
+}
 
 static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_va, uint64_t exp_fg_frame) {
     uint32_t exp_frame = (uint32_t)exp_fg_frame;
@@ -1741,6 +1817,7 @@ static int dyn_verify_cross_page(AotState *st, AotCtx *ctx, uint64_t next_page_v
     if (aot_translate_exec(st, ctx, next_page_va - 4096ULL, &cf) && cf != st->ram_zero && (cf >> 12) < AOT_MAX_PAGES) {
         __atomic_fetch_add(&g_frame_gen[cf >> 12], 1u, __ATOMIC_RELEASE);
         aot_bump_exec_gen(ctx);
+        aot_bump_ro_gen(ctx);
     }
     return 0;
 }
@@ -1753,10 +1830,11 @@ static __forceinline int dyn_vprotect(void *addr, size_t sz, uint32_t prot, uint
 }
 
 /* Zero-alloc, zero-VirtualProtect lookup in dv->tab: populates pc_cache and chains directly without exiting dyn_enter! */
-static void *dyn_dispatch_resolve(AotState *st, AotCtx *ctx, uint64_t target_pc) {
+static void *dyn_dispatch_resolve_ex(AotState *st, AotCtx *ctx, uint64_t target_pc, uint8_t *out_ro, uint32_t *out_frame) {
     AOT_PROF_START(_t);
     uint32_t frame = 0u;
-    if (!aot_translate_exec(st, ctx, target_pc, &frame)) { AOT_PROF_END(_t, 10, 11); return NULL; }
+    uint8_t ro = 0u;
+    if (!aot_translate_exec_ro(st, ctx, target_pc, &frame, &ro)) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (frame == st->ram_zero || (frame >> 12) >= AOT_MAX_PAGES) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (!aot_is_code_frame(frame)) { AOT_PROF_END(_t, 10, 11); return NULL; }
     if (g_aot_page_count != 0u) {
@@ -1766,26 +1844,112 @@ static void *dyn_dispatch_resolve(AotState *st, AotCtx *ctx, uint64_t target_pc)
     uint32_t vid = st->vcpu_id < AOT_MAX_VCPUS ? st->vcpu_id : 0u;
     DynVcpuState *dv = &g_dyn_vcpus[vid];
     uint32_t pg = frame >> 12;
-    uint32_t fg = (__atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE) << 1) | (st->v3_active & 1u);
-    void *code = dyn_tab_lookup(dv, target_pc, frame, fg);
+    uint32_t fg = dyn_make_fg(pg, st->v3_active, ro);
+    uint64_t ffg = ((uint64_t)fg << 32) | (uint64_t)frame;
+    /* Fast path: pc_cache already holds this PC with exact matching (frame, fg) -> skip 16 MiB dv->tab DRAM lookup! */
+    AotPcCache *pset = &ctx->pc_cache[aot_pc_set_idx(target_pc)];
+    for (int w = 0; w < 2; w++) {
+        if (pset[w].pc == target_pc && pset[w].entry_id >= AOT_DYNJIT_RO_ENTRY_ID &&
+            pset[w].base_va != 0ULL && pset[w].frame_fg == ffg) {
+            if (ro) {
+                aot_set_ro_code_frame(frame);
+                pset[w].entry_id = AOT_DYNJIT_RO_ENTRY_ID;
+                pset[w].gen = (uint32_t)ctx->ro_gen;
+            } else {
+                pset[w].entry_id = AOT_DYNJIT_ENTRY_ID;
+                pset[w].gen = (uint32_t)ctx->exec_gen;
+            }
+            if (out_ro) *out_ro = ro;
+            if (out_frame) *out_frame = frame;
+            AOT_PROF_END(_t, 10, 11);
+            return (void *)(uintptr_t)pset[w].base_va;
+        }
+    }
+    uint32_t pa = frame | (uint32_t)(target_pc & 4095u);
+    void *code = dyn_tab_lookup(dv, pa, fg);
     if (code == NULL) { AOT_PROF_END(_t, 10, 11); return NULL; }
-    uint32_t h = (uint32_t)((target_pc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
-    ctx->pc_cache[h].pc = target_pc;
-    ctx->pc_cache[h].base_va = (uint64_t)(uintptr_t)code;
-    ctx->pc_cache[h].fn = aot_dynjit_run_trampoline;
-    ctx->pc_cache[h].gen = (uint32_t)ctx->exec_gen;
-    ctx->pc_cache[h].entry_id = AOT_DYNJIT_ENTRY_ID;
+    if (ro) aot_set_ro_code_frame(frame);
+    aot_pc_put_dyn(ctx, target_pc, code, frame, fg, ro);
+    if (out_ro) *out_ro = ro;
+    if (out_frame) *out_frame = frame;
     AOT_PROF_END(_t, 10, 11);
     return code;
 }
 
-/* Lazy RW-slot direct-chaining resolver (100% strict W^X: writes ONLY to PAGE_READWRITE DynLinkSlot;
- * never allocates/compiles while an RX page is on the stack, so top-level compile packs traces 100% densely!). */
-static void *dyn_link_resolve(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint64_t target_pc) {
-    void *code = dyn_dispatch_resolve(st, ctx, target_pc);
+static void *dyn_dispatch_resolve(AotState *st, AotCtx *ctx, uint64_t target_pc) {
+    return dyn_dispatch_resolve_ex(st, ctx, target_pc, NULL, NULL);
+}
+
+/* Lazy RW-slot direct-chaining resolver with zero-dv->tab fast re-validation! */
+static void *dyn_link_resolve_common(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint64_t target_pc, int is_ro_site) {
+    AOT_PROF_START(_t);
+    uint64_t page_va = target_pc & ~4095ULL;
+    /* Fast path: slot was previously resolved to this exact page_va -> verify PTE + frame_gen only (ZERO pc_cache / dv->tab!) */
+    if (__builtin_expect(slot->target != NULL && slot->tgt_page_va == page_va, 1)) {
+        uint32_t frame = 0u;
+        uint8_t is_ro = 0u;
+        if (aot_translate_exec_ro(st, ctx, target_pc, &frame, &is_ro) &&
+            frame == slot->tgt_frame &&
+            (!is_ro_site || is_ro) &&
+            aot_is_code_frame(frame) &&
+            dyn_make_fg(frame >> 12, st->v3_active, is_ro) == slot->tgt_fg) {
+            if (!ctx->dual_va_alias) {
+                if (is_ro_site) aot_set_ro_code_frame(frame);
+                slot->exec_gen = is_ro_site ? ctx->ro_gen : ctx->exec_gen;
+            }
+            AOT_PROF_END(_t, 10, 11);
+            return slot->target;
+        }
+        slot->target = NULL;
+        slot->exec_gen = 0ULL;
+    }
+    AOT_PROF_END(_t, 10, 11);
+    const AotPcCache *c = aot_pc_lookup(ctx, target_pc);
+    void *code = NULL;
+    uint32_t frame = 0u;
+    uint8_t is_ro = 0u;
+    if (__builtin_expect(c != NULL && c->base_va != 0ULL &&
+        (is_ro_site ? (c->entry_id == AOT_DYNJIT_RO_ENTRY_ID)
+                    : (c->entry_id == AOT_DYNJIT_ENTRY_ID || c->entry_id == AOT_DYNJIT_RO_ENTRY_ID)), 1)) {
+        code = (void *)(uintptr_t)c->base_va;
+        if (!aot_translate_exec_ro(st, ctx, target_pc, &frame, &is_ro)) return code;
+    } else {
+        code = dyn_dispatch_resolve_ex(st, ctx, target_pc, &is_ro, &frame);
+    }
     if (code == NULL) return NULL;
-    slot->target = code;
-    slot->exec_gen = ctx->exec_gen;
+    if ((!is_ro_site || is_ro) && !ctx->dual_va_alias && frame != st->ram_zero && (frame >> 12) < AOT_MAX_PAGES) {
+        if (is_ro_site) aot_set_ro_code_frame(frame);
+        slot->tgt_page_va = page_va;
+        slot->tgt_frame   = frame;
+        slot->tgt_fg      = dyn_make_fg(frame >> 12, st->v3_active, is_ro);
+        slot->target      = code;
+        slot->exec_gen    = is_ro_site ? ctx->ro_gen : ctx->exec_gen;
+    }
+    return code;
+}
+
+static void *dyn_link_resolve(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint64_t target_pc) {
+    return dyn_link_resolve_common(st, ctx, slot, target_pc, 0);
+}
+
+static void *dyn_link_resolve_ro(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint64_t target_pc) {
+    return dyn_link_resolve_common(st, ctx, slot, target_pc, 1);
+}
+
+/* Per-site 1-entry RW indirect inline cache resolver (checks 2-way pc_cache FIRST before full lookup!) */
+static void *dyn_ind_resolve(AotState *st, AotCtx *ctx, DynLinkSlot *slot, uint64_t target_pc) {
+    const AotPcCache *c = aot_pc_lookup(ctx, target_pc);
+    void *code = NULL;
+    if (__builtin_expect(c != NULL, 1)) {
+        if ((c->entry_id == AOT_DYNJIT_ENTRY_ID || c->entry_id == AOT_DYNJIT_RO_ENTRY_ID) && c->base_va != 0ULL)
+            code = (void *)(uintptr_t)c->base_va;
+    } else {
+        code = dyn_dispatch_resolve(st, ctx, target_pc);
+    }
+    if (code == NULL) return NULL;
+    slot->tgt_page_va = target_pc;
+    slot->target      = code;
+    slot->exec_gen    = ctx->exec_gen;
     return code;
 }
 
@@ -1813,11 +1977,19 @@ static void dyn_init_helpers(AotCtx *ctx, DynVcpuState *dv) {
     ctx->dyn_helpers[DYN_H_DISPATCH_RES]    = (const void *)(uintptr_t)&dyn_dispatch_resolve;
     ctx->dyn_helpers[DYN_H_READ32_SLOW]     = (const void *)(uintptr_t)&aot_read32_slow;
     ctx->dyn_helpers[DYN_H_WRITE32_SLOW]    = (const void *)(uintptr_t)&aot_write32_slow;
+    ctx->dyn_helpers[DYN_H_LINK_RESOLVE_RO] = (const void *)(uintptr_t)&dyn_link_resolve_ro;
+    ctx->dyn_helpers[DYN_H_STK_READ4_SLOW]  = (const void *)(uintptr_t)&aot_stk_read4_slow;
+    ctx->dyn_helpers[DYN_H_STK_WRITE4_SLOW] = (const void *)(uintptr_t)&aot_stk_write4_slow;
+    ctx->dyn_helpers[DYN_H_IND_RESOLVE]     = (const void *)(uintptr_t)&dyn_ind_resolve;
     ctx->exit_stub_ptr                      = dv->exit_stub;
     ctx->dispatch_stub_ptr                  = dv->dispatch_stub;
     ctx->link_resolve_ptr                   = (void *)(uintptr_t)&dyn_link_resolve;
     ctx->dispatch_resolve_ptr               = (void *)(uintptr_t)&dyn_dispatch_resolve;
     ctx->link_stub_ptr                      = dv->link_stub;
+    ctx->ind_stub_ptr                       = dv->ind_stub;
+    ctx->ind_resolve_ptr                    = (void *)(uintptr_t)&dyn_ind_resolve;
+    ctx->frame_exec_va                      = dv->frame_va;
+    ctx->frame_gen_ptr                      = g_frame_gen;
 }
 
 /* Seal ONLY the 4 KiB pages covering [range_start, range_end) (plus any reopened RX pages) to PAGE_EXECUTE_READ. */
@@ -1864,7 +2036,9 @@ static int dyn_ensure_slab_rw(AotCtx *ctx, DynVcpuState *dv, uint32_t need, int 
             /* Code cache full: recycle from slab 1 (keep slab 0 shared stubs intact!) */
             if (dv->tab) __builtin_memset(dv->tab, 0, DYN_TAB_SETS * DYN_TAB_WAYS * sizeof(DynBlockEnt));
             dv->link_pos = 0u;
+            aot_zero_fast(ctx->pc_cache, sizeof(ctx->pc_cache));
             aot_bump_exec_gen(ctx);
+            aot_bump_ro_gen(ctx);
             dv->stat_flushes++;
             next_slab = DYN_SLAB_BYTES;
             dv->active_rx = 1;
@@ -1917,6 +2091,15 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
         return 1;
     }
     if (dv->failed || !g_dyn_enabled || !g_dyn_valloc || !g_dyn_vprotect) return 0;
+    {
+        uint32_t ca = 0u, cb = 0u, cc = 0u, cd = 0u;
+        __asm__ volatile("cpuid" : "+a"(ca), "=b"(cb), "=c"(cc), "=d"(cd));
+        if (ca >= 7u) {
+            ca = 7u; cc = 0u;
+            __asm__ volatile("cpuid" : "+a"(ca), "=b"(cb), "+c"(cc), "=d"(cd));
+            g_host_has_shani = (uint8_t)((cb >> 29) & 1u);
+        }
+    }
     uint8_t *base = (uint8_t *)g_dyn_valloc(NULL, DYN_RESERVE_BYTES, DYN_MEM_RESERVE, DYN_PAGE_NOACCESS);
     if (!base) { dv->failed = 1; return 0; }
     /* Commit slab 0 (permanent shared enter/exit/dispatch stubs) and slab 1 (first code slab) */
@@ -1925,16 +2108,18 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
         dv->failed = 1;
         return 0;
     }
-    /* Allocate strictly non-executable PAGE_READWRITE data-only direct-chaining link slots, block table & compile scratch */
-    dv->links   = (DynLinkSlot *)g_dyn_valloc(NULL, DYN_MAX_LINKS * sizeof(DynLinkSlot), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
-    dv->tab     = (DynBlockEnt *)g_dyn_valloc(NULL, DYN_TAB_SETS * DYN_TAB_WAYS * sizeof(DynBlockEnt), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
-    dv->scratch = g_dyn_valloc(NULL, 65536u, DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
-    if (!dv->tab || !dv->scratch) {
+    /* Allocate strictly non-executable PAGE_READWRITE data-only direct-chaining link slots, block table, alias table & compile scratch */
+    dv->links    = (DynLinkSlot *)g_dyn_valloc(NULL, DYN_MAX_LINKS * sizeof(DynLinkSlot), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    dv->tab      = (DynBlockEnt *)g_dyn_valloc(NULL, DYN_TAB_SETS * DYN_TAB_WAYS * sizeof(DynBlockEnt), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    dv->frame_va = (uint64_t *)g_dyn_valloc(NULL, (size_t)AOT_MAX_PAGES * sizeof(uint64_t), DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    dv->scratch  = g_dyn_valloc(NULL, 65536u, DYN_MEM_COMMIT | DYN_MEM_RESERVE, DYN_PAGE_READWRITE);
+    if (!dv->tab || !dv->frame_va || !dv->scratch) {
         if (dv->scratch && g_dyn_vfree) g_dyn_vfree(dv->scratch, 0, DYN_MEM_RELEASE);
+        if (dv->frame_va && g_dyn_vfree) g_dyn_vfree(dv->frame_va, 0, DYN_MEM_RELEASE);
         if (dv->tab && g_dyn_vfree) g_dyn_vfree(dv->tab, 0, DYN_MEM_RELEASE);
         if (dv->links && g_dyn_vfree) g_dyn_vfree(dv->links, 0, DYN_MEM_RELEASE);
         if (g_dyn_vfree) g_dyn_vfree(base, 0, DYN_MEM_RELEASE);
-        dv->scratch = NULL; dv->tab = NULL; dv->links = NULL; dv->failed = 1; return 0;
+        dv->scratch = NULL; dv->frame_va = NULL; dv->tab = NULL; dv->links = NULL; dv->failed = 1; return 0;
     }
     dv->link_pos = 0u;
     dv->base = base;
@@ -1948,7 +2133,7 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
     em_endbr64(&eb);
     em_push(&eb, HR_RBX); em_push(&eb, HR_RBP); em_push(&eb, HR_RDI); em_push(&eb, HR_RSI);
     em_push(&eb, HR_R12); em_push(&eb, HR_R13); em_push(&eb, HR_R14); em_push(&eb, HR_R15);
-    em_alu_ri(&eb, 1, 5, HR_RSP, 0x48); /* sub rsp, 0x48 -> 16B aligned + shadow + scratch + [rsp+0x40] */
+    em_alu_ri(&eb, 1, 5, HR_RSP, 0x58); /* sub rsp, 0x58 -> 16B aligned + shadow + scratch + [rsp+0x40..0x50] */
     em_mov64_rr(&eb, HR_RBP, HR_RCX);   /* rbp = st */
     em_lea64(&eb, HR_RBX, HR_RDX, AOT_CTX_RBX_BIAS); /* rbx = &ctx->read_tlb[0] */
     em_ld64(&eb, HR_RAX, HR_RBP, (int32_t)offsetof(AotState, budget));
@@ -1956,20 +2141,18 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
     em_alu_rr(&eb, 8, 5, HR_RAX, HR_RCX); /* rax = budget - poll_at */
     em_st64(&eb, HR_RSP, 0x40, HR_RAX);   /* save init_rem */
     em_st64(&eb, HR_RBX, AOT_OFF_REM, HR_RAX); /* ctx->rem */
-    em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
-    em_reload_pinned(&eb);              /* load gRAX->r14, gRSP->r13, gRBP->r12, gRSI->rsi, gRDI->rdi */
+    em_reload_pinned(&eb);              /* load ALL 8 legacy guest GPRs (RAX..RDI) */
     /* jmp r8 */
     eb_u8(&eb, 0x41); eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);
 
     /* Align to 16B */
     while (eb.pos & 15u) eb_u8(&eb, 0x90);
 
-    /* 2. dyn_exit_stub: eax=exit_rc, r10=exit_rip, r15d=rflags */
+    /* 2. dyn_exit_stub: eax=exit_rc, r8=exit_rip (st->rflags already live in [rbp+152]!) */
     dv->exit_stub = (void *)(eb.buf + eb.pos);
     em_endbr64(&eb);
-    em_flush_pinned(&eb);               /* store 5 pinned guest GPRs back to st->r[] */
-    em_st64(&eb, HR_RBP, (int32_t)offsetof(AotState, rip), HR_R10);
-    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
+    em_flush_pinned(&eb);               /* store ALL 8 pinned guest GPRs back to st->r[] */
+    em_st64(&eb, HR_RBP, (int32_t)offsetof(AotState, rip), HR_R8);
     em_ld64(&eb, HR_RCX, HR_RSP, 0x40); /* init_rem */
     em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_REM); /* ctx->rem */
     em_alu_rr(&eb, 8, 5, HR_RCX, HR_RDX); /* done = init_rem - rem */
@@ -1980,82 +2163,381 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
     em_ld64(&eb, HR_RDX, HR_RBP, (int32_t)offsetof(AotState, budget));
     em_alu_rr(&eb, 8, 5, HR_RDX, HR_RCX);
     em_st64(&eb, HR_RBP, (int32_t)offsetof(AotState, budget), HR_RDX);
-    em_alu_ri(&eb, 1, 0, HR_RSP, 0x48);
+    em_alu_ri(&eb, 1, 0, HR_RSP, 0x58);
     em_pop(&eb, HR_R15); em_pop(&eb, HR_R14); em_pop(&eb, HR_R13); em_pop(&eb, HR_R12);
     em_pop(&eb, HR_RSI); em_pop(&eb, HR_RDI); em_pop(&eb, HR_RBP); em_pop(&eb, HR_RBX);
     eb_u8(&eb, 0xC3); /* ret */
 
+    /* 2b. budget_exit_stub: r8=exit_rip -> eax=AOT_EXIT_BUDGET, jmp exit_stub (saves 5B/edge!) */
+    while (eb.pos & 15u) eb_u8(&eb, 0x90);
+    dv->budget_exit_stub = (void *)(eb.buf + eb.pos);
+    em_mov_ri32(&eb, HR_RAX, AOT_EXIT_BUDGET);
+    em_jmp_slab0(&eb, dv->exit_stub);
+
     while (eb.pos & 15u) eb_u8(&eb, 0x90);
 
-    /* 3. dyn_dispatch_stub: r10=target_pc, ctx->rem already updated */
+    /* 3. dyn_dispatch_stub: r8=target_pc, ctx->rem already updated (2-way L1/L2 cache-line pc_cache!) */
     dv->dispatch_stub = (void *)(eb.buf + eb.pos);
     em_endbr64(&eb);
     /* cmp qword ptr [rbx + AOT_OFF_REM], 0; jle budget_exit */
     eb_u8(&eb, 0x48); eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RBX, AOT_OFF_REM); eb_u8(&eb, 0);
     uint32_t j_bud = em_jcc_rel32(&eb, 14); /* jle budget_exit */
-    /* eax = ((uint32_t)(r10 * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK */
-    eb_u8(&eb, 0x41); eb_u8(&eb, 0x69); eb_u8(&eb, 0xC2); eb_u32(&eb, 0x9E3779B1u);
-    em_shift_ri(&eb, 0, 5, HR_RAX, 16);
-    em_alu_ri(&eb, 0, 4, HR_RAX, (int32_t)AOT_PC_CACHE_MK);
-    em_shift_ri(&eb, 0, 4, HR_RAX, 5); /* * 32 */
+    /* Update cur_page_va = target_pc & ~4095 for ASLR-immune PIC traces! */
+    em_mov64_rr(&eb, HR_RDX, HR_R8);
+    em_alu_ri(&eb, 1, 4, HR_RDX, -4096);
+    em_st64(&eb, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
+    /* eax = (((uint32_t)(r8 * 0x9e3779b1u) >> 17) & AOT_PC_SET_MASK) << 6 (64B = 2 ways in 1 cache line) */
+    eb_u8(&eb, 0x41); eb_u8(&eb, 0x69); eb_u8(&eb, 0xC0); eb_u32(&eb, 0x9E3779B1u); /* imul eax, r8d, 0x9e3779b1 */
+    em_shift_ri(&eb, 0, 5, HR_RAX, 17);
+    em_alu_ri(&eb, 0, 4, HR_RAX, (int32_t)AOT_PC_SET_MASK);
+    em_shift_ri(&eb, 0, 4, HR_RAX, 6);
     em_lea64_sib(&eb, HR_RCX, HR_RBX, HR_RAX, 0, (int32_t)offsetof(AotCtx, pc_cache) - AOT_CTX_RBX_BIAS);
-    /* cmp [rcx + 0], r10 */
-    em_rex(&eb, 1, HR_R10, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R10, HR_RCX, 0);
-    uint32_t j_m1 = em_jcc_rel8(&eb, 5); /* jne try_resolve */
-    em_ld32(&eb, HR_RDX, HR_RBX, AOT_OFF_EXEC_GEN);
-    /* cmp [rcx + 24], edx */
-    em_rex(&eb, 0, HR_RDX, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_RDX, HR_RCX, 24);
-    uint32_t j_m2 = em_jcc_rel8(&eb, 5); /* jne try_resolve */
-    /* cmp dword ptr [rcx + 28], -1 (AOT_DYNJIT_ENTRY_ID) */
-    eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RCX, 28); eb_u8(&eb, 0xFF);
-    uint32_t j_m3 = em_jcc_rel8(&eb, 5); /* jne try_resolve */
-    /* Direct chain to next DynJIT block! jmp qword ptr [rcx + 8] */
+    /* Precomputed 64-bit generation tags in hot [rbx - disp8] prefix (zero movabs/or!) */
+    em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_RO_GEN_TAG);
+    em_ld64(&eb, HR_R9, HR_RBX, AOT_OFF_EXEC_GEN_TAG);
+    /* Way 0: [rcx + 0..31] */
+    em_rex(&eb, 1, HR_R8, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R8, HR_RCX, 0);
+    uint32_t j_w0a = em_jcc_rel8(&eb, 5);   /* jne try_w1 */
+    em_rex(&eb, 1, HR_RDX, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_RDX, HR_RCX, 24);
+    uint32_t j_w0hit = em_jcc_rel8(&eb, 4); /* je w0_hit */
+    em_rex(&eb, 1, HR_R9, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R9, HR_RCX, 24);
+    uint32_t j_w0reval = em_jcc_rel8(&eb, 5); /* jne pc_reval (c[0].pc == r8, gen stale!) */
+    eb_patch_rel8_here(&eb, j_w0hit);
     em_jmp_mem(&eb, HR_RCX, 8);
-    /* try_resolve: lookup in dv->tab & fill pc_cache without exiting dyn_enter! */
-    eb_patch_rel8_here(&eb, j_m1);
-    eb_patch_rel8_here(&eb, j_m2);
-    eb_patch_rel8_here(&eb, j_m3);
-    em_st64(&eb, HR_RSP, 0x30, HR_R10);
+    /* Way 1: [rcx + 32..63] (same 64B cache line!) */
+    eb_patch_rel8_here(&eb, j_w0a);
+    em_rex(&eb, 1, HR_R8, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R8, HR_RCX, 32);
+    uint32_t j_w1a = em_jcc_rel32(&eb, 5);  /* jne try_resolve */
+    em_rex(&eb, 1, HR_RDX, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_RDX, HR_RCX, 56);
+    uint32_t j_w1hit = em_jcc_rel8(&eb, 4); /* je w1_hit */
+    em_rex(&eb, 1, HR_R9, 0, HR_RCX); eb_u8(&eb, 0x39); em_mem_disp(&eb, HR_R9, HR_RCX, 56);
+    uint32_t j_w1reval = em_jcc_rel8(&eb, 5); /* jne w1_reval (c[1].pc == r8, gen stale!) */
+    eb_patch_rel8_here(&eb, j_w1hit);
+    em_jmp_mem(&eb, HR_RCX, 40);
+    /* w1_reval: advance rcx to &c[1] and fall through into Slab-0 pc_reval! */
+    eb_patch_rel8_here(&eb, j_w1reval);
+    em_alu_ri(&eb, 1, 0, HR_RCX, 32);
+    /* pc_reval: rcx = &pc_cache[way] (c->pc == r8, stale gen), r8 = target_pc (preserved on miss!).
+     * 12-cycle exec_tag + g_frame_gen re-validation: ZERO C call, ZERO spill, ZERO 16 MiB dv->tab miss! */
+    eb_patch_rel8_here(&eb, j_w0reval);
+    eb_u8(&eb, 0x81); em_mem_disp(&eb, 7, HR_RCX, 28); eb_u32(&eb, AOT_DYNJIT_RO_ENTRY_ID);
+    uint32_t jr1 = em_jcc_rel32(&eb, 2); /* jb try_resolve */
+    eb_u8(&eb, 0x48); eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RCX, 8); eb_u8(&eb, 0);
+    uint32_t jr2 = em_jcc_rel32(&eb, 4); /* jz try_resolve */
+    em_mov64_rr(&eb, HR_RAX, HR_R8);
+    em_shift_ri(&eb, 1, 5, HR_RAX, 12);
+    em_mov32_rr(&eb, HR_RDX, HR_RAX);
+    em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)AOT_TLB_MASK);
+    em_rex(&eb, 1, HR_RAX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RAX, HR_RBX, AOT_OFF_GEN_SHIFT);
+    em_rex(&eb, 1, HR_RAX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39);
+    em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
+    uint32_t jr3 = em_jcc_rel32(&eb, 5); /* jne try_resolve */
+    em_rex(&eb, 0, HR_RAX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
+    em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RDX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+    em_rex(&eb, 0, HR_RAX, 0, HR_RCX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RAX, HR_RCX, 16);
+    uint32_t jr4 = em_jcc_rel32(&eb, 5); /* jne try_resolve */
+    em_rex(&eb, 0, HR_R9, HR_RDX, HR_RBX); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6);
+    em_mem_sib(&eb, HR_R9, HR_RBX, HR_RDX, 0, (int32_t)offsetof(AotCtx, exec_ro) - AOT_CTX_RBX_BIAS);
+    em_shift_ri(&eb, 0, 5, HR_RAX, 12);
+    em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_FRAME_GEN_PTR);
+    em_rex(&eb, 0, HR_RAX, HR_RAX, HR_RDX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RAX, HR_RDX, HR_RAX, 2, 0);
+    em_shift_ri(&eb, 0, 4, HR_RAX, 2);
+    em_ld32(&eb, HR_RDX, HR_RBP, (int32_t)offsetof(AotState, v3_active));
+    em_alu_ri(&eb, 0, 4, HR_RDX, 1);
+    em_shift_ri(&eb, 0, 4, HR_RDX, 1);
+    em_alu_rr(&eb, 4, 1, HR_RAX, HR_RDX);
+    em_alu_rr(&eb, 4, 1, HR_RAX, HR_R9);
+    em_rex(&eb, 0, HR_RAX, 0, HR_RCX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RAX, HR_RCX, 20);
+    uint32_t jr5 = em_jcc_rel32(&eb, 5); /* jne try_resolve */
+    em_ld64(&eb, HR_RAX, HR_RBX, AOT_OFF_EXEC_GEN_TAG);
+    em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_RO_GEN_TAG);
+    em_test_rr(&eb, 4, HR_R9, HR_R9);
+    eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x45); eb_u8(&eb, 0xC2); /* cmovnz rax, rdx */
+    em_st64(&eb, HR_RCX, 24, HR_RAX);
+    em_jmp_mem(&eb, HR_RCX, 8);
+    /* try_resolve: save volatile pinned R10/R11, call dyn_dispatch_resolve(st=rcx, ctx=rdx, target_pc=r8)! */
+    eb_patch_rel_here(&eb, j_w1a);
+    eb_patch_rel_here(&eb, jr1); eb_patch_rel_here(&eb, jr2); eb_patch_rel_here(&eb, jr3);
+    eb_patch_rel_here(&eb, jr4); eb_patch_rel_here(&eb, jr5);
+    em_st64(&eb, HR_RSP, 0x30, HR_R8);
+    em_st64(&eb, HR_RSP, 0x48, HR_R10);
+    em_st64(&eb, HR_RSP, 0x50, HR_R11);
     em_mov64_rr(&eb, HR_RCX, HR_RBP);
     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-    em_mov64_rr(&eb, HR_R8, HR_R10);
-    em_call_mem(&eb, HR_RBX, AOT_OFF_DISPATCH_RES);
+    em_call_helper(&eb, DYN_H_DISPATCH_RES);
+    em_ld64(&eb, HR_R10, HR_RSP, 0x48);
+    em_ld64(&eb, HR_R11, HR_RSP, 0x50);
     em_test_rr(&eb, 8, HR_RAX, HR_RAX);
     uint32_t j_miss = em_jcc_rel8(&eb, 4); /* jz exit_cont */
     eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);    /* jmp rax */
     eb_patch_rel8_here(&eb, j_miss);
-    em_ld64(&eb, HR_R10, HR_RSP, 0x30);
+    em_ld64(&eb, HR_R8, HR_RSP, 0x30);
     em_mov_ri32(&eb, HR_RAX, AOT_CONT);
-    eb_u8(&eb, 0xE9); eb_u32(&eb, (uint32_t)((int32_t)((uintptr_t)dv->exit_stub - (uintptr_t)(eb.buf + eb.pos + 4u))));
+    em_jmp_slab0(&eb, dv->exit_stub);
     /* budget_exit: */
     eb_patch_rel_here(&eb, j_bud);
     em_mov_ri32(&eb, HR_RAX, AOT_EXIT_BUDGET);
-    eb_u8(&eb, 0xE9); eb_u32(&eb, (uint32_t)((int32_t)((uintptr_t)dv->exit_stub - (uintptr_t)(eb.buf + eb.pos + 4u))));
+    em_jmp_slab0(&eb, dv->exit_stub);
 
     while (eb.pos & 15u) eb_u8(&eb, 0x90);
 
-    /* 4. dyn_link_resolve_stub (shared Slab-0 cold stub: shrinks every kind 11 stub by 32 B!): r8=slot, r9=target_pc */
-    dv->link_stub = (void *)(eb.buf + eb.pos);
+    /* 4 & 4b. dyn_link_stub & dyn_link_ro_stub (shared Slab-0 stubs): rax=slot, r9=target_pc.
+     * Includes 12-cycle Slab-0 fast re-validation via exec_tag[] + g_frame_gen[] (ZERO C call, ZERO spill, ZERO dv->tab!) */
+    for (int ro_stub = 0; ro_stub < 2; ro_stub++) {
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        if (ro_stub == 0) dv->link_stub = (void *)(eb.buf + eb.pos);
+        else              dv->link_ro_stub = (void *)(eb.buf + eb.pos);
+        em_endbr64(&eb);
+        /* 1. slot->target != NULL */
+        eb_u8(&eb, 0x48); eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RAX, 8); eb_u8(&eb, 0);
+        uint32_t j_s1 = em_jcc_rel32(&eb, 4); /* jz slow_c */
+        /* 2. ctx->dual_va_alias == 0 */
+        eb_u8(&eb, 0x48); eb_u8(&eb, 0x83); em_mem_disp(&eb, 7, HR_RBX, AOT_OFF_DUAL_VA_ALIAS); eb_u8(&eb, 0);
+        uint32_t j_s2 = em_jcc_rel32(&eb, 5); /* jnz slow_c */
+        /* 3. (r9 & ~4095) == slot->tgt_page_va */
+        em_mov64_rr(&eb, HR_RDX, HR_R9);
+        em_alu_ri(&eb, 1, 4, HR_RDX, -4096);
+        em_rex(&eb, 1, HR_RDX, 0, HR_RAX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RDX, HR_RAX, 16);
+        uint32_t j_s3 = em_jcc_rel32(&eb, 5); /* jne slow_c */
+        /* 4. exec_tag[(r9>>12)&MASK] == ((r9>>12) | gen_shift) */
+        em_mov64_rr(&eb, HR_RCX, HR_R9);
+        em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+        em_mov32_rr(&eb, HR_RDX, HR_RCX);
+        em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)AOT_TLB_MASK);
+        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+        em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39);
+        em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
+        uint32_t j_s4 = em_jcc_rel32(&eb, 5); /* jne slow_c */
+        /* 5. exec_frame[idx] == slot->tgt_frame */
+        em_rex(&eb, 0, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B);
+        em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
+        em_rex(&eb, 0, HR_RCX, 0, HR_RAX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RCX, HR_RAX, 24);
+        uint32_t j_s5 = em_jcc_rel32(&eb, 5); /* jne slow_c */
+        /* 6. r8d = exec_ro[idx]; if (ro_stub && !r8d) goto slow_c */
+        em_rex(&eb, 0, HR_R8, HR_RDX, HR_RBX); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6);
+        em_mem_sib(&eb, HR_R8, HR_RBX, HR_RDX, 0, (int32_t)offsetof(AotCtx, exec_ro) - AOT_CTX_RBX_BIAS);
+        uint32_t j_s6 = 0u;
+        if (ro_stub) {
+            em_test_rr(&eb, 4, HR_R8, HR_R8);
+            j_s6 = em_jcc_rel32(&eb, 4); /* jz slow_c */
+        }
+        /* 7. (g_frame_gen[frame>>12] << 2) | ((st->v3_active & 1) << 1) | r8d == slot->tgt_fg */
+        em_shift_ri(&eb, 0, 5, HR_RCX, 12);
+        em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_FRAME_GEN_PTR);
+        em_rex(&eb, 0, HR_RCX, HR_RCX, HR_RDX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RCX, HR_RDX, HR_RCX, 2, 0);
+        em_shift_ri(&eb, 0, 4, HR_RCX, 2);
+        em_ld32(&eb, HR_RDX, HR_RBP, (int32_t)offsetof(AotState, v3_active));
+        em_alu_ri(&eb, 0, 4, HR_RDX, 1);
+        em_shift_ri(&eb, 0, 4, HR_RDX, 1);
+        em_alu_rr(&eb, 4, 1, HR_RCX, HR_RDX);
+        em_alu_rr(&eb, 4, 1, HR_RCX, HR_R8);
+        em_rex(&eb, 0, HR_RCX, 0, HR_RAX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RCX, HR_RAX, 28);
+        uint32_t j_s7 = em_jcc_rel32(&eb, 5); /* jne slow_c */
+        /* HIT!! Re-stamp slot->exec_gen, update cur_page_va, jump directly to slot->target! */
+        em_ld64(&eb, HR_RCX, HR_RBX, ro_stub ? AOT_OFF_RO_GEN : AOT_OFF_EXEC_GEN);
+        em_st64(&eb, HR_RAX, 0, HR_RCX);
+        em_ld64(&eb, HR_RDX, HR_RAX, 16);
+        em_st64(&eb, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
+        em_jmp_mem(&eb, HR_RAX, 8);
+        /* slow_c: */
+        eb_patch_rel_here(&eb, j_s1); eb_patch_rel_here(&eb, j_s2); eb_patch_rel_here(&eb, j_s3);
+        eb_patch_rel_here(&eb, j_s4); eb_patch_rel_here(&eb, j_s5);
+        if (ro_stub) eb_patch_rel_here(&eb, j_s6);
+        eb_patch_rel_here(&eb, j_s7);
+        em_st64(&eb, HR_RSP, 0x30, HR_R9);
+        em_st64(&eb, HR_RSP, 0x48, HR_R10);
+        em_st64(&eb, HR_RSP, 0x50, HR_R11);
+        em_mov64_rr(&eb, HR_R8, HR_RAX);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        if (ro_stub == 0) em_call_mem(&eb, HR_RBX, AOT_OFF_LINK_RESOLVE);
+        else              em_call_helper(&eb, DYN_H_LINK_RESOLVE_RO);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x48);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x50);
+        em_test_rr(&eb, 8, HR_RAX, HR_RAX);
+        uint32_t j_lfb = em_jcc_rel8(&eb, 4);
+        em_ld64(&eb, HR_RDX, HR_RSP, 0x30);
+        em_alu_ri(&eb, 1, 4, HR_RDX, -4096);
+        em_st64(&eb, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
+        eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);
+        eb_patch_rel8_here(&eb, j_lfb);
+        em_ld64(&eb, HR_R8, HR_RSP, 0x30);
+        em_mov_ri32(&eb, HR_RAX, AOT_CONT);
+        em_jmp_slab0(&eb, dv->exit_stub);
+    }
+
+    while (eb.pos & 15u) eb_u8(&eb, 0x90);
+
+    /* 5. dyn_ind_stub (reserved Slab-0 indirect inline cache miss resolver): r8=ind_slot, r9=target_pc */
+    dv->ind_stub = (void *)(eb.buf + eb.pos);
     em_endbr64(&eb);
     em_st64(&eb, HR_RSP, 0x30, HR_R9);
+    em_st64(&eb, HR_RSP, 0x48, HR_R10);
+    em_st64(&eb, HR_RSP, 0x50, HR_R11);
     em_mov64_rr(&eb, HR_RCX, HR_RBP);
     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-    em_call_mem(&eb, HR_RBX, AOT_OFF_LINK_RESOLVE);
+    em_call_helper(&eb, DYN_H_IND_RESOLVE);
+    em_ld64(&eb, HR_R10, HR_RSP, 0x48);
+    em_ld64(&eb, HR_R11, HR_RSP, 0x50);
     em_test_rr(&eb, 8, HR_RAX, HR_RAX);
-    uint32_t j_lfb = em_jcc_rel8(&eb, 4); /* jz dispatch_fallback */
-    eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);   /* jmp rax */
-    eb_patch_rel8_here(&eb, j_lfb);
-    em_ld64(&eb, HR_R10, HR_RSP, 0x30);
-    em_jmp_mem(&eb, HR_RBX, AOT_OFF_DISPATCH_STUB);
+    uint32_t j_ifb = em_jcc_rel8(&eb, 4);
+    em_ld64(&eb, HR_RDX, HR_RSP, 0x30);
+    em_alu_ri(&eb, 1, 4, HR_RDX, -4096);
+    em_st64(&eb, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
+    eb_u8(&eb, 0xFF); eb_u8(&eb, 0xE0);
+    eb_patch_rel8_here(&eb, j_ifb);
+    em_ld64(&eb, HR_R8, HR_RSP, 0x30);
+    em_mov_ri32(&eb, HR_RAX, AOT_CONT);
+    em_jmp_slab0(&eb, dv->exit_stub);
+
+    /* 6. Shared Slab-0 Direct rel32 Cold Read/Write/Probe/Cross Trampolines!
+     * Saves/restores volatile pinned R10(gRDX)/R11(gRCX) and shrinks every per-site cold stub by ~45-50%! */
+    {
+        static const int rd_his[6] = { DYN_H_READ1_SLOW, DYN_H_READ2_SLOW, DYN_H_READ4_SLOW, DYN_H_READ8_SLOW, DYN_H_STK_READ8_SLOW, DYN_H_STK_READ4_SLOW };
+        static const int wr_his[6] = { DYN_H_WRITE1_SLOW, DYN_H_WRITE2_SLOW, DYN_H_WRITE4_SLOW, DYN_H_WRITE8_SLOW, DYN_H_STK_WRITE8_SLOW, DYN_H_STK_WRITE4_SLOW };
+        for (int k = 0; k < 6; k++) {
+            while (eb.pos & 15u) eb_u8(&eb, 0x90);
+            dv->cold_rd_tramp[k] = (void *)(eb.buf + eb.pos);
+            em_alu_ri(&eb, 1, 5, HR_RSP, 0x38); /* 16B aligned after call's 8B push */
+            em_st64(&eb, HR_RSP, 0x20, HR_R10);
+            em_st64(&eb, HR_RSP, 0x28, HR_R11);
+            em_mov64_rr(&eb, HR_RCX, HR_RBP);
+            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            em_call_helper(&eb, rd_his[k]);
+            em_ld64(&eb, HR_R10, HR_RSP, 0x20);
+            em_ld64(&eb, HR_R11, HR_RSP, 0x28);
+            em_alu_ri(&eb, 1, 0, HR_RSP, 0x38);
+            em_test_rr(&eb, 4, HR_RAX, HR_RAX); /* ZF=1 iff fault */
+            em_ld64(&eb, HR_RAX, HR_RBX, AOT_OFF_SLOW_VAL); /* pure MOV -> preserves ZF! */
+            eb_u8(&eb, 0xC3);
+        }
+        for (int k = 0; k < 6; k++) {
+            while (eb.pos & 15u) eb_u8(&eb, 0x90);
+            dv->cold_wr_tramp[k] = (void *)(eb.buf + eb.pos);
+            /* k==4 (stk_w8) also preserves HR_R9 so DOP_CALL_REL/IND reuse r9 directly for RSB! */
+            int32_t fsz = (k == 4) ? 0x48 : 0x38;
+            em_alu_ri(&eb, 1, 5, HR_RSP, fsz);
+            em_st64(&eb, HR_RSP, 0x20, HR_R10);
+            em_st64(&eb, HR_RSP, 0x28, HR_R11);
+            if (k == 4) em_st64(&eb, HR_RSP, 0x30, HR_R9);
+            em_mov64_rr(&eb, HR_RCX, HR_RBP);
+            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            em_call_helper(&eb, wr_his[k]);
+            if (k == 4) em_ld64(&eb, HR_R9, HR_RSP, 0x30);
+            em_ld64(&eb, HR_R10, HR_RSP, 0x20);
+            em_ld64(&eb, HR_R11, HR_RSP, 0x28);
+            em_alu_ri(&eb, 1, 0, HR_RSP, fsz);
+            em_test_rr(&eb, 4, HR_RAX, HR_RAX); /* ZF=1 iff AOT_WR_OK */
+            eb_u8(&eb, 0xC3);
+        }
+        /* cold_rd16_tramp: r8=ea -> loads xmm0, sets ZF=1 iff fault */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_rd16_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x48); /* [0x20..0x2F]=buf16, [0x30]=r10, [0x38]=r11 */
+        em_st64(&eb, HR_RSP, 0x30, HR_R10);
+        em_st64(&eb, HR_RSP, 0x38, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_lea64(&eb, HR_R9, HR_RSP, 0x20);
+        em_call_helper(&eb, DYN_H_READ16_SLOW);
+        em_movdqu_ld(&eb, 0, HR_RSP, 0x20);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x30);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x38);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x48);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+
+        /* cold_wr16_tramp: r8=ea, r9=&st->xmm[src] */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_wr16_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x38);
+        em_st64(&eb, HR_RSP, 0x20, HR_R10);
+        em_st64(&eb, HR_RSP, 0x28, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_call_helper(&eb, DYN_H_WRITE16_SLOW);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x20);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x28);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x38);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+
+        /* cold_rd32_tramp: r8=ea -> loads ymm0, sets ZF=1 iff fault */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_rd32_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x58); /* [0x20..0x3F]=buf32, [0x40]=r10, [0x48]=r11 */
+        em_st64(&eb, HR_RSP, 0x40, HR_R10);
+        em_st64(&eb, HR_RSP, 0x48, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_lea64(&eb, HR_R9, HR_RSP, 0x20);
+        em_call_helper(&eb, DYN_H_READ32_SLOW);
+        eb_u8(&eb, 0xC5); eb_u8(&eb, 0xFE); eb_u8(&eb, 0x6F); em_mem_disp(&eb, 0, HR_RSP, 0x20); /* vmovdqu ymm0, [rsp+0x20] */
+        em_ld64(&eb, HR_R10, HR_RSP, 0x40);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x48);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x58);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+
+        /* cold_wr32_tramp: r8=ea, ymm0=val */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_wr32_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x58);
+        eb_u8(&eb, 0xC5); eb_u8(&eb, 0xFE); eb_u8(&eb, 0x7F); em_mem_disp(&eb, 0, HR_RSP, 0x20); /* vmovdqu [rsp+0x20], ymm0 */
+        eb_u8(&eb, 0xC5); eb_u8(&eb, 0xF8); eb_u8(&eb, 0x77); /* vzeroupper */
+        em_st64(&eb, HR_RSP, 0x40, HR_R10);
+        em_st64(&eb, HR_RSP, 0x48, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_lea64(&eb, HR_R9, HR_RSP, 0x20);
+        em_call_helper(&eb, DYN_H_WRITE32_SLOW);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x40);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x48);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x58);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+
+        /* cold_probe_tramp: r8=ea, r9=w */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_probe_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x38);
+        em_st64(&eb, HR_RSP, 0x20, HR_R10);
+        em_st64(&eb, HR_RSP, 0x28, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_call_helper(&eb, DYN_H_PROBE_WRITE);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x20);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x28);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x38);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+
+        /* cold_cross_tramp: r8=next_va, r9=smc_va */
+        while (eb.pos & 15u) eb_u8(&eb, 0x90);
+        dv->cold_cross_tramp = (void *)(eb.buf + eb.pos);
+        em_alu_ri(&eb, 1, 5, HR_RSP, 0x38);
+        em_st64(&eb, HR_RSP, 0x20, HR_R10);
+        em_st64(&eb, HR_RSP, 0x28, HR_R11);
+        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+        em_call_helper(&eb, DYN_H_CROSS_CHECK);
+        em_ld64(&eb, HR_R10, HR_RSP, 0x20);
+        em_ld64(&eb, HR_R11, HR_RSP, 0x28);
+        em_alu_ri(&eb, 1, 0, HR_RSP, 0x38);
+        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+        eb_u8(&eb, 0xC3);
+    }
 
     /* Seal slab 0 permanently as PAGE_EXECUTE_READ! */
     uint32_t oldp = 0;
     if (eb.oom || !g_dyn_vprotect(base, DYN_SLAB_BYTES, DYN_PAGE_EXECUTE_READ, &oldp)) {
         if (dv->scratch && g_dyn_vfree) g_dyn_vfree(dv->scratch, 0, DYN_MEM_RELEASE);
+        if (dv->frame_va && g_dyn_vfree) g_dyn_vfree(dv->frame_va, 0, DYN_MEM_RELEASE);
         if (dv->tab && g_dyn_vfree) g_dyn_vfree(dv->tab, 0, DYN_MEM_RELEASE);
         if (dv->links && g_dyn_vfree) g_dyn_vfree(dv->links, 0, DYN_MEM_RELEASE);
         if (g_dyn_vfree) g_dyn_vfree(base, 0, DYN_MEM_RELEASE);
         dv->scratch = NULL;
+        dv->frame_va = NULL;
         dv->tab = NULL;
         dv->links = NULL;
         dv->base = NULL;
@@ -2069,6 +2551,7 @@ static int dyn_init_vcpu(DynVcpuState *dv, AotCtx *ctx) {
     dv->rw_page_len = DYN_SLAB_BYTES;
     dv->active_rx = 0; /* slab 1 is RW initially, sealed page-by-page before execution */
     dv->inited = 1;
+    aot_zero_fast(ctx->exec_tag, sizeof(ctx->exec_tag));
     dyn_init_helpers(ctx, dv);
     return 1;
 }
@@ -2141,8 +2624,16 @@ enum {
     DOP_SSE_PACKFP,   /* sub: low8=op(51/58/59/5C/5D/5E/5F/14/15/C6), bit8=is_pd(66), bit9=has_imm(C6) */
     DOP_FENCE,        /* sub: 0=LFENCE, 1=MFENCE, 2=SFENCE */
     DOP_SHIFT_MEM,    /* sub: low3=k(0,1,4,5,7), bit7=use_cl */
-    DOP_SHA_AES,      /* sub: bit8=is_aes, low4=kind */
+    DOP_SHA_AES,      /* sub: bit8=is_aes, low4=kind (0..6=SHA, 0x100..0x106=AES/PCLMUL/KEYGEN) */
     DOP_MOVBE,        /* sub: 0=load, 1=store; w=2,4,8 */
+    DOP_SSE_PCMPSTR,  /* sub: 0=ESTRM, 1=ESTRI, 2=ISTRM, 3=ISTRI; w=4/8 for ESTR */
+    DOP_MXCSR,        /* sub: 2=LDMXCSR, 3=STMXCSR */
+    DOP_SSE_EXTR_INSR,/* sub: 0=PINSRW, 1=PEXTRW(C5), 2=PEXTRB, 3=PEXTRW(3A15), 4=PEXTRD/Q, 5=PINSRB, 6=PINSRD/Q */
+    DOP_SSE_CMPFP,    /* sub: 0=PS, 1=PD, 2=SS, 3=SD */
+    DOP_SSE_CVT2,     /* sub: 0=PS2PD, 1=PD2PS, 2=DQ2PS, 3=PS2DQ, 4=TTPS2DQ, 5=TTPD2DQ, 6=PD2DQ, 7=DQ2PD */
+    DOP_SSE_ROUND,    /* sub: 0=PS, 1=PD, 2=SS, 3=SD */
+    DOP_SSE_PMOVX,    /* sub: s3 (0x20..25 SX, 0x30..35 ZX) */
+    DOP_SSE_BLENDV,   /* sub: s3 (0x10=PBLENDVB, 0x14=BLENDVPS, 0x15=BLENDVPD) */
     DOP_JMP,
     DOP_JCC,
     DOP_CALL_REL,
@@ -2190,7 +2681,7 @@ static __forceinline int dyn_reads_fl(const DynInsn *d) {
 }
 static __forceinline int dyn_defines_all_fl(const DynInsn *d) {
     if (d->op >= DOP_ALU_RR && d->op <= DOP_TEST_MI) return !(d->sub == 2 || d->sub == 3);
-    if (d->op == DOP_NEG_R || d->op == DOP_SSE_UCOMI) return 1;
+    if (d->op == DOP_NEG_R || d->op == DOP_SSE_UCOMI || d->op == DOP_SSE_PCMPSTR) return 1;
     return 0;
 }
 static __forceinline int dyn_may_exit(const DynInsn *d) {
@@ -2198,7 +2689,8 @@ static __forceinline int dyn_may_exit(const DynInsn *d) {
     if (d->op == DOP_PUSH || d->op == DOP_PUSH_IMM || d->op == DOP_PUSH_MEM || d->op == DOP_POP ||
         d->op == DOP_POP_MEM || d->op == DOP_LEAVE || d->op == DOP_MULDIV || d->op == DOP_REP_MOVS ||
         d->op == DOP_REP_STOS || d->op == DOP_SSE_SCALAR || d->op == DOP_SSE_UCOMI || d->op == DOP_SSE_CVT ||
-        d->op == DOP_SSE_PACKFP || d->op == DOP_VZERO || d->op == DOP_VEX)
+        d->op == DOP_SSE_PACKFP || d->op == DOP_VZERO || d->op == DOP_VEX ||
+        d->op == DOP_MXCSR || d->op == DOP_SSE_CMPFP || d->op == DOP_SSE_CVT2 || d->op == DOP_SSE_ROUND)
         return 1;
     return dyn_is_term(d->op);
 }
@@ -2313,9 +2805,9 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
     #define HI8(r) (!has_rex && (r) >= 4u && (r) <= 7u)
     #define FINISH(OPK) do { di->op = (OPK); di->end = (uint16_t)pos; return; } while(0)
 
-    /* NOPs, PREFETCH (0F 18), Fences (0F AE /5../7), & ENDBR64 */
+    /* NOPs, PAUSE (F3 90), PREFETCH (0F 18), Fences (0F AE /5../7), & ENDBR64 */
     if (!locked && !f2) {
-        if (op == 0x90u && !f3 && (rex & 1u) == 0u) FINISH(DOP_NOP);
+        if (op == 0x90u && (rex & 1u) == 0u) FINISH(DOP_NOP);
         if (op == 0x0Fu && f3 && pos + 2u <= buf_lim && page[pos] == 0x1Eu && page[pos + 1u] == 0xFAu) {
             pos += 2u; if (pos - start <= 15u) FINISH(DOP_NOP);
             return;
@@ -2469,6 +2961,15 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
                 ok = 1u;
             } else if (!vL && (vPp == 2u || vPp == 3u) && vop == 0xC2u) {
                 ok = 1u; has_imm = 1u;
+            } else if ((vPp <= 1u) && (vop == 0xC2u || vop == 0xC6u)) {
+                ok = 1u; has_imm = 1u;
+            } else if (!vL && vPp == 1u && (vop == 0xC4u || (vop == 0xC5u && !im))) {
+                ok = 1u; has_imm = 1u;
+            } else if ((vop == 0x14u || vop == 0x15u) && vPp <= 1u) {
+                ok = 1u;
+            } else if ((vop == 0x5Au && vPp <= 1u) || (vop == 0x5Bu && (vPp == 0u || vPp == 1u || vPp == 2u)) ||
+                       (vop == 0xE6u && (vPp == 1u || vPp == 2u || vPp == 3u))) {
+                ok = 1u;
             } else if (vop == 0xD7u && vPp == 1u && !im) {
                 ok = 1u;
             } else if (vop == 0x50u && vPp <= 1u && !im) {
@@ -2515,8 +3016,8 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
         uint64_t iv = 0;
         if (has_imm) {
             if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
-            /* Reject unsupported VCMPSD/SS or VROUNDSD/SS imm8 up front so fallback is immediate */
-            if (vMap == 1u && vop == 0xC2u && (iv & 31u) > 7u) return;
+            /* Reject unsupported VROUNDSD/SS imm8 up front so fallback is immediate */
+            if (vMap == 1u && vop == 0xC2u && (iv & 31u) > 31u) return;
             if (vMap == 3u && (vop == 0x0Au || vop == 0x0Bu) && ((iv & 15u) > 12u || ((iv & 15u) >= 5u && (iv & 15u) <= 7u))) return;
         }
         di->sub = touches_fl;
@@ -2586,6 +3087,20 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
                 di->sub = (uint16_t)(0x100u | (s3 - 0xDBu));
                 FINISH(DOP_SHA_AES);
             }
+            if (p66 && (s3 == 0x10u || s3 == 0x14u || s3 == 0x15u)) { /* PBLENDVB / BLENDVPS / BLENDVPD */
+                if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
+                di->dst = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
+                di->sub = (uint16_t)s3;
+                FINISH(DOP_SSE_BLENDV);
+            }
+            if (p66 && ((s3 >= 0x20u && s3 <= 0x25u) || (s3 >= 0x30u && s3 <= 0x35u))) { /* PMOVSX / PMOVZX */
+                if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
+                di->dst = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
+                di->sub = (uint16_t)s3;
+                FINISH(DOP_SSE_PMOVX);
+            }
             if (p66 && (s3 == 0x00u || s3 == 0x17u || (s3 >= 0x1Cu && s3 <= 0x1Eu) ||
                         s3 == 0x28u || s3 == 0x29u || s3 == 0x2Bu || s3 == 0x37u || (s3 >= 0x38u && s3 <= 0x40u))) {
                 if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
@@ -2596,7 +3111,7 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
             }
             return;
         }
-        /* Legacy 0F 3A: PALIGNR (66 0F 3A 0F), BLENDPS/PD/PBLENDW (66 0F 3A 0C/0D/0E), PCLMULQDQ (66 0F 3A 44), SHA1RNDS4 (0F 3A CC) */
+        /* Legacy 0F 3A: PCMPISTRI/M, PCMPESTRI/M, ROUND*, PEXTR*, PINSR*, PALIGNR, BLEND*, PCLMULQDQ, AESKEYGENASSIST, SHA1RNDS4 */
         if (s2 == 0x3Au && !f2 && !f3) {
             uint64_t s3 = 0, sp = 0, iv = 0;
             if (!dyn_read_u(page, &pos, start, 1, &s3)) return;
@@ -2608,13 +3123,48 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
                 di->sub = 6u; di->imm = (int64_t)iv;
                 FINISH(DOP_SHA_AES);
             }
-            if (p66 && s3 == 0x44u) { /* PCLMULQDQ */
+            if (p66 && (s3 == 0x44u || s3 == 0xDFu)) { /* PCLMULQDQ / AESKEYGENASSIST */
                 if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
                 if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
                 if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
                 di->dst = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
-                di->sub = 0x105u; di->imm = (int64_t)iv;
+                di->sub = (s3 == 0x44u) ? 0x105u : 0x106u; di->imm = (int64_t)iv;
                 FINISH(DOP_SHA_AES);
+            }
+            if (p66 && s3 >= 0x60u && s3 <= 0x63u) { /* PCMPESTRM/PCMPESTRI/PCMPISTRM/PCMPISTRI (SSE4.2!) */
+                if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
+                if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+                di->dst = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
+                di->w = (rex & 8u) ? 8u : 4u;
+                di->sub = (uint16_t)(s3 - 0x60u);
+                di->imm = (int64_t)iv;
+                FINISH(DOP_SSE_PCMPSTR);
+            }
+            if (p66 && s3 >= 0x08u && s3 <= 0x0Bu) { /* ROUNDPS/PD/SS/SD */
+                if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
+                if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+                di->dst = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
+                di->sub = (uint16_t)(s3 - 0x08u);
+                di->imm = (int64_t)iv;
+                FINISH(DOP_SSE_ROUND);
+            }
+            if (p66 && (s3 == 0x14u || s3 == 0x15u || s3 == 0x16u || s3 == 0x20u || s3 == 0x22u)) { /* PEXTRB/W/D/Q & PINSRB/D/Q */
+                if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)sp, rex, di)) return;
+                if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+                uint8_t rg = (uint8_t)(((sp >> 3) & 7u) + ((rex & 4u) << 1));
+                di->w = (rex & 8u) ? 8u : 4u;
+                di->imm = (int64_t)iv;
+                if (s3 <= 0x16u) {
+                    di->dst = di->src; di->src = rg;
+                    di->sub = (s3 == 0x14u) ? 2u : (s3 == 0x15u) ? 3u : 4u;
+                } else {
+                    di->dst = rg;
+                    di->sub = (s3 == 0x20u) ? 5u : 6u;
+                }
+                FINISH(DOP_SSE_EXTR_INSR);
             }
             if (p66 && (s3 == 0x0Cu || s3 == 0x0Du || s3 == 0x0Eu || s3 == 0x0Fu)) {
                 if (!dyn_read_u(page, &pos, start, 1, &sp)) return;
@@ -2627,13 +3177,25 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
             }
             return;
         }
-        /* LFENCE (0F AE E8), MFENCE (0F AE F0), SFENCE (0F AE F8) */
+        /* ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) -> NOP */
+        if (s2 == 0x1Eu && f3 && !p66 && !f2) {
+            uint64_t b3 = 0;
+            if (!dyn_read_u(page, &pos, start, 1, &b3)) return;
+            if (b3 == 0xFAu || b3 == 0xFBu) FINISH(DOP_NOP);
+            return;
+        }
+        /* LFENCE/MFENCE/SFENCE (0F AE E8/F0/F8) + LDMXCSR (0F AE /2) + STMXCSR (0F AE /3) */
         if (s2 == 0xAEu && !p66 && !f2 && !f3) {
             uint64_t spf = 0;
             if (!dyn_read_u(page, &pos, start, 1, &spf)) return;
             if ((spf & 0xF8u) == 0xE8u || (spf & 0xF8u) == 0xF0u || (spf & 0xF8u) == 0xF8u) {
                 di->sub = ((spf & 0xF8u) == 0xE8u) ? 0u : ((spf & 0xF8u) == 0xF0u) ? 1u : 2u;
                 FINISH(DOP_FENCE);
+            }
+            if (spf < 0xC0u && (((spf >> 3) & 7u) == 2u || ((spf >> 3) & 7u) == 3u)) {
+                if (!dyn_parse_ea(page, &pos, start, (uint8_t)spf, rex, di)) return;
+                di->sub = (uint16_t)((spf >> 3) & 7u);
+                FINISH(DOP_MXCSR);
             }
             return;
         }
@@ -2717,6 +3279,31 @@ static void dyn_decode_one_buf(const uint8_t *page, uint32_t buf_lim, uint32_t s
         }
         if (s2 == 0x5Au && (f2 || f3)) { /* CVTSD2SS / CVTSS2SD */
             di->dst = rg; di->sub = f2 ? 4u : 5u; FINISH(DOP_SSE_CVT);
+        }
+        if (s2 == 0x5Au && !f2 && !f3) { /* CVTPS2PD (0F 5A) / CVTPD2PS (66 0F 5A) */
+            di->dst = rg; di->sub = p66 ? 1u : 0u; FINISH(DOP_SSE_CVT2);
+        }
+        if (s2 == 0x5Bu && !f2) { /* CVTDQ2PS (0F 5B) / CVTPS2DQ (66 0F 5B) / CVTTPS2DQ (F3 0F 5B) */
+            di->dst = rg; di->sub = f3 ? 4u : (p66 ? 3u : 2u); FINISH(DOP_SSE_CVT2);
+        }
+        if (s2 == 0xE6u && (p66 || f2 || f3)) { /* CVTTPD2DQ (66) / CVTPD2DQ (F2) / CVTDQ2PD (F3) */
+            di->dst = rg; di->sub = f3 ? 7u : (f2 ? 6u : 5u); FINISH(DOP_SSE_CVT2);
+        }
+        if (s2 == 0xC2u) { /* CMPPS / CMPPD (66) / CMPSS (F3) / CMPSD (F2) imm8 */
+            uint64_t iv = 0; if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+            di->dst = rg; di->imm = (int64_t)iv;
+            di->sub = f2 ? 3u : (f3 ? 2u : (p66 ? 1u : 0u));
+            FINISH(DOP_SSE_CMPFP);
+        }
+        if (s2 == 0xC4u && p66 && !f2 && !f3) { /* PINSRW xmm, r32/m16, imm8 */
+            uint64_t iv = 0; if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+            di->dst = rg; di->sub = 0u; di->imm = (int64_t)iv;
+            FINISH(DOP_SSE_EXTR_INSR);
+        }
+        if (s2 == 0xC5u && p66 && !f2 && !f3 && !(di->flags & DF_MEM)) { /* PEXTRW r32/r64, xmm, imm8 */
+            uint64_t iv = 0; if (!dyn_read_u(page, &pos, start, 1, &iv)) return;
+            di->dst = rg; di->sub = 1u; di->imm = (int64_t)iv;
+            FINISH(DOP_SSE_EXTR_INSR);
         }
         if (s2 == 0xD7u && p66 && !f2 && !f3 && !(di->flags & DF_MEM)) { /* PMOVMSKB */
             di->dst = rg; di->sub = 0u; FINISH(DOP_SSE_MOVMSK);
@@ -3171,16 +3758,33 @@ typedef struct DynCompileScratch {
 _Static_assert(sizeof(DynCompileScratch) <= 65536u, "DynCompileScratch must fit in 64 KiB");
 
 static __forceinline int dyn_is_stack_ea(const DynInsn *di) {
-    /* Strictly 8-byte aligned [rsp + 8*k] ONLY! Never include RBP (often a heap pointer in V8/glibc -> L0 thrash!). */
+    /* Strictly 8-byte aligned [rsp + 8*k] ONLY! */
     return !(di->flags & (DF_RIP | DF_A32)) && di->seg == 0 && di->base == 4 && di->index < 0 && (di->disp & 7) == 0;
+}
+static __forceinline int dyn_is_stack4_ea(const DynInsn *di) {
+    /* Strictly 4-byte aligned [rsp + 4*k] ONLY! */
+    return !(di->flags & (DF_RIP | DF_A32)) && di->seg == 0 && di->base == 4 && di->index < 0 && (di->disp & 3) == 0;
+}
+
+/* Compute cur_page_va + rel into host reg `dst` (100% VA-independent PIC; zero clobbers when rel fits int32!) */
+static void em_load_cur_va(EmitBuf *e, int dst, int64_t rel) {
+    em_ld64(e, dst, HR_RBX, AOT_OFF_CUR_PAGE_VA);
+    if (rel != 0) {
+        if (rel >= -0x80000000LL && rel <= 0x7FFFFFFFLL) {
+            em_lea64(e, dst, dst, (int32_t)rel);
+        } else {
+            int tmp = (dst == HR_RCX) ? HR_RDX : HR_RCX;
+            em_mov_ri64(e, tmp, (uint64_t)rel);
+            em_alu_rr(e, 8, 0, dst, tmp);
+        }
+    }
 }
 
 /* Emit guest EA into host reg `out` (typically HR_R8); directly uses pinned GPRs! Clobbers HR_RCX if index/seg used. */
-static void dyn_emit_ea(EmitBuf *e, const DynInsn *di, uint64_t page_va, int out) {
+static void dyn_emit_ea(EmitBuf *e, const DynInsn *di, int out) {
     if (di->flags & DF_RIP) {
-        uint64_t ea = page_va + (uint64_t)di->end + (uint64_t)di->disp;
-        if (di->flags & DF_A32) ea = (uint32_t)ea;
-        em_mov_ri64(e, out, ea);
+        em_load_cur_va(e, out, (int64_t)di->end + di->disp);
+        if (di->flags & DF_A32) em_mov32_rr(e, out, out);
         if (di->seg != 0) {
             em_ld64(e, HR_RCX, HR_RBP, di->seg == 1 ? (int32_t)offsetof(AotState, fs) : (int32_t)offsetof(AotState, gs));
             em_alu_rr(e, 8, 0, out, HR_RCX);
@@ -3282,6 +3886,43 @@ static int dyn_emit_stk_write8_from(EmitBuf *e, DynColdFixup *colds, int *ncold,
     return 1;
 }
 
+/* Emit L0 stack-page 4B read/write reusing stk_r_tag/stk_w_tag (ror 2; and -1024; shr 1 -> exact (va&~4095)>>3, 4B aligned, impossible sentinel 1ULL!) */
+static int dyn_emit_stk_read4_to(EmitBuf *e, DynColdFixup *colds, int *ncold, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
+    if (*ncold >= DYN_MAX_COLD) return 0;
+    em_mov64_rr(e, HR_RCX, HR_R8);
+    em_rex(e, 1, 0, 0, HR_RCX); eb_u8(e, 0xC1); eb_u8(e, 0xC9); eb_u8(e, 2); /* ror rcx, 2 */
+    em_alu_ri(e, 1, 4, HR_RCX, -1024);                                      /* and rcx, -1024 */
+    em_shift_ri(e, 1, 5, HR_RCX, 1);                                        /* shr rcx, 1 */
+    em_rex(e, 1, HR_RCX, 0, HR_RBX); eb_u8(e, 0x3B); em_mem_disp(e, HR_RCX, HR_RBX, AOT_OFF_STK_R_TAG);
+    uint32_t jmiss = em_jcc_rel32(e, 5);
+    em_ld64(e, HR_RDX, HR_RBX, AOT_OFF_STK_R_DELTA);
+    em_rex(e, 0, dst_hreg, HR_R8, HR_RDX); eb_u8(e, 0x8B); em_mem_sib(e, dst_hreg, HR_RDX, HR_R8, 0, 0);
+    DynColdFixup *cf = &colds[(*ncold)++];
+    __builtin_memset(cf, 0, sizeof(*cf));
+    cf->kind = 0; cf->w = 4; cf->flags = 16; cf->dst_reg = (uint8_t)dst_hreg;
+    cf->steps_pre = steps_pre; cf->jcc_off = jmiss; cf->resume_off = e->pos; cf->ins_va = ins_va;
+    return 1;
+}
+static int dyn_emit_stk_write4_from(EmitBuf *e, DynColdFixup *colds, int *ncold, uint64_t ins_va, uint64_t next_va,
+                                    uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg) {
+    if (*ncold >= DYN_MAX_COLD) return 0;
+    em_mov64_rr(e, HR_RCX, HR_R8);
+    em_rex(e, 1, 0, 0, HR_RCX); eb_u8(e, 0xC1); eb_u8(e, 0xC9); eb_u8(e, 2);
+    em_alu_ri(e, 1, 4, HR_RCX, -1024);
+    em_shift_ri(e, 1, 5, HR_RCX, 1);
+    em_rex(e, 1, HR_RCX, 0, HR_RBX); eb_u8(e, 0x3B); em_mem_disp(e, HR_RCX, HR_RBX, AOT_OFF_STK_W_TAG);
+    uint32_t jmiss = em_jcc_rel32(e, 5);
+    em_ld64(e, HR_RDX, HR_RBX, AOT_OFF_STK_W_DELTA);
+    em_rex(e, 0, src_hreg, HR_R8, HR_RDX); eb_u8(e, 0x89); em_mem_sib(e, src_hreg, HR_RDX, HR_R8, 0, 0);
+    DynColdFixup *cf = &colds[(*ncold)++];
+    __builtin_memset(cf, 0, sizeof(*cf));
+    cf->kind = 1; cf->w = 4; cf->flags = (uint8_t)(post_flags | 16u); cf->dst_reg = (uint8_t)src_hreg;
+    cf->steps_pre = steps_pre; cf->steps_post = (uint16_t)(steps_pre + 1u);
+    cf->jcc_off = jmiss; cf->resume_off = e->pos;
+    cf->ins_va = ins_va; cf->next_va = next_va; cf->smc_va = smc_va;
+    return 1;
+}
+
 /* Emit checked 1-branch inline read with compressed 3-insn TLB index: ea in HR_R8 -> dst_hreg (clobbers rcx, rdx) */
 static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
     if (*ncold >= DYN_MAX_COLD) return 0;
@@ -3290,7 +3931,6 @@ static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, 
     em_mov32_rr(e, HR_RDX, HR_R8);                                          /* mov edx, r8d */
     em_shift_ri(e, 1, 5, HR_RCX, 12);                                       /* shr rcx, 12 */
     em_shift_ri(e, 0, 5, HR_RDX, 8);                                        /* shr edx, 8 */
-    /* or rcx, [rbx + AOT_OFF_GEN_SHIFT] (disp8, 1 fused uop!) */
     em_rex(e, 1, HR_RCX, 0, HR_RBX); eb_u8(e, 0x0B); em_mem_disp(e, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
     em_alu_ri(e, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));               /* and edx, MASK*16 */
     /* cmp [rbx + rdx], rcx */
@@ -3315,6 +3955,11 @@ static int dyn_emit_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, 
 }
 static __forceinline int dyn_emit_read(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint16_t steps_pre) {
     return dyn_emit_read_to(e, colds, ncold, w, ins_va, steps_pre, HR_RAX);
+}
+static __forceinline int dyn_emit_fast_read_to(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *di, int w, uint64_t ins_va, uint16_t steps_pre, int dst_hreg) {
+    if (w == 8 && dyn_is_stack_ea(di))  return dyn_emit_stk_read8_to(e, colds, ncold, ins_va, steps_pre, dst_hreg);
+    if (w == 4 && dyn_is_stack4_ea(di)) return dyn_emit_stk_read4_to(e, colds, ncold, ins_va, steps_pre, dst_hreg);
+    return dyn_emit_read_to(e, colds, ncold, w, ins_va, steps_pre, dst_hreg);
 }
 
 /* Emit checked 1-branch inline write: ea in HR_R8, val in src_hreg (clobbers rcx, rdx) */
@@ -3348,9 +3993,16 @@ static int dyn_emit_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, int 
     cf->ins_va = ins_va; cf->next_va = next_va; cf->smc_va = smc_va;
     return 1;
 }
+
 static __forceinline int dyn_emit_write(EmitBuf *e, DynColdFixup *colds, int *ncold, int w, uint64_t ins_va, uint64_t next_va,
                                         uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va) {
     return dyn_emit_write_from(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, HR_R9);
+}
+static __forceinline int dyn_emit_fast_write_from(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *di, int w, uint64_t ins_va, uint64_t next_va,
+                                                  uint16_t steps_pre, uint8_t post_flags, uint64_t smc_va, int src_hreg) {
+    if (w == 8 && dyn_is_stack_ea(di)) return dyn_emit_stk_write8_from(e, colds, ncold, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
+    if (w == 4 && dyn_is_stack4_ea(di)) return dyn_emit_stk_write4_from(e, colds, ncold, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
+    return dyn_emit_write_from(e, colds, ncold, w, ins_va, next_va, steps_pre, post_flags, smc_va, src_hreg);
 }
 
 /* Emit checked 16B read: ea in HR_R8 -> xmm0 */
@@ -3514,60 +4166,106 @@ static int dyn_emit_write32(EmitBuf *e, DynColdFixup *colds, int *ncold, uint64_
     return 1;
 }
 
-static void dyn_emit_exit_const(EmitBuf *e, uint64_t rip, uint16_t steps, uint32_t code) {
+static void dyn_emit_exit_rel(EmitBuf *e, DynVcpuState *dv, int64_t rip_rel, uint16_t steps, uint32_t code) {
     if (steps) em_sub_rem(e, (int32_t)steps);
-    em_mov_ri64(e, HR_R10, rip);
+    em_load_cur_va(e, HR_R8, rip_rel);
     em_mov_ri32(e, HR_RAX, code);
-    em_jmp_mem(e, HR_RBX, AOT_OFF_EXIT_STUB);
+    em_jmp_slab0(e, dv->exit_stub);
 }
 
-static void dyn_emit_trace_exit(EmitBuf *e, uint64_t page_va, uint64_t rip, uint16_t steps, uint32_t code,
+static void dyn_emit_trace_exit(EmitBuf *e, DynVcpuState *dv, int64_t rip_rel, uint16_t steps, uint32_t code,
                                 uint32_t off_fault, uint32_t off_smc, uint32_t off_budget) {
-    uint64_t diff = rip - page_va;
     uint32_t tgt = (code == AOT_EXIT_FAULT) ? off_fault : (code == AOT_EXIT_SMC) ? off_smc : (code == AOT_EXIT_BUDGET) ? off_budget : 0u;
-    if (tgt != 0u && diff < 65536ULL) {
-        em_mov_ri32(e, HR_R10, ((uint32_t)steps << 16) | (uint32_t)diff);
+    if (tgt != 0u && rip_rel >= 0 && rip_rel < 65536LL) {
+        em_mov_ri32(e, HR_R8, ((uint32_t)steps << 16) | (uint32_t)rip_rel);
         uint32_t at = em_jmp_rel32(e);
         eb_patch32(e, at, (int32_t)(tgt - (at + 4u)));
         return;
     }
-    dyn_emit_exit_const(e, rip, steps, code);
+    if (code == AOT_EXIT_BUDGET) {
+        if (steps) em_sub_rem(e, (int32_t)steps);
+        em_load_cur_va(e, HR_R8, rip_rel);
+        em_jmp_slab0(e, dv->budget_exit_stub);
+        return;
+    }
+    dyn_emit_exit_rel(e, dv, rip_rel, steps, code);
 }
 
-static void dyn_emit_dispatch_const(EmitBuf *e, uint64_t target, uint16_t steps) {
+static void dyn_emit_dispatch_rel(EmitBuf *e, DynVcpuState *dv, int64_t tgt_rel, uint16_t steps) {
     if (steps) em_sub_rem(e, (int32_t)steps);
-    em_mov_ri64(e, HR_R10, target);
-    em_jmp_mem(e, HR_RBX, AOT_OFF_DISPATCH_STUB);
+    em_load_cur_va(e, HR_R8, tgt_rel);
+    em_jmp_slab0(e, dv->dispatch_stub);
 }
 
-static void dyn_emit_dispatch_r10(EmitBuf *e, uint16_t steps) {
+static void dyn_emit_dispatch_r8(EmitBuf *e, DynVcpuState *dv, uint16_t steps) {
     if (steps) em_sub_rem(e, (int32_t)steps);
-    em_jmp_mem(e, HR_RBX, AOT_OFF_DISPATCH_STUB);
+    em_jmp_slab0(e, dv->dispatch_stub);
 }
 
-/* Emit strict-W^X RW-slot direct-chained cross-trace jump (dedicated BTB entry, zero pc_cache!) */
-static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds, int *ncold, uint64_t target, uint16_t steps) {
+/* Emit strict-W^X RW-slot 1-branch PIC direct-chained cross-trace jump!
+ * Proof: dual-VA aliasing within one (pgd,serial) epoch is tracked in aot_translate_exec_ro via frame_exec_va[],
+ * setting ctx->dual_va_alias=1 (disabling slot caching for that epoch). Thus when slot->exec_gen matches,
+ * cur_page_va is uniquely determined and slot->tgt_page_va is exact with ZERO extra branches or [rbx-88] loads! */
+static int dyn_emit_link_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds, int *ncold, int64_t tgt_rel, uint16_t steps, int is_ro_site) {
     if (dv->links != NULL && dv->link_pos < DYN_MAX_LINKS && *ncold + 2 <= DYN_MAX_COLD) {
         DynLinkSlot *slot = &dv->links[dv->link_pos++];
         slot->exec_gen = 0ULL;
         slot->target = NULL;
+        slot->tgt_page_va = 0ULL;
+        slot->tgt_frame = 0u;
+        slot->tgt_fg = 0u;
         em_sub_rem(e, (int32_t)steps);
         uint32_t jb = em_jcc_rel32(e, 14); /* jle cold_budget */
         DynColdFixup *bf = &colds[(*ncold)++];
         __builtin_memset(bf, 0, sizeof(*bf));
-        bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = target;
+        bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)tgt_rel;
         em_mov_ri64(e, HR_RAX, (uint64_t)(uintptr_t)slot);
-        em_ld64(e, HR_RCX, HR_RBX, AOT_OFF_EXEC_GEN);
+        em_ld64(e, HR_RCX, HR_RBX, is_ro_site ? AOT_OFF_RO_GEN : AOT_OFF_EXEC_GEN);
         /* cmp [rax], rcx */
         em_rex(e, 1, HR_RCX, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_RCX, HR_RAX, 0);
-        uint32_t jres = em_jcc_rel32(e, 5); /* jne cold_link_resolve */
+        uint32_t jres = em_jcc_rel32(e, 5); /* jne cold_link_resolve (rax STILL holds slot!) */
+        if ((tgt_rel & ~4095LL) != 0) {
+            em_ld64(e, HR_RCX, HR_RAX, 16);
+            em_st64(e, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RCX);
+        }
         em_jmp_mem(e, HR_RAX, 8);           /* jmp qword ptr [slot->target] */
         DynColdFixup *lf = &colds[(*ncold)++];
         __builtin_memset(lf, 0, sizeof(*lf));
-        lf->kind = 11; lf->jcc_off = jres; lf->ins_va = target; lf->smc_va = (uint64_t)(uintptr_t)slot;
+        lf->kind = 11; lf->flags = (uint8_t)(is_ro_site ? 1u : 0u); lf->jcc_off = jres; lf->ins_va = (uint64_t)tgt_rel;
         return 1;
     }
-    dyn_emit_dispatch_const(e, target, steps);
+    dyn_emit_dispatch_rel(e, dv, tgt_rel, steps);
+    return 1;
+}
+
+/* Emit per-site 1-entry RW indirect inline cache for DOP_CALL_IND / DOP_JMP_IND (target_pc in HR_R8) */
+static int dyn_emit_ind_chain(EmitBuf *e, DynVcpuState *dv, DynColdFixup *colds, int *ncold, uint16_t steps) {
+    if (dv->links != NULL && dv->link_pos < DYN_MAX_LINKS && *ncold + 3 <= DYN_MAX_COLD) {
+        DynLinkSlot *slot = &dv->links[dv->link_pos++];
+        slot->exec_gen = 0ULL; slot->target = NULL; slot->tgt_page_va = 0ULL;
+        em_sub_rem(e, (int32_t)steps);
+        uint32_t jb = em_jcc_rel32(e, 14); /* jle -> kind 12 (dispatch_stub handles budget) */
+        em_mov_ri64(e, HR_RAX, (uint64_t)(uintptr_t)slot);
+        /* cmp [rax + 16], r8 */
+        em_rex(e, 1, HR_R8, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_R8, HR_RAX, 16);
+        uint32_t jm1 = em_jcc_rel32(e, 5);
+        em_ld64(e, HR_RCX, HR_RBX, AOT_OFF_EXEC_GEN);
+        /* cmp [rax + 0], rcx */
+        em_rex(e, 1, HR_RCX, 0, HR_RAX); eb_u8(e, 0x39); em_mem_disp(e, HR_RCX, HR_RAX, 0);
+        uint32_t jm2 = em_jcc_rel32(e, 5);
+        em_mov64_rr(e, HR_RDX, HR_R8);
+        em_alu_ri(e, 1, 4, HR_RDX, -4096);
+        em_st64(e, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
+        em_jmp_mem(e, HR_RAX, 8);          /* dedicated per-site BTB/IBP entry! */
+        DynColdFixup *bf = &colds[(*ncold)++]; __builtin_memset(bf, 0, sizeof(*bf));
+        bf->kind = 12; bf->jcc_off = jb;
+        DynColdFixup *m1 = &colds[(*ncold)++]; __builtin_memset(m1, 0, sizeof(*m1));
+        m1->kind = 15; m1->jcc_off = jm1; m1->smc_va = (uint64_t)(uintptr_t)slot;
+        DynColdFixup *m2 = &colds[(*ncold)++]; __builtin_memset(m2, 0, sizeof(*m2));
+        m2->kind = 10; m2->jcc_off = jm2;
+        return 1;
+    }
+    dyn_emit_dispatch_r8(e, dv, steps);
     return 1;
 }
 
@@ -3588,43 +4286,49 @@ static void dyn_emit_mark_xmm_dirty(EmitBuf *e) {
     eb_u8(e, 0x83); em_mem_disp(e, 1, HR_RBP, (int32_t)offsetof(AotState, xmm_dirty)); eb_u8(e, 1);
 }
 
-static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint64_t pc, uint32_t frame, uint32_t fg) {
+static __forceinline void *dyn_tab_lookup(DynVcpuState *dv, uint32_t pa, uint32_t fg) {
     if (!dv->tab) return NULL;
-    uint32_t s = (uint32_t)(((pc * 0x9E3779B1ULL) ^ ((uint64_t)frame * 0x85EBCA6BULL)) >> 16) & DYN_TAB_MASK;
+    uint32_t s = ((pa * 0x9E3779B1u) >> 15) & DYN_TAB_MASK;
     DynBlockEnt *way = dv->tab + ((size_t)s * DYN_TAB_WAYS);
     for (uint32_t i = 0; i < DYN_TAB_WAYS; i++) {
-        if (way[i].pc == pc && way[i].frame == frame && way[i].frame_gen == fg && way[i].code != NULL)
+        if (way[i].pa == pa && way[i].frame_gen == fg && way[i].code != NULL)
             return way[i].code;
     }
     return NULL;
 }
 
-static __forceinline void dyn_tab_put(DynVcpuState *dv, uint64_t pc, uint32_t frame, uint32_t fg, void *code) {
+static __forceinline void dyn_tab_put(DynVcpuState *dv, uint32_t pa, uint32_t fg, void *code) {
     if (!dv->tab) return;
-    uint32_t s = (uint32_t)(((pc * 0x9E3779B1ULL) ^ ((uint64_t)frame * 0x85EBCA6BULL)) >> 16) & DYN_TAB_MASK;
+    uint32_t s = ((pa * 0x9E3779B1u) >> 15) & DYN_TAB_MASK;
     DynBlockEnt *way = dv->tab + ((size_t)s * DYN_TAB_WAYS);
     int empty = -1;
     for (uint32_t i = 0; i < DYN_TAB_WAYS; i++) {
-        if (way[i].pc == pc && way[i].frame == frame) {
+        if (way[i].pa == pa && (way[i].frame_gen & 3u) == (fg & 3u)) {
             way[i].frame_gen = fg; way[i].code = code; return;
         }
         if (empty < 0) {
             if (way[i].code == NULL) empty = (int)i;
             else {
-                uint32_t wpg = way[i].frame >> 12;
-                if (wpg >= AOT_MAX_PAGES || (way[i].frame_gen >> 1) != __atomic_load_n(&g_frame_gen[wpg], __ATOMIC_RELAXED))
+                uint32_t wpg = way[i].pa >> 12;
+                if (wpg >= AOT_MAX_PAGES || (way[i].frame_gen >> 2) != __atomic_load_n(&g_frame_gen[wpg], __ATOMIC_RELAXED))
                     empty = (int)i;
             }
         }
     }
     uint32_t slot = (empty >= 0) ? (uint32_t)empty : ((dv->rr_way++) & (DYN_TAB_WAYS - 1u));
-    way[slot].pc = pc; way[slot].frame = frame; way[slot].frame_gen = fg; way[slot].code = code;
+    way[slot].pa = pa; way[slot].frame_gen = fg; way[slot].code = code;
 }
 
 static int dyn_target_kills_fl(const uint8_t *page, uint32_t off) {
     DynInsn d;
-    for (int k = 0; k < 4 && off < 4096u; k++) {
+    int jmps = 0;
+    for (int k = 0; k < 12 && off < 4096u; k++) {
         dyn_decode_one(page, off, &d);
+        if (d.op == DOP_JMP && jmps == 0) {
+            int64_t t = (int64_t)d.end + d.imm;
+            if (t >= 0 && t < 4096) { off = (uint32_t)t; jmps = 1; continue; }
+            return 0;
+        }
         if (d.op == DOP_FALLBACK || dyn_reads_fl(&d) || dyn_may_exit_nonload(&d)) return 0;
         if (dyn_defines_all_fl(&d)) return 1;
         off = d.end;
@@ -3632,13 +4336,78 @@ static int dyn_target_kills_fl(const uint8_t *page, uint32_t off) {
     return 0;
 }
 
-/* Compile an intra-page trace starting at `start_pc` on verified physical `frame`.
+static __forceinline void em_cmovcc_rr(EmitBuf *e, int w, int cc, int dst, int src) {
+    if (w == 2) eb_u8(e, 0x66);
+    em_rex(e, w == 8, dst, 0, src);
+    eb_u8(e, 0x0F); eb_u8(e, (uint8_t)(0x40 + (cc & 15)));
+    eb_u8(e, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* Emit a fused CMP/TEST directly onto host hardware flags (for SETcc / CMOVcc). Returns 1 on ok, 0 on OOM/cold cap. */
+static int dyn_emit_fused_cmp_test(EmitBuf *e, DynColdFixup *colds, int *ncold, const DynInsn *pr, uint16_t pr_steps) {
+    int pw = pr->w;
+    int pdhi = (pr->flags & DF_DHI8) != 0, pshi = (pr->flags & DF_SHI8) != 0;
+    uint64_t pr_va = (uint64_t)pr->off;
+    if (pr->op >= DOP_ALU_RR && pr->op <= DOP_ALU_MI) {
+        if (pr->op == DOP_ALU_MR || pr->op == DOP_ALU_MI) {
+            dyn_emit_ea(e, pr, HR_R8);
+            if (!dyn_emit_fast_read_to(e, colds, ncold, pr, pw, pr_va, pr_steps, HR_RAX)) return 0;
+            if (pr->op == DOP_ALU_MR) em_get_gr(e, HR_R9, pr->src, pw, pshi);
+            else em_mov_ri64(e, HR_R9, (uint64_t)pr->imm);
+            em_alu_rr(e, pw, 7, HR_RAX, HR_R9);
+        } else {
+            int pdh = (!pdhi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->dst) : -1;
+            if (pdh >= 0 && pr->op == DOP_ALU_RI && pr->imm >= -0x80000000LL && pr->imm <= 0x7FFFFFFFLL) {
+                em_alu_ri(e, pw == 8, 7, pdh, (int32_t)pr->imm);
+            } else if (pdh >= 0 && pr->op == DOP_ALU_RR && !pshi && dyn_pin_hr(pr->src) >= 0) {
+                em_alu_rr(e, pw, 7, pdh, dyn_pin_hr(pr->src));
+            } else {
+                if (pr->op == DOP_ALU_RM) {
+                    dyn_emit_ea(e, pr, HR_R8);
+                    if (!dyn_emit_fast_read_to(e, colds, ncold, pr, pw, pr_va, pr_steps, HR_R9)) return 0;
+                } else if (pr->op == DOP_ALU_RR) {
+                    em_get_gr(e, HR_R9, pr->src, pw, pshi);
+                } else {
+                    em_mov_ri64(e, HR_R9, (uint64_t)pr->imm);
+                }
+                int lhs = (pdh >= 0) ? pdh : HR_RDX;
+                if (pdh < 0) em_get_gr(e, HR_RDX, pr->dst, pw, pdhi);
+                em_alu_rr(e, pw, 7, lhs, HR_R9);
+            }
+        }
+    } else {
+        if (pr->op == DOP_TEST_MR || pr->op == DOP_TEST_MI) {
+            dyn_emit_ea(e, pr, HR_R8);
+            if (!dyn_emit_fast_read_to(e, colds, ncold, pr, pw, pr_va, pr_steps, HR_RAX)) return 0;
+            if (pr->op == DOP_TEST_MR) em_get_gr(e, HR_R9, pr->src, pw, pshi);
+            else em_mov_ri64(e, HR_R9, (uint64_t)pr->imm);
+            em_test_rr(e, pw, HR_RAX, HR_R9);
+        } else {
+            int pdh = (!pdhi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->dst) : -1;
+            int lhs = (pdh >= 0) ? pdh : HR_RDX;
+            if (pdh < 0) em_get_gr(e, HR_RDX, pr->dst, pw, pdhi);
+            if (pr->op == DOP_TEST_RR) {
+                int psh = (!pshi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->src) : -1;
+                if (psh >= 0) em_test_rr(e, pw, lhs, psh);
+                else { em_get_gr(e, HR_R9, pr->src, pw, pshi); em_test_rr(e, pw, lhs, HR_R9); }
+            } else {
+                em_mov_ri64(e, HR_R9, (uint64_t)pr->imm);
+                em_test_rr(e, pw, lhs, HR_R9);
+            }
+        }
+    }
+    return 1;
+}
+
+/* Compile an ASLR-immune PIC intra-page trace starting at `start_pc` on verified physical `frame`.
  * Returns executable code pointer (inside strict-W^X RX slab) or NULL if first insn is unsupported. */
 static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, uint64_t start_pc, uint32_t frame, uint32_t fg, int allow_flush) {
     const uint8_t *page = ((const uint8_t *)(uintptr_t)st->ram_origin) + frame;
-    uint64_t page_va = start_pc & ~4095ULL;
+    uint64_t init_page_va = start_pc & ~4095ULL;
     uint32_t start_off = (uint32_t)(start_pc & 4095u);
-    int v3_on = (fg & 1u) != 0u;
+    int v3_on = (fg & 2u) != 0u;
+    int page_is_ro = (fg & 1u) != 0u;
+    #define DYN_IS_RO_TGT(TREL) (page_is_ro && ((TREL) > -(64LL << 20)) && ((TREL) < (64LL << 20)))
 
     /* Phase 1: Decode connected intra-page basic blocks (BFS up to DYN_MAX_BBS / DYN_MAX_INSNS) */
     DynCompileScratch *sc = (DynCompileScratch *)dv->scratch;
@@ -3661,17 +4430,18 @@ static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, u
             if (cnt > 0) {
                 int hit = 0;
                 for (int k = 0; k < n_bb; k++) if (bb_off[k] == cur) { hit = 1; break; }
-                if (hit || dyn_tab_lookup(dv, page_va + cur, frame, fg) != NULL) break;
+                if (hit || dyn_tab_lookup(dv, frame | cur, fg) != NULL) break;
             }
             DynInsn *di = &insns[n_ins];
             dyn_decode_one(page, cur, di);
             /* Cross-page instruction bridge (straddling offset 4095 -> 4096) with airtight pgd+serial+fg guard */
             if (di->op == DOP_FALLBACK && cur >= 4081u) {
                 uint32_t nf = 0u;
-                if (aot_translate_exec(st, ctx, page_va + 4096ULL, &nf) &&
+                if (aot_translate_exec(st, ctx, init_page_va + 4096ULL, &nf) &&
                     nf != st->ram_zero && (nf >> 12) < AOT_MAX_PAGES) {
                     if (!aot_is_code_frame(nf)) {
                         aot_set_code_frame(nf);
+                        aot_record_code_frame_hash(st, nf);
                         aot_invalidate_write_tlb(ctx);
                         st->new_code_frame = nf;
                         return (void *)(uintptr_t)1;
@@ -3687,6 +4457,8 @@ static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, u
                         di->pad |= 0x80u;
                         cross_next_frame = nf;
                         cross_next_fg = __atomic_load_n(&g_frame_gen[nf >> 12], __ATOMIC_ACQUIRE);
+                        if (__builtin_expect(__atomic_load_n(&g_frame_hash_fg[nf >> 12], __ATOMIC_ACQUIRE) != aot_hash_tag(cross_next_fg), 0))
+                            aot_record_code_frame_hash(st, nf);
                         has_cross = 1;
                     } else {
                         di->op = DOP_FALLBACK;
@@ -3695,7 +4467,7 @@ static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, u
                     }
                 } else {
                     /* Next page not demand-paged yet! NEVER bake a permanent FALLBACK here: stop BB right
-                     * before `cur` so fallthrough links to `page_va + cur` and compiles once page P+1 is mapped! */
+                     * before `cur` so fallthrough links to `cur_page_va + cur` and compiles once page P+1 is mapped! */
                     if (bi == 0 && cnt == 0) return NULL;
                     break;
                 }
@@ -3711,19 +4483,19 @@ static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, u
             if (dyn_is_term(di->op)) {
                 if ((di->op == DOP_JMP || di->op == DOP_JCC) && n_bb < DYN_MAX_BBS) {
                     int64_t tgt = (int64_t)di->end + di->imm;
-                    if (tgt >= 0 && tgt < 4096 && dyn_tab_lookup(dv, page_va + (uint64_t)tgt, frame, fg) == NULL) {
+                    if (tgt >= 0 && tgt < 4096 && dyn_tab_lookup(dv, frame | (uint32_t)tgt, fg) == NULL) {
                         int dup = 0;
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == (uint16_t)tgt) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = (uint16_t)tgt;
                     }
                     if (di->op == DOP_JCC && di->end < 4096u && n_bb < DYN_MAX_BBS &&
-                        dyn_tab_lookup(dv, page_va + di->end, frame, fg) == NULL) {
+                        dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
                         int dup = 0;
                         for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
                         if (!dup && n_bb < DYN_MAX_BBS) bb_off[n_bb++] = di->end;
                     }
                 } else if ((di->op == DOP_CALL_REL || di->op == DOP_CALL_IND) && di->end < 4096u && n_bb < DYN_MAX_BBS &&
-                           dyn_tab_lookup(dv, page_va + di->end, frame, fg) == NULL) {
+                           dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) == NULL) {
                     /* Queue post-CALL continuation BB so whole functions compile in 1 trace & RSB gets compile-time ret_code! */
                     int dup = 0;
                     for (int k = 0; k < n_bb; k++) if (bb_off[k] == di->end) { dup = 1; break; }
@@ -3847,26 +4619,49 @@ static void *dynjit_compile_trace(AotState *st, AotCtx *ctx, DynVcpuState *dv, u
                 fused_jcc[bi] = (int8_t)(len - 2u);
                 prev->flags |= DF_SKIP;
                 skip_i = (int)(len - 2u);
+            } else if (prev->op == DOP_SSE_PCMPSTR && (prev->sub & 1u) != 0u) {
+                /* Fuse PCMPISTRI / PCMPESTRI + JCC directly to host SSE4.2 hardware flags! */
+                fused_jcc[bi] = (int8_t)(len - 2u);
+                prev->flags |= DF_SKIP;
+                skip_i = (int)(len - 2u);
             }
         }
         for (int i = (int)len - 1; i >= 0; i--) {
             if (i == skip_i) { live = 0; continue; }
             DynInsn *d = &insns[s + i];
+            if (d->flags & DF_SKIP) { live = 0; continue; }
             int reads = dyn_reads_fl(d);
             int exits = dyn_may_exit_nonload(d);
             int defs  = dyn_defines_all_fl(d);
             if (!live) {
+                /* Fuse CMP/TEST + register-only SETcc/CMOVcc directly to host hardware flags! */
+                if (i > 0 && (d->op == DOP_SETCC || d->op == DOP_CMOV) &&
+                    !(d->flags & DF_MEM) && !(d->pad & 0x80u)) {
+                    DynInsn *pr = &insns[s + i - 1];
+                    if (!(pr->pad & 0x80u) && !(pr->flags & DF_SKIP) &&
+                        (((pr->op >= DOP_ALU_RR && pr->op <= DOP_ALU_MI) && pr->sub == 7u) ||
+                         (pr->op >= DOP_TEST_RR && pr->op <= DOP_TEST_MI))) {
+                        pr->flags |= DF_SKIP;
+                        d->pad |= 0x40u;
+                        live = 0;
+                        continue;
+                    }
+                }
                 if (!exits) {
                     if ((d->op == DOP_ALU_RR || d->op == DOP_ALU_RI) && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 6))
                         d->flags |= DF_DEADFL;
-                    else if (d->op == DOP_INCDEC_R || d->op == DOP_NEG_R)
+                    else if (d->op == DOP_INCDEC_R || d->op == DOP_NEG_R || d->op == DOP_IMUL_R || d->op == DOP_IMUL_I)
                         d->flags |= DF_DEADFL;
                     else if (d->op == DOP_SHIFT_RI && d->w >= 4 && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 7))
                         d->flags |= DF_DEADFL;
                     else if (d->op == DOP_SHIFT_CL && d->w >= 4 && (d->sub == 4 || d->sub == 5 || d->sub == 7))
                         d->flags |= DF_DEADFL;
                 } else if (d->op == DOP_ALU_RM && (d->sub == 0 || d->sub == 1 || d->sub == 4 || d->sub == 5 || d->sub == 6)) {
-                    /* Memory load faults BEFORE ALU executes, leaving previous r15d intact on fault! */
+                    /* Memory load faults BEFORE ALU executes, leaving previous rflags intact on fault! */
+                    d->flags |= DF_DEADFL;
+                } else if (d->op == DOP_IMUL_R || d->op == DOP_IMUL_I || (d->op == DOP_MULDIV && (d->sub == 4u || d->sub == 5u) && d->w >= 4u)) {
+                    d->flags |= DF_DEADFL;
+                } else if (d->op == DOP_SSE_PCMPSTR) {
                     d->flags |= DF_DEADFL;
                 }
             }
@@ -3906,25 +4701,27 @@ retry_emit:
         for (uint16_t idx = 0; idx < len; idx++) {
             const DynInsn *di = &insns[s + idx];
             if (di->flags & DF_SKIP) continue;
-            uint64_t ins_va = page_va + di->off;
-            uint64_t next_va = page_va + di->end;
+            uint64_t ins_va = (uint64_t)di->off;
+            uint64_t next_va = (uint64_t)di->end;
             int w = di->w;
             int dhi = (di->flags & DF_DHI8) != 0;
             int shi = (di->flags & DF_SHI8) != 0;
             int dead = (di->flags & DF_DEADFL) != 0;
 
-            /* Airtight exec_tlb + frame_gen guard for cross-page instructions */
+            /* Airtight PIC exec_tlb + frame_gen guard for cross-page instructions */
             if (di->pad & 0x80u) {
                 if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
-                uint64_t next_pg_va = page_va + 4096ULL;
-                uint32_t tidx = (uint32_t)((next_pg_va >> 12) & AOT_TLB_MASK);
-                em_mov_ri64(&eb, HR_RAX, next_pg_va >> 12);
-                /* or rax, [rbx + AOT_OFF_GEN_SHIFT] */
+                em_load_cur_va(&eb, HR_RAX, 4096);
+                em_mov32_rr(&eb, HR_RCX, HR_RAX);
+                em_shift_ri(&eb, 1, 5, HR_RAX, 12);
+                em_shift_ri(&eb, 0, 5, HR_RCX, 12);
+                em_alu_ri(&eb, 0, 4, HR_RCX, (int32_t)AOT_TLB_MASK);
                 em_rex(&eb, 1, HR_RAX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RAX, HR_RBX, AOT_OFF_GEN_SHIFT);
-                em_rex(&eb, 1, HR_RAX, 0, HR_RBX); eb_u8(&eb, 0x39);
-                em_mem_disp(&eb, HR_RAX, HR_RBX, (int32_t)(offsetof(AotCtx, exec_tag) + (size_t)tidx * 8u) - AOT_CTX_RBX_BIAS);
+                em_rex(&eb, 1, HR_RAX, HR_RCX, HR_RBX); eb_u8(&eb, 0x39);
+                em_mem_sib(&eb, HR_RAX, HR_RBX, HR_RCX, 3, (int32_t)offsetof(AotCtx, exec_tag) - AOT_CTX_RBX_BIAS);
                 uint32_t j1 = em_jcc_rel32(&eb, 5);
-                eb_u8(&eb, 0x81); em_mem_disp(&eb, 7, HR_RBX, (int32_t)(offsetof(AotCtx, exec_frame) + (size_t)tidx * 4u) - AOT_CTX_RBX_BIAS);
+                em_rex(&eb, 0, 0, HR_RCX, HR_RBX); eb_u8(&eb, 0x81);
+                em_mem_sib(&eb, 7, HR_RBX, HR_RCX, 2, (int32_t)offsetof(AotCtx, exec_frame) - AOT_CTX_RBX_BIAS);
                 eb_u32(&eb, cross_next_frame);
                 uint32_t j2 = em_jcc_rel32(&eb, 5);
                 em_mov_ri64(&eb, HR_RAX, (uint64_t)(uintptr_t)&g_frame_gen[cross_next_frame >> 12]);
@@ -3934,12 +4731,220 @@ retry_emit:
                 uint32_t xres = eb.pos;
                 DynColdFixup *c1 = &colds[ncold++]; __builtin_memset(c1, 0, sizeof(*c1));
                 c1->kind = 9; c1->steps_pre = idx; c1->jcc_off = j1; c1->resume_off = xres;
-                c1->ins_va = ins_va; c1->next_va = next_pg_va;
+                c1->ins_va = ins_va; c1->next_va = 4096ULL;
                 c1->smc_va = ((uint64_t)cross_next_fg << 32) | (uint64_t)cross_next_frame;
                 DynColdFixup *c2 = &colds[ncold++]; __builtin_memset(c2, 0, sizeof(*c2));
                 c2->kind = 10; c2->jcc_off = j2;
                 DynColdFixup *c3 = &colds[ncold++]; __builtin_memset(c3, 0, sizeof(*c3));
                 c3->kind = 10; c3->jcc_off = j3;
+            }
+
+            /* Wave B2: Checked Burst Soft-TLB Coalescing (2..8 consecutive PUSH / POP / same-base LOAD / STORE).
+             * Single checked soft-TLB/stack-page span guard + k single-instruction memory ops; miss/page-cross
+             * jumps to Phase 4 cold replay (kinds 17..20) with 100% exact per-op fault & SMC semantics! */
+            if (!(di->pad & 0x80u)) {
+                /* 1. Burst DOP_PUSH (2..8 consecutive, none pushing RSP) */
+                if (di->op == DOP_PUSH && di->src != 4u && idx + 1u < len && ncold + 2 < DYN_MAX_COLD) {
+                    uint8_t k = 1u;
+                    while (k < 8u && (uint16_t)(idx + k) < len) {
+                        const DynInsn *dn = &insns[s + idx + k];
+                        if (dn->op != DOP_PUSH || dn->src == 4u || (dn->flags & DF_SKIP) || (dn->pad & 0x80u)) break;
+                        k++;
+                    }
+                    if (k >= 2u) {
+                        int32_t bytes = (int32_t)k * 8;
+                        em_lea64(&eb, HR_R8, HR_R13, -bytes);
+                        em_mov32_rr(&eb, HR_RCX, HR_R8);
+                        em_alu_ri(&eb, 0, 4, HR_RCX, 4095);
+                        em_alu_ri(&eb, 0, 7, HR_RCX, 4096 - bytes);
+                        uint32_t j_cross = em_jcc_rel32(&eb, 7); /* ja cold_burst_push */
+                        em_mov64_rr(&eb, HR_RCX, HR_R8);
+                        em_rex(&eb, 1, 0, 0, HR_RCX); eb_u8(&eb, 0xC1); eb_u8(&eb, 0xC9); eb_u8(&eb, 3);
+                        em_alu_ri(&eb, 1, 4, HR_RCX, -512);
+                        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_STK_W_TAG);
+                        uint32_t j_miss = em_jcc_rel32(&eb, 5);  /* jne cold_burst_push */
+                        em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_STK_W_DELTA);
+                        em_alu_rr(&eb, 8, 0, HR_RDX, HR_R8);
+                        for (uint8_t j = 0; j < k; j++) {
+                            const DynInsn *dj = &insns[s + idx + j];
+                            int32_t off = (int32_t)(k - 1u - j) * 8;
+                            int sh = dyn_pin_hr(dj->src);
+                            if (sh >= 0) em_st64(&eb, HR_RDX, off, sh);
+                            else { em_ld64(&eb, HR_R9, HR_RBP, dj->src * 8); em_st64(&eb, HR_RDX, off, HR_R9); }
+                        }
+                        em_alu_ri(&eb, 1, 5, HR_R13, bytes);
+                        DynColdFixup *c1 = &colds[ncold++]; __builtin_memset(c1, 0, sizeof(*c1));
+                        c1->kind = 17; c1->w = k; c1->steps_pre = idx; c1->steps_post = (uint16_t)(s + idx);
+                        c1->jcc_off = j_cross; c1->resume_off = eb.pos;
+                        DynColdFixup *c2 = &colds[ncold++]; __builtin_memset(c2, 0, sizeof(*c2));
+                        c2->kind = 10; c2->jcc_off = j_miss;
+                        idx = (uint16_t)(idx + k - 1u);
+                        continue;
+                    }
+                }
+                /* 2. Burst DOP_POP (2..8 consecutive, none popping RSP) */
+                if (di->op == DOP_POP && di->dst != 4u && idx + 1u < len && ncold + 2 < DYN_MAX_COLD) {
+                    uint8_t k = 1u;
+                    while (k < 8u && (uint16_t)(idx + k) < len) {
+                        const DynInsn *dn = &insns[s + idx + k];
+                        if (dn->op != DOP_POP || dn->dst == 4u || (dn->flags & DF_SKIP) || (dn->pad & 0x80u)) break;
+                        k++;
+                    }
+                    if (k >= 2u) {
+                        int32_t bytes = (int32_t)k * 8;
+                        em_mov64_rr(&eb, HR_R8, HR_R13);
+                        em_mov32_rr(&eb, HR_RCX, HR_R8);
+                        em_alu_ri(&eb, 0, 4, HR_RCX, 4095);
+                        em_alu_ri(&eb, 0, 7, HR_RCX, 4096 - bytes);
+                        uint32_t j_cross = em_jcc_rel32(&eb, 7); /* ja cold_burst_pop */
+                        em_mov64_rr(&eb, HR_RCX, HR_R8);
+                        em_rex(&eb, 1, 0, 0, HR_RCX); eb_u8(&eb, 0xC1); eb_u8(&eb, 0xC9); eb_u8(&eb, 3);
+                        em_alu_ri(&eb, 1, 4, HR_RCX, -512);
+                        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x3B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_STK_R_TAG);
+                        uint32_t j_miss = em_jcc_rel32(&eb, 5);  /* jne cold_burst_pop */
+                        em_ld64(&eb, HR_RDX, HR_RBX, AOT_OFF_STK_R_DELTA);
+                        em_alu_rr(&eb, 8, 0, HR_RDX, HR_R8);
+                        for (uint8_t j = 0; j < k; j++) {
+                            const DynInsn *dj = &insns[s + idx + j];
+                            int32_t off = (int32_t)j * 8;
+                            int dh = dyn_pin_hr(dj->dst);
+                            if (dh >= 0) em_ld64(&eb, dh, HR_RDX, off);
+                            else { em_ld64(&eb, HR_RAX, HR_RDX, off); em_st64(&eb, HR_RBP, dj->dst * 8, HR_RAX); }
+                        }
+                        em_alu_ri(&eb, 1, 0, HR_R13, bytes);
+                        DynColdFixup *c1 = &colds[ncold++]; __builtin_memset(c1, 0, sizeof(*c1));
+                        c1->kind = 18; c1->w = k; c1->steps_pre = idx; c1->steps_post = (uint16_t)(s + idx);
+                        c1->jcc_off = j_cross; c1->resume_off = eb.pos;
+                        DynColdFixup *c2 = &colds[ncold++]; __builtin_memset(c2, 0, sizeof(*c2));
+                        c2->kind = 10; c2->jcc_off = j_miss;
+                        idx = (uint16_t)(idx + k - 1u);
+                        continue;
+                    }
+                }
+                /* 3. Burst same-base pure DOP_LOAD / DOP_MOVZX(mem) (2..8 consecutive, 1-branch read_tlb span <= 96B!) */
+                if (((di->op == DOP_LOAD) || (di->op == DOP_MOVZX && (di->flags & DF_MEM) && di->w >= 4u)) &&
+                    di->base >= 0 && di->index < 0 && di->seg == 0 &&
+                    !(di->flags & (DF_RIP | DF_A32 | DF_DHI8)) && idx + 1u < len && ncold + 1 < DYN_MAX_COLD &&
+                    di->dst != (uint8_t)di->base) {
+                    int8_t breg = di->base;
+                    int64_t dw0 = (di->op == DOP_MOVZX) ? (int64_t)di->sub : (int64_t)di->w;
+                    int64_t d_min = di->disp, end_max = di->disp + dw0;
+                    uint8_t k = 1u;
+                    while (k < 8u && (uint16_t)(idx + k) < len) {
+                        const DynInsn *dn = &insns[s + idx + k];
+                        int is_ld = (dn->op == DOP_LOAD) || (dn->op == DOP_MOVZX && (dn->flags & DF_MEM) && dn->w >= 4u);
+                        if (!is_ld || dn->base != breg || dn->index >= 0 || dn->seg != 0 ||
+                            (dn->flags & (DF_RIP | DF_A32 | DF_DHI8 | DF_SKIP)) || (dn->pad & 0x80u)) break;
+                        int64_t dwn = (dn->op == DOP_MOVZX) ? (int64_t)dn->sub : (int64_t)dn->w;
+                        int64_t nmin = (dn->disp < d_min) ? dn->disp : d_min;
+                        int64_t nmax = (dn->disp + dwn > end_max) ? (dn->disp + dwn) : end_max;
+                        if (nmax - nmin > 96 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
+                        d_min = nmin; end_max = nmax;
+                        k++;
+                        if (dn->dst == (uint8_t)breg) break; /* overwriting base allowed ONLY on final load */
+                    }
+                    if (k >= 2u && d_min >= -0x7FFFFFF0LL && end_max <= 0x7FFFFFF0LL) {
+                        int32_t span = (int32_t)(end_max - d_min);
+                        int bh = dyn_pin_hr(breg);
+                        if (bh >= 0) {
+                            if (d_min == 0) em_mov64_rr(&eb, HR_R8, bh);
+                            else em_lea64(&eb, HR_R8, bh, (int32_t)d_min);
+                        } else {
+                            em_ld64(&eb, HR_R8, HR_RBP, breg * 8);
+                            if (d_min != 0) em_lea64(&eb, HR_R8, HR_R8, (int32_t)d_min);
+                        }
+                        if (span == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
+                        else em_lea64(&eb, HR_RCX, HR_R8, span - 1);
+                        em_mov32_rr(&eb, HR_RDX, HR_R8);
+                        em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+                        em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+                        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+                        em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+                        em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, 0);
+                        uint32_t j_miss = em_jcc_rel32(&eb, 5);
+                        em_rex(&eb, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RDX, 0, 8);
+                        em_alu_rr(&eb, 8, 0, HR_RDX, HR_R8);
+                        for (uint8_t j = 0; j < k; j++) {
+                            const DynInsn *dj = &insns[s + idx + j];
+                            int32_t off = (int32_t)(dj->disp - d_min);
+                            int rw = (dj->op == DOP_MOVZX) ? (int)dj->sub : (int)dj->w;
+                            int dw = (int)dj->w;
+                            int dh = (dw == 8 || dw == 4) ? dyn_pin_hr(dj->dst) : -1;
+                            int dst_hr = (dh >= 0) ? dh : HR_RAX;
+                            if (rw == 8) em_ld64(&eb, dst_hr, HR_RDX, off);
+                            else if (rw == 4) em_ld32(&eb, dst_hr, HR_RDX, off);
+                            else if (rw == 2) em_ld16z(&eb, dst_hr, HR_RDX, off);
+                            else em_ld8z(&eb, dst_hr, HR_RDX, off);
+                            if (dh < 0) em_put_gr(&eb, dj->dst, HR_RAX, dw, 0);
+                        }
+                        DynColdFixup *cf = &colds[ncold++]; __builtin_memset(cf, 0, sizeof(*cf));
+                        cf->kind = 19; cf->w = k; cf->steps_pre = idx; cf->steps_post = (uint16_t)(s + idx);
+                        cf->jcc_off = j_miss; cf->resume_off = eb.pos;
+                        idx = (uint16_t)(idx + k - 1u);
+                        continue;
+                    }
+                }
+                /* 4. Burst same-base pure DOP_STORE / DOP_STORE_IMM (2..8 consecutive, 1-branch write_tlb span <= 96B!) */
+                if ((di->op == DOP_STORE || di->op == DOP_STORE_IMM) && di->base >= 0 && di->index < 0 && di->seg == 0 &&
+                    !(di->flags & (DF_RIP | DF_A32 | DF_SHI8)) && idx + 1u < len && ncold + 1 < DYN_MAX_COLD) {
+                    int8_t breg = di->base;
+                    int64_t d_min = di->disp, end_max = di->disp + (int64_t)di->w;
+                    uint8_t k = 1u;
+                    while (k < 8u && (uint16_t)(idx + k) < len) {
+                        const DynInsn *dn = &insns[s + idx + k];
+                        if ((dn->op != DOP_STORE && dn->op != DOP_STORE_IMM) || dn->base != breg || dn->index >= 0 || dn->seg != 0 ||
+                            (dn->flags & (DF_RIP | DF_A32 | DF_SHI8 | DF_SKIP)) || (dn->pad & 0x80u)) break;
+                        int64_t nmin = (dn->disp < d_min) ? dn->disp : d_min;
+                        int64_t nmax = (dn->disp + (int64_t)dn->w > end_max) ? (dn->disp + (int64_t)dn->w) : end_max;
+                        if (nmax - nmin > 96 || nmin < -0x7FFFFFF0LL || nmax > 0x7FFFFFF0LL) break;
+                        d_min = nmin; end_max = nmax;
+                        k++;
+                    }
+                    if (k >= 2u && d_min >= -0x7FFFFFF0LL && end_max <= 0x7FFFFFF0LL) {
+                        int32_t span = (int32_t)(end_max - d_min);
+                        int bh = dyn_pin_hr(breg);
+                        if (bh >= 0) {
+                            if (d_min == 0) em_mov64_rr(&eb, HR_R8, bh);
+                            else em_lea64(&eb, HR_R8, bh, (int32_t)d_min);
+                        } else {
+                            em_ld64(&eb, HR_R8, HR_RBP, breg * 8);
+                            if (d_min != 0) em_lea64(&eb, HR_R8, HR_R8, (int32_t)d_min);
+                        }
+                        if (span == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
+                        else em_lea64(&eb, HR_RCX, HR_R8, span - 1);
+                        em_mov32_rr(&eb, HR_RDX, HR_R8);
+                        em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+                        em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+                        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+                        em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+                        em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
+                        uint32_t j_miss = em_jcc_rel32(&eb, 5);
+                        em_rex(&eb, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB + 8);
+                        em_alu_rr(&eb, 8, 0, HR_RDX, HR_R8);
+                        for (uint8_t j = 0; j < k; j++) {
+                            const DynInsn *dj = &insns[s + idx + j];
+                            int32_t off = (int32_t)(dj->disp - d_min);
+                            int dw = dj->w;
+                            int src_hr = HR_R9;
+                            if (dj->op == DOP_STORE) {
+                                int sh = dyn_pin_hr(dj->src);
+                                if (sh >= 0) src_hr = sh;
+                                else em_get_gr(&eb, HR_R9, dj->src, dw, 0);
+                            } else {
+                                em_mov_ri64(&eb, HR_R9, (uint64_t)dj->imm);
+                            }
+                            if (dw == 8) em_st64(&eb, HR_RDX, off, src_hr);
+                            else if (dw == 4) em_st32(&eb, HR_RDX, off, src_hr);
+                            else if (dw == 2) em_st16(&eb, HR_RDX, off, src_hr);
+                            else em_st8(&eb, HR_RDX, off, src_hr);
+                        }
+                        DynColdFixup *cf = &colds[ncold++]; __builtin_memset(cf, 0, sizeof(*cf));
+                        cf->kind = 20; cf->w = k; cf->steps_pre = idx; cf->steps_post = (uint16_t)(s + idx);
+                        cf->jcc_off = j_miss; cf->resume_off = eb.pos;
+                        idx = (uint16_t)(idx + k - 1u);
+                        continue;
+                    }
+                }
             }
 
             switch (di->op) {
@@ -3950,10 +4955,10 @@ retry_emit:
                     eb_u8(&eb, di->sub == 0u ? 0xE8u : (di->sub == 1u ? 0xF0u : 0xF8u));
                     break;
                 case DOP_FLAGOP:
-                    if (di->sub == 0u) em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)RFL_CF);
-                    else if (di->sub == 1u) em_alu_ri(&eb, 0, 1, HR_R15, (int32_t)RFL_CF);
-                    else if (di->sub == 2u) em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)RFL_DF);
-                    else em_alu_ri(&eb, 0, 1, HR_R15, (int32_t)RFL_DF);
+                    if (di->sub == 0u) em_update_rflags_imm(&eb, RFL_CF, 0u);
+                    else if (di->sub == 1u) em_update_rflags_imm(&eb, 0u, RFL_CF);
+                    else if (di->sub == 2u) em_update_rflags_imm(&eb, RFL_DF, 0u);
+                    else em_update_rflags_imm(&eb, 0u, RFL_DF);
                     break;
                 case DOP_MOV: {
                     int dh = (!dhi) ? dyn_pin_hr(di->dst) : -1;
@@ -3979,50 +4984,38 @@ retry_emit:
                 case DOP_LEA: {
                     int dh = dyn_pin_hr(di->dst);
                     int idx_alias = (dh >= 0 && di->index >= 0 && dyn_pin_hr(di->index) == dh);
-                    if (dh >= 0 && !idx_alias && w == 8) { dyn_emit_ea(&eb, di, page_va, dh); }
-                    else if (dh >= 0 && !idx_alias && w == 4) { dyn_emit_ea(&eb, di, page_va, dh); em_mov32_rr(&eb, dh, dh); }
-                    else { dyn_emit_ea(&eb, di, page_va, HR_RAX); em_put_gr(&eb, di->dst, HR_RAX, w, 0); }
+                    if (dh >= 0 && !idx_alias && w == 8) { dyn_emit_ea(&eb, di, dh); }
+                    else if (dh >= 0 && !idx_alias && w == 4) { dyn_emit_ea(&eb, di, dh); em_mov32_rr(&eb, dh, dh); }
+                    else { dyn_emit_ea(&eb, di, HR_RAX); em_put_gr(&eb, di->dst, HR_RAX, w, 0); }
                     break;
                 }
                 case DOP_LOAD: {
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     int dh = (!dhi && (w == 8 || w == 4)) ? dyn_pin_hr(di->dst) : -1;
                     int dst_hr = (dh >= 0) ? dh : HR_RAX;
-                    if (w == 8 && dyn_is_stack_ea(di)) {
-                        if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, dst_hr)) goto fail_emit;
-                    } else {
-                        if (!dyn_emit_read_to(&eb, colds, &ncold, w, ins_va, idx, dst_hr)) goto fail_emit;
-                    }
+                    if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, w, ins_va, idx, dst_hr)) goto fail_emit;
                     if (dh < 0) em_put_gr(&eb, di->dst, HR_RAX, w, dhi);
                     break;
                 }
                 case DOP_STORE: {
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     int sh = (!shi) ? dyn_pin_hr(di->src) : -1;
                     int src_hr = (sh >= 0) ? sh : HR_R9;
                     if (sh < 0) em_get_gr(&eb, HR_R9, di->src, w, shi);
-                    if (w == 8 && dyn_is_stack_ea(di)) {
-                        if (!dyn_emit_stk_write8_from(&eb, colds, &ncold, ins_va, next_va, idx, 0, next_va, src_hr)) goto fail_emit;
-                    } else {
-                        if (!dyn_emit_write_from(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va, src_hr)) goto fail_emit;
-                    }
+                    if (!dyn_emit_fast_write_from(&eb, colds, &ncold, di, w, ins_va, next_va, idx, 0, next_va, src_hr)) goto fail_emit;
                     break;
                 }
                 case DOP_STORE_IMM:
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
-                    if (w == 8 && dyn_is_stack_ea(di)) {
-                        if (!dyn_emit_stk_write8_from(&eb, colds, &ncold, ins_va, next_va, idx, 0, next_va, HR_R9)) goto fail_emit;
-                    } else {
-                        if (!dyn_emit_write(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
-                    }
+                    if (!dyn_emit_fast_write_from(&eb, colds, &ncold, di, w, ins_va, next_va, idx, 0, next_va, HR_R9)) goto fail_emit;
                     break;
                 case DOP_MOVZX: {
                     int dh = (w == 8 || w == 4) ? dyn_pin_hr(di->dst) : -1;
                     int dst_hr = (dh >= 0) ? dh : HR_RAX;
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (!dyn_emit_read_to(&eb, colds, &ncold, di->sub, ins_va, idx, dst_hr)) goto fail_emit;
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, di->sub, ins_va, idx, dst_hr)) goto fail_emit;
                     } else {
                         em_get_gr(&eb, dst_hr, di->src, di->sub, shi);
                     }
@@ -4031,8 +5024,8 @@ retry_emit:
                 }
                 case DOP_MOVSX:
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (!dyn_emit_read(&eb, colds, &ncold, di->sub, ins_va, idx)) goto fail_emit;
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, di->sub, ins_va, idx, HR_RAX)) goto fail_emit;
                     } else {
                         em_get_gr(&eb, HR_RAX, di->src, di->sub, shi);
                     }
@@ -4057,7 +5050,7 @@ retry_emit:
                     em_alu_ri(&eb, 1, 5, HR_R13, 8);
                     break;
                 case DOP_PUSH_MEM:
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
                     em_mov64_rr(&eb, HR_R9, HR_RAX);
                     em_lea64(&eb, HR_R8, HR_R13, -8);
@@ -4082,7 +5075,7 @@ retry_emit:
                     if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_RAX)) goto fail_emit;
                     em_st64(&eb, HR_RSP, 0x20, HR_RAX);      /* popped val */
                     em_alu_ri(&eb, 1, 0, HR_R13, 8);         /* speculatively advance RSP for EA calc */
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     em_alu_ri(&eb, 1, 5, HR_R13, 8);         /* restore old RSP before faultable write */
                     em_ld64(&eb, HR_R9, HR_RSP, 0x20);
                     if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 4 /* add r13, 8 on SMC */, next_va)) goto fail_emit;
@@ -4103,14 +5096,11 @@ retry_emit:
                     if (di->op == DOP_ALU_RR && sub == 6 && di->dst == di->src && !dhi && !shi && (w == 4 || w == 8)) {
                         if (dh >= 0) em_mov_ri32(&eb, dh, 0u);
                         else { em_mov_ri32(&eb, HR_RAX, 0u); em_st64(&eb, HR_RBP, di->dst * 8, HR_RAX); }
-                        if (!dead) {
-                            em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                            em_alu_ri(&eb, 0, 1, HR_R15, 0x44); /* ZF | PF */
-                        }
+                        if (!dead) em_update_rflags_imm(&eb, 0x8D5u, 0x44u); /* ZF | PF */
                         break;
                     }
                     if (dh >= 0 && di->op == DOP_ALU_RI && di->imm >= -0x80000000LL && di->imm <= 0x7FFFFFFFLL) {
-                        if (sub == 2 || sub == 3) { eb_u8(&eb, 0x41); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBA); eb_u8(&eb, 0xE7); eb_u8(&eb, 0); }
+                        if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
                         em_alu_ri(&eb, w == 8, sub, dh, (int32_t)di->imm);
                         if (!dead) {
                             if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
@@ -4121,7 +5111,7 @@ retry_emit:
                     if (dh >= 0 && di->op == DOP_ALU_RR && !shi) {
                         int sh = dyn_pin_hr(di->src);
                         if (sh >= 0) {
-                            if (sub == 2 || sub == 3) { eb_u8(&eb, 0x41); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBA); eb_u8(&eb, 0xE7); eb_u8(&eb, 0); }
+                            if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
                             em_alu_rr(&eb, w, sub, dh, sh);
                             if (!dead) {
                                 if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
@@ -4131,23 +5121,17 @@ retry_emit:
                         }
                     }
                     if (di->op == DOP_ALU_RM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (w == 8 && dyn_is_stack_ea(di)) {
-                            if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_R10)) goto fail_emit;
-                        } else {
-                            if (!dyn_emit_read_to(&eb, colds, &ncold, w, ins_va, idx, HR_R10)) goto fail_emit;
-                        }
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, w, ins_va, idx, HR_R9)) goto fail_emit;
                     } else if (di->op == DOP_ALU_RR) {
-                        em_get_gr(&eb, HR_R10, di->src, w, shi);
+                        em_get_gr(&eb, HR_R9, di->src, w, shi);
                     } else {
-                        em_mov_ri64(&eb, HR_R10, (uint64_t)di->imm);
+                        em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
                     }
                     int lhs = (dh >= 0) ? dh : HR_RDX;
                     if (dh < 0) em_get_gr(&eb, HR_RDX, di->dst, w, dhi);
-                    if (sub == 2 || sub == 3) {
-                        eb_u8(&eb, 0x41); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBA); eb_u8(&eb, 0xE7); eb_u8(&eb, 0);
-                    }
-                    em_alu_rr(&eb, w, sub, lhs, HR_R10);
+                    if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
+                    em_alu_rr(&eb, w, sub, lhs, HR_R9);
                     if (!dead) {
                         if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                         else em_save_flags_arith(&eb);
@@ -4158,16 +5142,12 @@ retry_emit:
                 case DOP_ALU_MR:
                 case DOP_ALU_MI: {
                     int sub = di->sub;
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     if (sub == 7) {
-                        if (w == 8 && dyn_is_stack_ea(di)) {
-                            if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_RAX)) goto fail_emit;
-                        } else {
-                            if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
-                        }
-                        if (di->op == DOP_ALU_MR) em_get_gr(&eb, HR_R10, di->src, w, shi);
-                        else em_mov_ri64(&eb, HR_R10, (uint64_t)di->imm);
-                        em_alu_rr(&eb, w, 7, HR_RAX, HR_R10);
+                        if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, w, ins_va, idx, HR_RAX)) goto fail_emit;
+                        if (di->op == DOP_ALU_MR) em_get_gr(&eb, HR_R9, di->src, w, shi);
+                        else em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
+                        em_alu_rr(&eb, w, 7, HR_RAX, HR_R9);
                         em_save_flags_arith(&eb);
                     } else {
                         /* RMW memory op: save ea in [rsp+0x28], probe write if write_tlb misses! */
@@ -4188,15 +5168,14 @@ retry_emit:
                         pf->jcc_off = j_p; pf->resume_off = eb.pos; pf->ins_va = ins_va;
                         em_ld64(&eb, HR_R8, HR_RSP, 0x28);
                         if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
-                        em_mov64_rr(&eb, HR_R9, HR_RAX);
-                        if (di->op == DOP_ALU_MR) em_get_gr(&eb, HR_R10, di->src, w, shi);
-                        else em_mov_ri64(&eb, HR_R10, (uint64_t)di->imm);
-                        if (sub == 2 || sub == 3) {
-                            eb_u8(&eb, 0x41); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xBA); eb_u8(&eb, 0xE7); eb_u8(&eb, 0);
-                        }
-                        em_alu_rr(&eb, w, sub, HR_R9, HR_R10);
+                        em_mov64_rr(&eb, HR_RDX, HR_RAX);
+                        if (di->op == DOP_ALU_MR) em_get_gr(&eb, HR_R9, di->src, w, shi);
+                        else em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
+                        if (sub == 2 || sub == 3) em_bt_cf_rflags(&eb);
+                        em_alu_rr(&eb, w, sub, HR_RDX, HR_R9);
                         if (sub == 1 || sub == 4 || sub == 6) em_save_flags_logic(&eb);
                         else em_save_flags_arith(&eb);
+                        em_mov64_rr(&eb, HR_R9, HR_RDX);
                         em_ld64(&eb, HR_R8, HR_RSP, 0x28);
                         if (!dyn_emit_write(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                     }
@@ -4210,25 +5189,21 @@ retry_emit:
                     if (di->op == DOP_TEST_RR) {
                         int sh = (!shi && (w == 8 || w == 4)) ? dyn_pin_hr(di->src) : -1;
                         if (sh >= 0) em_test_rr(&eb, w, lhs, sh);
-                        else { em_get_gr(&eb, HR_R10, di->src, w, shi); em_test_rr(&eb, w, lhs, HR_R10); }
+                        else { em_get_gr(&eb, HR_R9, di->src, w, shi); em_test_rr(&eb, w, lhs, HR_R9); }
                     } else {
-                        em_mov_ri64(&eb, HR_R10, (uint64_t)di->imm);
-                        em_test_rr(&eb, w, lhs, HR_R10);
+                        em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
+                        em_test_rr(&eb, w, lhs, HR_R9);
                     }
                     em_save_flags_logic(&eb);
                     break;
                 }
                 case DOP_TEST_MR:
                 case DOP_TEST_MI:
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
-                    if (w == 8 && dyn_is_stack_ea(di)) {
-                        if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_RAX)) goto fail_emit;
-                    } else {
-                        if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
-                    }
-                    if (di->op == DOP_TEST_MR) em_get_gr(&eb, HR_R10, di->src, w, shi);
-                    else em_mov_ri64(&eb, HR_R10, (uint64_t)di->imm);
-                    em_test_rr(&eb, w, HR_RAX, HR_R10);
+                    dyn_emit_ea(&eb, di, HR_R8);
+                    if (!dyn_emit_fast_read_to(&eb, colds, &ncold, di, w, ins_va, idx, HR_RAX)) goto fail_emit;
+                    if (di->op == DOP_TEST_MR) em_get_gr(&eb, HR_R9, di->src, w, shi);
+                    else em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
+                    em_test_rr(&eb, w, HR_RAX, HR_R9);
                     em_save_flags_logic(&eb);
                     break;
                 case DOP_INCDEC_R: {
@@ -4244,7 +5219,7 @@ retry_emit:
                     break;
                 }
                 case DOP_INCDEC_M: {
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     em_st64(&eb, HR_RSP, 0x28, HR_R8);
                     if (w == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
                     else em_lea64(&eb, HR_RCX, HR_R8, w - 1);
@@ -4316,12 +5291,10 @@ retry_emit:
                                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC9); /* movzx ecx, cl */
                                     em_shift_ri(&eb, 0, 4, HR_RCX, 11);
                                     em_alu_rr(&eb, 4, 1, HR_RAX, HR_RCX);
-                                    em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x801);
-                                    em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                                    em_update_rflags(&eb, 0x801u, HR_RAX);
                                 } else {
                                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
-                                    em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x001);
-                                    em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                                    em_update_rflags(&eb, 0x001u, HR_RAX);
                                 }
                             } else {
                                 if (cnt == 1u) em_save_flags_shift1(&eb);
@@ -4337,7 +5310,7 @@ retry_emit:
                         int dh = dyn_pin_hr(di->dst);
                         int reg = (dh >= 0) ? dh : HR_RDX;
                         if (dh < 0) em_get_gr(&eb, HR_RDX, di->dst, w, 0);
-                        em_ld8z(&eb, HR_RCX, HR_RBP, 1 * 8);
+                        em_mov32_rr(&eb, HR_RCX, HR_R11); /* guest CL pinned in HR_R11 */
                         if (dead) {
                             em_rex(&eb, w == 8, 0, 0, reg); eb_u8(&eb, 0xD3);
                             eb_u8(&eb, (uint8_t)(0xC0 | ((di->sub & 7u) << 3) | (reg & 7)));
@@ -4351,34 +5324,35 @@ retry_emit:
                             eb_u8(&eb, 0x0F); eb_u8(&eb, 0x90); eb_u8(&eb, 0xC0); /* seto al */
                             eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xCC); /* movzx ecx, ah */
                             em_alu_ri(&eb, 0, 4, HR_RCX, 0xC5);
-                            em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x0C5);
-                            em_alu_rr(&eb, 4, 1, HR_R15, HR_RCX);
                             em_alu_ri(&eb, 0, 7, HR_R8, 1);
                             uint32_t jne_of = em_jcc_rel8(&eb, 5);
                             em_alu_ri(&eb, 0, 4, HR_RAX, 1);
                             em_shift_ri(&eb, 0, 4, HR_RAX, 11);
-                            em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x800);
-                            em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                            em_alu_rr(&eb, 4, 1, HR_RCX, HR_RAX);
+                            em_update_rflags(&eb, 0x8C5u, HR_RCX);
+                            uint32_t j_fl_done = em_jmp_rel8(&eb);
                             eb_patch_rel8_here(&eb, jne_of);
+                            em_update_rflags(&eb, 0x0C5u, HR_RCX);
+                            eb_patch_rel8_here(&eb, j_fl_done);
                             eb_patch_rel8_here(&eb, jz_skip);
                             if (w == 4 && dh >= 0) em_mov32_rr(&eb, dh, dh);
                         }
                         if (dh < 0) em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                         break;
                     }
-                    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_get_gr(&eb, HR_RDX, di->dst, w, 0);
                     em_mov_ri64(&eb, HR_R8, (uint64_t)((uint32_t)di->sub | ((uint32_t)w << 8)));
-                    if (di->op == DOP_SHIFT_CL) em_ld8z(&eb, HR_R9, HR_RBP, 1 * 8);
+                    if (di->op == DOP_SHIFT_CL) em_get_gr(&eb, HR_R9, 1, 1, 0);
                     else em_mov_ri32(&eb, HR_R9, (uint32_t)(di->imm & 255));
+                    em_save_vol_pinned(&eb);
                     em_call_helper(&eb, DYN_H_SHIFT);
-                    em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
+                    em_load_vol_pinned(&eb);
                     em_put_gr(&eb, di->dst, HR_RAX, w, 0);
                     break;
                 }
                 case DOP_SHIFT_MEM: {
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     em_st64(&eb, HR_RSP, 0x28, HR_R8);
                     if (w == 1) em_mov64_rr(&eb, HR_RCX, HR_R8);
                     else em_lea64(&eb, HR_RCX, HR_R8, w - 1);
@@ -4396,14 +5370,14 @@ retry_emit:
                     pf->jcc_off = j_p; pf->resume_off = eb.pos; pf->ins_va = ins_va;
                     em_ld64(&eb, HR_R8, HR_RSP, 0x28);
                     if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
-                    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RDX, HR_RAX);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_mov_ri64(&eb, HR_R8, (uint64_t)(((uint32_t)di->sub & 7u) | ((uint32_t)w << 8)));
-                    if (di->sub & 0x80u) em_ld8z(&eb, HR_R9, HR_RBP, 1 * 8);
+                    if (di->sub & 0x80u) em_get_gr(&eb, HR_R9, 1, 1, 0);
                     else em_mov_ri32(&eb, HR_R9, (uint32_t)(di->imm & 255));
+                    em_save_vol_pinned(&eb);
                     em_call_helper(&eb, DYN_H_SHIFT);
-                    em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
+                    em_load_vol_pinned(&eb);
                     em_mov64_rr(&eb, HR_R9, HR_RAX);
                     em_ld64(&eb, HR_R8, HR_RSP, 0x28);
                     if (!dyn_emit_write(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
@@ -4412,7 +5386,7 @@ retry_emit:
                 case DOP_IMUL_R:
                 case DOP_IMUL_I: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         em_mov64_rr(&eb, HR_R9, HR_RAX);
                     } else {
@@ -4427,17 +5401,18 @@ retry_emit:
                     em_rex(&eb, w == 8, HR_RDX, 0, HR_R9);
                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xAF);
                     eb_u8(&eb, (uint8_t)(0xC0 | ((HR_RDX & 7) << 3) | (HR_R9 & 7)));
-                    eb_u8(&eb, 0x0F); eb_u8(&eb, 0x90); eb_u8(&eb, 0xC0);
-                    eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
-                    eb_u8(&eb, 0x69); eb_u8(&eb, 0xC0); eb_u32(&eb, 0x801u);
-                    em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x801);
-                    em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                    if (!dead) {
+                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0x90); eb_u8(&eb, 0xC0);
+                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
+                        eb_u8(&eb, 0x69); eb_u8(&eb, 0xC0); eb_u32(&eb, 0x801u);
+                        em_update_rflags(&eb, 0x801u, HR_RAX);
+                    }
                     em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                     break;
                 }
                 case DOP_MULDIV: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         em_mov64_rr(&eb, HR_R9, HR_RAX);
                     } else {
@@ -4450,23 +5425,76 @@ retry_emit:
                         em_rex(&eb, w == 8, 0, 0, HR_R9); eb_u8(&eb, 0xF7);
                         eb_u8(&eb, (uint8_t)(0xC0 | ((di->sub & 7u) << 3) | (HR_R9 & 7)));
                         em_mov64_rr(&eb, HR_R14, HR_RAX);
-                        em_st64(&eb, HR_RBP, 2 * 8, HR_RDX);
-                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0x90); eb_u8(&eb, 0xC0); /* seto al */
-                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0); /* movzx eax, al */
-                        eb_u8(&eb, 0x69); eb_u8(&eb, 0xC0); eb_u32(&eb, 0x801u);
-                        em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x801);
-                        em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                        em_mov64_rr(&eb, HR_R10, HR_RDX);
+                        if (!dead) {
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0x90); eb_u8(&eb, 0xC0); /* seto al */
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0); /* movzx eax, al */
+                            eb_u8(&eb, 0x69); eb_u8(&eb, 0xC0); eb_u32(&eb, 0x801u);
+                            em_update_rflags(&eb, 0x801u, HR_RAX);
+                        }
+                        break;
+                    }
+                    if (di->sub == 6 && (w == 4 || w == 8)) {
+                        /* Fast inline unsigned DIV (32/64-bit): cmp rdx, r9; jae cold_de catches BOTH d==0 AND overflow! */
+                        if (ncold >= DYN_MAX_COLD) goto fail_emit;
+                        if (w == 8) { em_mov64_rr(&eb, HR_RAX, HR_R14); em_mov64_rr(&eb, HR_RDX, HR_R10); }
+                        else { em_mov32_rr(&eb, HR_RAX, HR_R14); em_mov32_rr(&eb, HR_RDX, HR_R10); em_mov32_rr(&eb, HR_R9, HR_R9); }
+                        em_alu_rr(&eb, w, 7, HR_RDX, HR_R9);
+                        uint32_t jde = em_jcc_rel32(&eb, 3); /* jae cold_de */
+                        em_rex(&eb, w == 8, 0, 0, HR_R9); eb_u8(&eb, 0xF7); eb_u8(&eb, 0xF1); /* div r9/r9d */
+                        em_mov64_rr(&eb, HR_R14, HR_RAX);
+                        em_mov64_rr(&eb, HR_R10, HR_RDX);
+                        DynColdFixup *df = &colds[ncold++];
+                        __builtin_memset(df, 0, sizeof(*df));
+                        df->kind = 4; df->w = AOT_EXIT_DE; df->steps_pre = idx; df->jcc_off = jde; df->ins_va = ins_va;
+                        break;
+                    }
+                    if (di->sub == 7 && (w == 4 || w == 8)) {
+                        /* Fast inline signed IDIV (32/64-bit) for common cdq/cqo sign-extended dividends; fallback to helper on edge cases */
+                        if (w == 8) { em_mov64_rr(&eb, HR_RAX, HR_R14); em_mov64_rr(&eb, HR_RDX, HR_R10); }
+                        else { em_mov32_rr(&eb, HR_RAX, HR_R14); em_mov32_rr(&eb, HR_RDX, HR_R10); }
+                        em_test_rr(&eb, w, HR_R9, HR_R9);
+                        uint32_t j_s1 = em_jcc_rel8(&eb, 4); /* jz slow */
+                        if (w == 8) { em_mov64_rr(&eb, HR_RCX, HR_RAX); em_shift_ri(&eb, 1, 7, HR_RCX, 63); }
+                        else { em_mov32_rr(&eb, HR_RCX, HR_RAX); em_shift_ri(&eb, 0, 7, HR_RCX, 31); }
+                        em_alu_rr(&eb, w, 7, HR_RCX, HR_RDX);
+                        uint32_t j_s2 = em_jcc_rel8(&eb, 5); /* jne slow (non-sign-extended dividend) */
+                        em_alu_ri(&eb, w == 8, 7, HR_R9, -1);
+                        uint32_t j_ok = em_jcc_rel8(&eb, 5); /* jne do_idiv */
+                        if (w == 8) { em_mov_ri64(&eb, HR_RCX, 0x8000000000000000ULL); em_alu_rr(&eb, 8, 7, HR_RAX, HR_RCX); }
+                        else { em_alu_ri(&eb, 0, 7, HR_RAX, (int32_t)0x80000000u); }
+                        uint32_t j_s3 = em_jcc_rel8(&eb, 4); /* je slow (INT_MIN / -1 -> #DE) */
+                        eb_patch_rel8_here(&eb, j_ok);
+                        em_rex(&eb, w == 8, 0, 0, HR_R9); eb_u8(&eb, 0xF7); eb_u8(&eb, 0xF9); /* idiv r9/r9d */
+                        em_mov64_rr(&eb, HR_R14, HR_RAX);
+                        em_mov64_rr(&eb, HR_R10, HR_RDX);
+                        uint32_t j_done = em_jmp_rel32(&eb);
+                        eb_patch_rel8_here(&eb, j_s1);
+                        eb_patch_rel8_here(&eb, j_s2);
+                        eb_patch_rel8_here(&eb, j_s3);
+                        em_flush_pinned(&eb);
+                        em_mov64_rr(&eb, HR_RCX, HR_RBP);
+                        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+                        uint64_t pk = (uint64_t)DYN_AUX_MULDIV | ((uint64_t)di->sub << 8) | ((uint64_t)w << 16);
+                        em_mov_ri64(&eb, HR_R8, pk);
+                        em_call_helper(&eb, DYN_H_AUX);
+                        em_reload_pinned(&eb);
+                        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+                        uint32_t jde = em_jcc_rel32(&eb, 5);
+                        if (ncold >= DYN_MAX_COLD) goto fail_emit;
+                        DynColdFixup *df = &colds[ncold++];
+                        __builtin_memset(df, 0, sizeof(*df));
+                        df->kind = 4; df->w = AOT_EXIT_DE; df->steps_pre = idx; df->jcc_off = jde; df->ins_va = ins_va;
+                        eb_patch_rel_here(&eb, j_done);
                         break;
                     }
                     em_flush_pinned(&eb);
-                    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
                     uint64_t pk = (uint64_t)DYN_AUX_MULDIV | ((uint64_t)di->sub << 8) | ((uint64_t)w << 16);
                     em_mov_ri64(&eb, HR_R8, pk);
                     em_call_helper(&eb, DYN_H_AUX);
                     em_reload_pinned(&eb);
-                    em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
                     em_test_rr(&eb, 4, HR_RAX, HR_RAX);
                     uint32_t jde = em_jcc_rel32(&eb, 5);
                     if (ncold >= DYN_MAX_COLD) goto fail_emit;
@@ -4476,35 +5504,58 @@ retry_emit:
                     break;
                 }
                 case DOP_CMOV: {
-                    if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
-                        em_mov64_rr(&eb, HR_R10, HR_RAX);
+                    int hcc;
+                    if (di->pad & 0x40u) {
+                        /* Fused CMP/TEST + register-only CMOVcc directly on host hardware flags! */
+                        const DynInsn *pr = &insns[s + idx - 1u];
+                        if (!dyn_emit_fused_cmp_test(&eb, colds, &ncold, pr, (uint16_t)(idx - 1u))) goto fail_emit;
+                        hcc = (int)di->sub;
                     } else {
-                        em_get_gr(&eb, HR_R10, di->src, w, 0);
+                        if (di->flags & DF_MEM) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
+                            em_mov64_rr(&eb, HR_R9, HR_RAX);
+                        }
+                        hcc = em_test_cond_rflags(&eb, di->sub);
                     }
-                    int hcc = em_test_cond_r15(&eb, di->sub);
-                    uint32_t jskip = em_jcc_rel8(&eb, hcc ^ 1);
-                    em_put_gr(&eb, di->dst, HR_R10, w, 0);
-                    if (w == 4) {
-                        uint32_t jdone = em_jmp_rel8(&eb);
-                        eb_patch_rel8_here(&eb, jskip);
-                        int dh = dyn_pin_hr(di->dst);
-                        if (dh >= 0) em_mov32_rr(&eb, dh, dh);
-                        else { em_ld32(&eb, HR_RAX, HR_RBP, di->dst * 8); em_st64(&eb, HR_RBP, di->dst * 8, HR_RAX); }
-                        eb_patch_rel8_here(&eb, jdone);
+                    /* 100% branchless hardware CMOVcc (zero branch mispredicts, exact 32-bit zero-extend!) */
+                    int src_hr;
+                    if (di->flags & DF_MEM) {
+                        src_hr = HR_R9;
                     } else {
-                        eb_patch_rel8_here(&eb, jskip);
+                        int sh = dyn_pin_hr(di->src);
+                        if (sh >= 0) {
+                            src_hr = sh;
+                        } else {
+                            em_get_gr(&eb, HR_R9, di->src, w, 0); /* pure MOV/MOVZX -> preserves host flags! */
+                            src_hr = HR_R9;
+                        }
+                    }
+                    int dh = dyn_pin_hr(di->dst);
+                    if (dh >= 0) {
+                        em_cmovcc_rr(&eb, w, hcc, dh, src_hr);
+                    } else {
+                        em_get_gr(&eb, HR_RDX, di->dst, w, 0); /* pure MOV/MOVZX -> preserves host flags! */
+                        em_cmovcc_rr(&eb, w, hcc, HR_RDX, src_hr);
+                        if (w == 2) em_st16(&eb, HR_RBP, di->dst * 8, HR_RDX);
+                        else em_st64(&eb, HR_RBP, di->dst * 8, HR_RDX);
                     }
                     break;
                 }
                 case DOP_SETCC: {
-                    int hcc = em_test_cond_r15(&eb, di->sub);
+                    int hcc;
+                    if (di->pad & 0x40u) {
+                        const DynInsn *pr = &insns[s + idx - 1u];
+                        if (!dyn_emit_fused_cmp_test(&eb, colds, &ncold, pr, (uint16_t)(idx - 1u))) goto fail_emit;
+                        hcc = (int)di->sub;
+                    } else {
+                        hcc = em_test_cond_rflags(&eb, di->sub);
+                    }
                     eb_u8(&eb, 0x0F); eb_u8(&eb, (uint8_t)(0x90 + (hcc & 15))); eb_u8(&eb, 0xC0);
                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
                     if (di->flags & DF_MEM) {
                         em_mov64_rr(&eb, HR_R9, HR_RAX);
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_write(&eb, colds, &ncold, 1, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                     } else {
                         em_put_gr(&eb, di->dst, HR_RAX, 1, dhi);
@@ -4520,7 +5571,7 @@ retry_emit:
                     break;
                 }
                 case DOP_MOVBE: {
-                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                    dyn_emit_ea(&eb, di, HR_R8);
                     if (di->sub == 0u) {
                         if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         if (w == 2) { eb_u8(&eb, 0x66); eb_u8(&eb, 0xC1); eb_u8(&eb, 0xC0); eb_u8(&eb, 0x08); }
@@ -4565,14 +5616,13 @@ retry_emit:
                     eb_u8(&eb, (uint8_t)(0xC0 | ((HR_RCX & 7) << 3) | HR_RDX));
                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0x92); eb_u8(&eb, 0xC0);
                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
-                    em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)1);
-                    em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                    em_update_rflags(&eb, 1u, HR_RAX);
                     if (k != 4) em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                     break;
                 }
                 case DOP_CRC32: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         em_mov64_rr(&eb, HR_RCX, HR_RAX);
                     } else {
@@ -4593,7 +5643,7 @@ retry_emit:
                     /* Inline hardware POPCNT / TZCNT / LZCNT / BSF / BSR for 32/64-bit (zero C call!) */
                     if (w >= 4) {
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                             em_mov64_rr(&eb, HR_RCX, HR_RAX);
                         } else {
@@ -4606,8 +5656,7 @@ retry_emit:
                             eb_u8(&eb, 0x0F); eb_u8(&eb, 0x94); eb_u8(&eb, 0xC0); /* setz al */
                             eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
                             em_shift_ri(&eb, 0, 4, HR_RAX, 6); /* ZF = bit 6 */
-                            em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                            em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                            em_update_rflags(&eb, 0x8D5u, HR_RAX);
                             em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                             break;
                         }
@@ -4621,8 +5670,7 @@ retry_emit:
                             em_alu_ri(&eb, 0, 4, HR_RAX, 1);
                             em_shift_ri(&eb, 0, 4, HR_RCX, 6);
                             em_alu_rr(&eb, 4, 1, HR_RAX, HR_RCX);
-                            em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                            em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                            em_update_rflags(&eb, 0x8D5u, HR_RAX);
                             em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                             break;
                         }
@@ -4631,11 +5679,11 @@ retry_emit:
                         uint32_t jz = em_jcc_rel8(&eb, 4);
                         em_rex(&eb, w == 8, HR_RDX, 0, HR_RCX);
                         eb_u8(&eb, 0x0F); eb_u8(&eb, di->sub ? 0xBDu : 0xBCu); eb_u8(&eb, 0xD1);
-                        em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)RFL_ZF);
+                        em_update_rflags_imm(&eb, RFL_ZF, 0u);
                         em_put_gr(&eb, di->dst, HR_RDX, w, 0);
                         uint32_t jdone = em_jmp_rel8(&eb);
                         eb_patch_rel8_here(&eb, jz);
-                        em_alu_ri(&eb, 0, 1, HR_R15, (int32_t)RFL_ZF);
+                        em_update_rflags_imm(&eb, 0u, RFL_ZF);
                         eb_patch_rel8_here(&eb, jdone);
                         break;
                     }
@@ -4647,7 +5695,7 @@ retry_emit:
                                 : (di->op == DOP_TZ_LZCNT)  ? DYN_AUX_TZ_LZCNT : DYN_AUX_POPCNT;
                     if (di->op != DOP_SHLD_SHRD) {
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                             em_mov64_rr(&eb, HR_R9, HR_RAX);
                         } else {
@@ -4657,7 +5705,6 @@ retry_emit:
                         em_mov_ri64(&eb, HR_R9, 0);
                     }
                     em_flush_pinned(&eb);
-                    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
                     uint64_t pk = (uint64_t)aop | ((uint64_t)di->sub << 8) | ((uint64_t)w << 16) |
@@ -4665,7 +5712,6 @@ retry_emit:
                     em_mov_ri64(&eb, HR_R8, pk);
                     em_call_helper(&eb, DYN_H_AUX);
                     em_reload_pinned(&eb);
-                    em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
                     break;
                 }
                 case DOP_LOCK_RMW:
@@ -4673,37 +5719,94 @@ retry_emit:
                 case DOP_XADD:
                 case DOP_XCHG_M: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R9);
-                        if (di->op == DOP_LOCK_RMW && di->dst == 255) {
-                            em_mov_ri64(&eb, HR_RAX, (uint64_t)di->imm);
-                            em_st64(&eb, HR_RBX, AOT_OFF_SLOW_VAL, HR_RAX);
+                        if (ncold + 2 >= DYN_MAX_COLD) goto fail_emit;
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        /* Fast inline aligned write_tlb-hit atomic path; cold fallback out-of-line in Phase 4 (kind 16)! */
+                        uint32_t j_una = 0u;
+                        int has_una = (w >= 2);
+                        if (has_una) {
+                            em_test32_ri(&eb, HR_R8, (uint32_t)(w - 1));
+                            j_una = em_jcc_rel32(&eb, 5); /* jnz cold_atomic */
                         }
-                        em_flush_pinned(&eb);
-                        em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
-                        em_mov64_rr(&eb, HR_RCX, HR_RBP);
-                        em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+                        em_mov64_rr(&eb, HR_RCX, HR_R8);
+                        em_mov32_rr(&eb, HR_RDX, HR_R8);
+                        em_shift_ri(&eb, 1, 5, HR_RCX, 12);
+                        em_shift_ri(&eb, 0, 5, HR_RDX, 8);
+                        em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x0B); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_GEN_SHIFT);
+                        em_alu_ri(&eb, 0, 4, HR_RDX, (int32_t)(AOT_TLB_MASK << 4));
+                        em_rex(&eb, 1, HR_RCX, HR_RDX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_RCX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB);
+                        uint32_t j_miss = em_jcc_rel32(&eb, 5); /* jne cold_atomic */
+                        em_rex(&eb, 1, HR_RDX, HR_RDX, HR_RBX); eb_u8(&eb, 0x8B); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RDX, 0, AOT_OFF_WRITE_TLB + 8);
+                        if (di->op == DOP_CMPXCHG) {
+                            em_get_gr(&eb, HR_RAX, 0, w, 0);
+                            em_get_gr(&eb, HR_R9, di->src, w, 0);
+                            if (di->flags & DF_LOCK) eb_u8(&eb, 0xF0);
+                            if (w == 2) eb_u8(&eb, 0x66);
+                            em_rex(&eb, w == 8, HR_R9, HR_R8, HR_RDX);
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, w == 1 ? 0xB0 : 0xB1);
+                            em_mem_sib(&eb, HR_R9, HR_RDX, HR_R8, 0, 0);
+                            uint32_t j_eq = em_jcc_rel8(&eb, 4); /* jz eq (RAX unchanged on match!) */
+                            em_put_gr(&eb, 0, HR_RAX, w, 0);     /* pure MOV: preserves host flags! */
+                            eb_patch_rel8_here(&eb, j_eq);
+                            em_save_flags_arith(&eb);
+                        } else if (di->op == DOP_XADD) {
+                            em_get_gr(&eb, HR_R9, di->src, w, 0);
+                            if (di->flags & DF_LOCK) eb_u8(&eb, 0xF0);
+                            if (w == 2) eb_u8(&eb, 0x66);
+                            em_rex(&eb, w == 8, HR_R9, HR_R8, HR_RDX);
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, w == 1 ? 0xC0 : 0xC1);
+                            em_mem_sib(&eb, HR_R9, HR_RDX, HR_R8, 0, 0);
+                            em_save_flags_arith(&eb);
+                            em_put_gr(&eb, di->src, HR_R9, w, 0);
+                        } else if (di->op == DOP_XCHG_M) {
+                            em_get_gr(&eb, HR_R9, di->src, w, 0);
+                            if (w == 2) eb_u8(&eb, 0x66);
+                            em_rex(&eb, w == 8, HR_R9, HR_R8, HR_RDX);
+                            eb_u8(&eb, w == 1 ? 0x86 : 0x87);
+                            em_mem_sib(&eb, HR_R9, HR_RDX, HR_R8, 0, 0);
+                            em_put_gr(&eb, di->src, HR_R9, w, 0);
+                        } else { /* DOP_LOCK_RMW: sub 0,1,4,5,6 or 8(INC),9(DEC) */
+                            if (di->sub == 8u || di->sub == 9u) {
+                                eb_u8(&eb, 0xF0);
+                                if (w == 2) eb_u8(&eb, 0x66);
+                                em_rex(&eb, w == 8, 0, HR_R8, HR_RDX);
+                                eb_u8(&eb, w == 1 ? 0xFE : 0xFF);
+                                em_mem_sib(&eb, (int)(di->sub - 8u), HR_RDX, HR_R8, 0, 0);
+                                em_save_flags_incdec(&eb);
+                            } else {
+                                if (di->dst == 255) em_mov_ri64(&eb, HR_R9, (uint64_t)di->imm);
+                                else em_get_gr(&eb, HR_R9, di->src, w, 0);
+                                eb_u8(&eb, 0xF0);
+                                if (w == 2) eb_u8(&eb, 0x66);
+                                em_rex(&eb, w == 8, HR_R9, HR_R8, HR_RDX);
+                                eb_u8(&eb, (uint8_t)((di->sub << 3) | (w == 1 ? 0 : 1)));
+                                em_mem_sib(&eb, HR_R9, HR_RDX, HR_R8, 0, 0);
+                                if (di->sub == 1u || di->sub == 4u || di->sub == 6u) em_save_flags_logic(&eb);
+                                else em_save_flags_arith(&eb);
+                            }
+                        }
                         uint8_t aop = (di->op == DOP_LOCK_RMW) ? DYN_AUX_LOCK_RMW
                                     : (di->op == DOP_CMPXCHG)  ? DYN_AUX_CMPXCHG
                                     : (di->op == DOP_XADD)     ? DYN_AUX_XADD : DYN_AUX_XCHG_MEM;
-                        uint64_t pk = (uint64_t)aop | ((uint64_t)di->sub << 8) | ((uint64_t)w << 16) |
-                                      ((uint64_t)di->dst << 24) | ((uint64_t)di->src << 32);
-                        em_mov_ri64(&eb, HR_R8, pk);
-                        em_call_helper(&eb, DYN_H_AUX);
-                        em_reload_pinned(&eb);
-                        em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
-                        em_test_rr(&eb, 4, HR_RAX, HR_RAX);
-                        uint32_t jerr = em_jcc_rel32(&eb, 5);
-                        if (ncold >= DYN_MAX_COLD) goto fail_emit;
-                        DynColdFixup *wf = &colds[ncold++];
-                        __builtin_memset(wf, 0, sizeof(*wf));
-                        wf->kind = 7; wf->steps_pre = idx; wf->steps_post = (uint16_t)(idx + 1u);
-                        wf->jcc_off = jerr; wf->ins_va = ins_va; wf->next_va = next_va; wf->smc_va = next_va;
+                        DynColdFixup *af = &colds[ncold++];
+                        __builtin_memset(af, 0, sizeof(*af));
+                        af->kind = 16; af->w = (uint8_t)w;
+                        af->flags = (uint8_t)(aop | ((di->op == DOP_LOCK_RMW && di->dst == 255) ? 0x80u : 0u));
+                        af->dst_reg = (uint8_t)((di->sub & 15u) | ((di->src & 15u) << 4));
+                        af->steps_pre = idx; af->steps_post = (uint16_t)(idx + 1u);
+                        af->jcc_off = j_miss; af->resume_off = eb.pos;
+                        af->ins_va = ins_va; af->next_va = next_va; af->smc_va = (uint64_t)di->imm;
+                        if (has_una) {
+                            DynColdFixup *uf = &colds[ncold++];
+                            __builtin_memset(uf, 0, sizeof(*uf));
+                            uf->kind = 10; uf->jcc_off = j_una;
+                        }
                     } else if (di->op == DOP_CMPXCHG) {
                         em_get_gr(&eb, HR_RAX, 0, w, 0);
                         em_get_gr(&eb, HR_RDX, di->dst, w, 0);
                         em_alu_rr(&eb, w, 7, HR_RAX, HR_RDX);
                         em_save_flags_arith(&eb);
-                        em_test32_ri(&eb, HR_R15, RFL_ZF);
+                        eb_u8(&eb, 0xF7); em_mem_disp(&eb, 0, HR_RBP, AOT_OFF_ST_RFLAGS); eb_u32(&eb, RFL_ZF);
                         uint32_t jne = em_jcc_rel8(&eb, 4);
                         em_get_gr(&eb, HR_RCX, di->src, w, 0);
                         em_put_gr(&eb, di->dst, HR_RCX, w, 0);
@@ -4714,11 +5817,11 @@ retry_emit:
                     } else {
                         em_get_gr(&eb, HR_RDX, di->dst, w, 0);
                         em_get_gr(&eb, HR_R9, di->src, w, 0);
-                        em_mov64_rr(&eb, HR_R10, HR_RDX);
+                        em_mov64_rr(&eb, HR_R8, HR_RDX);
                         em_alu_rr(&eb, w, 0, HR_RDX, HR_R9);
                         em_save_flags_arith(&eb);
                         em_put_gr(&eb, di->dst, HR_RDX, w, 0);
-                        if (di->dst != di->src) em_put_gr(&eb, di->src, HR_R10, w, 0);
+                        if (di->dst != di->src) em_put_gr(&eb, di->src, HR_R8, w, 0);
                     }
                     break;
                 }
@@ -4732,7 +5835,6 @@ retry_emit:
                     em_mov_ri32(&eb, HR_R9, 1);
                     eb_patch_rel8_here(&eb, jge);
                     em_flush_pinned(&eb);
-                    em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
                     uint8_t aop = (di->op == DOP_REP_MOVS) ? DYN_AUX_REP_MOVS : DYN_AUX_REP_STOS;
@@ -4746,16 +5848,15 @@ retry_emit:
                     if (idx) em_sub_rem(&eb, (int32_t)idx);
                     /* sub qword ptr [rbx + AOT_OFF_REM], rcx */
                     em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x29); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_REM);
-                    em_mov_ri64(&eb, HR_R10, ins_va);
+                    em_load_cur_va(&eb, HR_R8, (int64_t)di->off);
                     em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
                     uint32_t j_nsmc = em_jcc_rel8(&eb, 5);
-                    em_ld64(&eb, HR_RDX, HR_RBP, 1 * 8);
-                    em_test_rr(&eb, 8, HR_RDX, HR_RDX);
+                    em_test_rr(&eb, 8, HR_R11, HR_R11); /* guest RCX pinned in HR_R11 */
                     uint32_t j_nz = em_jcc_rel8(&eb, 5);
-                    em_mov_ri64(&eb, HR_R10, next_va);
+                    em_load_cur_va(&eb, HR_R8, (int64_t)di->end);
                     eb_patch_rel8_here(&eb, j_nsmc);
                     eb_patch_rel8_here(&eb, j_nz);
-                    em_jmp_mem(&eb, HR_RBX, AOT_OFF_EXIT_STUB);
+                    em_jmp_slab0(&eb, dv->exit_stub);
                     eb_patch_rel8_here(&eb, j_done);
                     /* if done > 1: ctx->rem -= (done - 1) */
                     em_alu_ri(&eb, 1, 7, HR_RCX, 1);
@@ -4771,7 +5872,7 @@ retry_emit:
                     int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
                     if (sk == 0 || sk == 2) { /* 16B load */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, sk == 2, di->dst)) goto fail_emit;
                             em_movdqu_st(&eb, HR_RBP, xoff_d, 0);
                         } else {
@@ -4782,7 +5883,7 @@ retry_emit:
                     } else if (sk == 1 || sk == 3) { /* 16B store */
                         if (di->flags & DF_MEM) {
                             em_movdqu_ld(&eb, 0, HR_RBP, xoff_s);
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_write16(&eb, colds, &ncold, ins_va, next_va, idx, sk == 3, di->src)) goto fail_emit;
                         } else {
                             em_movdqu_ld(&eb, 0, HR_RBP, xoff_s);
@@ -4791,7 +5892,7 @@ retry_emit:
                         }
                     } else if (sk == 4 || sk == 10) { /* 4=MOVSD ld, 10=MOVQ ld (zeroes hi64 on reg-reg too) */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
                             em_st64(&eb, HR_RBP, xoff_d, HR_RAX);
                             em_mov_ri64(&eb, HR_RCX, 0);
@@ -4804,7 +5905,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else if (sk == 5 || sk == 11) { /* 5=MOVSD st, 11=MOVQ st (zeroes hi64 on reg-reg too) */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             em_ld64(&eb, HR_R9, HR_RBP, xoff_s);
                             if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                         } else {
@@ -4815,7 +5916,7 @@ retry_emit:
                         }
                     } else if (sk == 6) { /* MOVSS ld */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 4, ins_va, idx)) goto fail_emit;
                             em_st64(&eb, HR_RBP, xoff_d, HR_RAX);
                             em_mov_ri64(&eb, HR_RCX, 0);
@@ -4827,7 +5928,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else if (sk == 7) { /* MOVSS st */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             em_ld32(&eb, HR_R9, HR_RBP, xoff_s);
                             if (!dyn_emit_write(&eb, colds, &ncold, 4, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                         } else {
@@ -4837,7 +5938,7 @@ retry_emit:
                         }
                     } else if (sk == 8) { /* MOVD/Q xmm, r/m */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         } else {
                             em_get_gr(&eb, HR_RAX, di->src, w, 0);
@@ -4848,7 +5949,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else { /* sk == 9: MOVD/Q r/m, xmm */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (w == 8) em_ld64(&eb, HR_R9, HR_RBP, xoff_s);
                             else em_ld32(&eb, HR_R9, HR_RBP, xoff_s);
                             if (!dyn_emit_write(&eb, colds, &ncold, w, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
@@ -4863,7 +5964,7 @@ retry_emit:
                 case DOP_SSE_LOGIC: {
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->src)) goto fail_emit;
                         /* xmm0 = src; load dst into xmm1, apply op xmm1, xmm0 (Wait: ANDN is dst = ~dst & src!) */
                         em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
@@ -4886,7 +5987,7 @@ retry_emit:
                     uint8_t fop = (uint8_t)(di->sub & 0xFFu);
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read(&eb, colds, &ncold, is_sd ? 8 : 4, ins_va, idx)) goto fail_emit;
                         /* movq xmm0, rax */
                         eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
@@ -4915,7 +6016,7 @@ retry_emit:
                     int is_sd = (di->sub & 2u) != 0;
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read(&eb, colds, &ncold, is_sd ? 8 : 4, ins_va, idx)) goto fail_emit;
                         eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0); /* movq xmm0, rax */
                     } else {
@@ -4928,8 +6029,7 @@ retry_emit:
                     eb_u8(&eb, 0x9F);                                     /* lahf */
                     eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC4); /* movzx eax, ah */
                     em_alu_ri(&eb, 0, 4, HR_RAX, 0x45);                   /* ZF | PF | CF */
-                    em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                    em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                    em_update_rflags(&eb, 0x8D5u, HR_RAX);
                     break;
                 }
                 case DOP_SSE_CVT: {
@@ -4938,7 +6038,7 @@ retry_emit:
                     int sk = di->sub;
                     if (sk == 0 || sk == 1) { /* CVTSI2SD / CVTSI2SS */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, w, ins_va, idx)) goto fail_emit;
                         } else {
                             em_get_gr(&eb, HR_RAX, di->src, w, 0);
@@ -4960,7 +6060,7 @@ retry_emit:
                         int is_sd = (sk == 2 || sk == 6);
                         uint8_t cop = (sk == 2 || sk == 3) ? 0x2Cu : 0x2Du;
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, is_sd ? 8 : 4, ins_va, idx)) goto fail_emit;
                             eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
                         } else {
@@ -4974,7 +6074,7 @@ retry_emit:
                     } else { /* sk==4 CVTSD2SS, sk==5 CVTSS2SD */
                         int sd2ss = (sk == 4);
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, sd2ss ? 8 : 4, ins_va, idx)) goto fail_emit;
                             eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
                         } else {
@@ -5008,7 +6108,7 @@ retry_emit:
                     int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
                     if (di->sub == 0u) { /* 0F 12: MOVLPS/LPD ld or MOVHLPS reg */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
                             em_st64(&eb, HR_RBP, xoff_d, HR_RAX);
                         } else {
@@ -5017,12 +6117,12 @@ retry_emit:
                         }
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else if (di->sub == 1u) { /* 0F 13: MOVLPS/LPD st */
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         em_ld64(&eb, HR_R9, HR_RBP, xoff_s);
                         if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                     } else if (di->sub == 2u) { /* 0F 16: MOVHPS/HPD ld or MOVLHPS reg */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
                             em_st64(&eb, HR_RBP, xoff_d + 8, HR_RAX);
                         } else {
@@ -5031,12 +6131,12 @@ retry_emit:
                         }
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else if (di->sub == 3u) { /* 0F 17: MOVHPS/HPD st */
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         em_ld64(&eb, HR_R9, HR_RBP, xoff_s + 8);
                         if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                     } else if (di->sub == 4u) { /* F2 0F 12: MOVDDUP xmm, xmm/m64 */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
                         } else {
                             em_ld64(&eb, HR_RAX, HR_RBP, xoff_s);
@@ -5046,7 +6146,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else { /* sub 5=MOVSLDUP (F3 0F 12), sub 6=MOVSHDUP (F3 0F 16) */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, di->dst)) goto fail_emit;
                         } else {
                             em_movdqu_ld(&eb, 0, HR_RBP, xoff_s);
@@ -5059,15 +6159,61 @@ retry_emit:
                 }
                 case DOP_SHA_AES: {
                     int is_mem = (di->flags & DF_MEM) != 0;
-                    if (is_mem) dyn_emit_ea(&eb, di, page_va, HR_R9);
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    if (di->sub & 0x100u) {
+                        /* Fast inline hardware AES-NI, PCLMULQDQ & AESKEYGENASSIST (zero C call!) */
+                        uint32_t ak = di->sub & 0xFFu;
+                        if (is_mem) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        } else {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                        }
+                        if (ak == 6u) { /* AESKEYGENASSIST (66 0F 3A DF C0 imm8) */
+                            eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, 0xDF); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)di->imm);
+                            em_movdqu_st(&eb, HR_RBP, xoff_d, 0);
+                        } else {
+                            em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
+                            if (ak == 5u) { /* PCLMULQDQ (66 0F 3A 44 C8 imm8) */
+                                eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, 0x44); eb_u8(&eb, 0xC8); eb_u8(&eb, (uint8_t)di->imm);
+                            } else { /* AESIMC/AESENC/AESENCLAST/AESDEC/AESDECLAST (66 0F 38 DB..DF C8) */
+                                eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x38); eb_u8(&eb, (uint8_t)(0xDBu + ak)); eb_u8(&eb, 0xC8);
+                            }
+                            em_movdqu_st(&eb, HR_RBP, xoff_d, 1);
+                        }
+                        dyn_emit_mark_xmm_dirty(&eb);
+                        break;
+                    }
+                    if (g_host_has_shani) {
+                        /* Fast inline hardware SHA-NI (zero C call! 10x faster hashlib.sha256 / npm sha512!) */
+                        if (is_mem) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                            eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6F); eb_u8(&eb, 0xD0); /* movdqa xmm2, xmm0 */
+                        } else {
+                            em_movdqu_ld(&eb, 2, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                        }
+                        em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
+                        if (di->sub == 3u) em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)offsetof(AotState, xmm)); /* implicit XMM0 for SHA256RNDS2 */
+                        if (di->sub == 6u) { /* SHA1RNDS4 (0F 3A CC CA imm8) */
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, 0xCC); eb_u8(&eb, 0xCA); eb_u8(&eb, (uint8_t)di->imm);
+                        } else { /* 0F 38 C8..CD CA */
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0x38); eb_u8(&eb, (uint8_t)(0xC8u + di->sub)); eb_u8(&eb, 0xCA);
+                        }
+                        em_movdqu_st(&eb, HR_RBP, xoff_d, 1);
+                        dyn_emit_mark_xmm_dirty(&eb);
+                        break;
+                    }
+                    if (is_mem) dyn_emit_ea(&eb, di, HR_R9);
                     else em_mov_ri32(&eb, HR_R9, 0u);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-                    uint8_t aop = (di->sub & 0x100u) ? DYN_AUX_AES : DYN_AUX_SHA;
-                    uint64_t pk = (uint64_t)aop | (((uint64_t)di->sub & 0xFFu) << 8) | ((uint64_t)is_mem << 16) |
+                    uint64_t pk = (uint64_t)DYN_AUX_SHA | (((uint64_t)di->sub & 0xFFu) << 8) | ((uint64_t)is_mem << 16) |
                                   ((uint64_t)di->dst << 24) | ((uint64_t)di->src << 32) | (((uint64_t)di->imm & 0xFFu) << 40);
                     em_mov_ri64(&eb, HR_R8, pk);
+                    em_save_vol_pinned(&eb);
                     em_call_helper(&eb, DYN_H_AUX);
+                    em_load_vol_pinned(&eb);
                     em_test_rr(&eb, 4, HR_RAX, HR_RAX);
                     uint32_t jerr = em_jcc_rel32(&eb, 5);
                     if (ncold >= DYN_MAX_COLD) goto fail_emit;
@@ -5075,6 +6221,192 @@ retry_emit:
                     __builtin_memset(sf, 0, sizeof(*sf));
                     sf->kind = 8; sf->steps_pre = idx; sf->steps_post = (uint16_t)(idx + 1u);
                     sf->jcc_off = jerr; sf->ins_va = ins_va; sf->smc_va = next_va;
+                    break;
+                }
+                case DOP_SSE_PCMPSTR: {
+                    /* Native SSE4.2 PCMPESTRM/I & PCMPISTRM/I (eliminates 3.8M fallbacks in python-scan!) */
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                    } else {
+                        em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u));
+                    if (di->sub <= 1u) {
+                        em_get_gr(&eb, HR_RAX, 0, w, 0);
+                        em_get_gr(&eb, HR_RDX, 2, w, 0);
+                    }
+                    eb_u8(&eb, 0x66);
+                    if (di->sub <= 1u && w == 8) eb_u8(&eb, 0x48);
+                    eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, (uint8_t)(0x60u + di->sub)); eb_u8(&eb, 0xC8); eb_u8(&eb, (uint8_t)di->imm);
+                    if (di->sub & 1u) {
+                        /* PCMP*STRI writes ECX (zero-extended 64b); em_put_gr emits pure MOV -> preserves flags! */
+                        em_put_gr(&eb, 1, HR_RCX, 8, 0);
+                        if (!dead) em_save_flags_arith(&eb);
+                    } else {
+                        /* PCMP*STRM writes XMM0; movdqu preserves flags; save flags BEFORE mark_xmm_dirty! */
+                        em_movdqu_st(&eb, HR_RBP, (int32_t)offsetof(AotState, xmm), 0);
+                        if (!dead) em_save_flags_arith(&eb);
+                        dyn_emit_mark_xmm_dirty(&eb);
+                    }
+                    break;
+                }
+                case DOP_MXCSR: {
+                    dyn_emit_ea(&eb, di, HR_R8);
+                    if (di->sub == 3u) { /* STMXCSR m32 */
+                        em_ld32(&eb, HR_R9, HR_RBP, (int32_t)offsetof(AotState, mxcsr));
+                        if (!dyn_emit_write(&eb, colds, &ncold, 4, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
+                    } else { /* LDMXCSR m32: check reserved bits (~0xFFBF) -> exact #GP via C# fallback */
+                        if (!dyn_emit_read(&eb, colds, &ncold, 4, ins_va, idx)) goto fail_emit;
+                        em_test32_ri(&eb, HR_RAX, ~0xFFBFu);
+                        uint32_t jbad = em_jcc_rel32(&eb, 5);
+                        if (ncold >= DYN_MAX_COLD) goto fail_emit;
+                        DynColdFixup *mf = &colds[ncold++];
+                        __builtin_memset(mf, 0, sizeof(*mf));
+                        mf->kind = 4; mf->w = AOT_EXIT_FALLBACK; mf->steps_pre = idx; mf->jcc_off = jbad; mf->ins_va = ins_va;
+                        em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, mxcsr), HR_RAX);
+                    }
+                    break;
+                }
+                case DOP_SSE_EXTR_INSR: {
+                    int is_mem = (di->flags & DF_MEM) != 0;
+                    if (di->sub == 0u || di->sub == 5u || di->sub == 6u) { /* PINSRW / PINSRB / PINSRD/Q */
+                        int rw = (di->sub == 0u) ? (is_mem ? 2 : 4) : (di->sub == 5u) ? (is_mem ? 1 : 4) : w;
+                        if (is_mem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, rw, ins_va, idx)) goto fail_emit; }
+                        else em_get_gr(&eb, HR_RAX, di->src, rw, 0);
+                        int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                        em_movdqu_ld(&eb, 0, HR_RBP, xoff_d);
+                        eb_u8(&eb, 0x66);
+                        if (di->sub == 6u && w == 8) eb_u8(&eb, 0x48);
+                        eb_u8(&eb, 0x0F);
+                        if (di->sub == 0u) { eb_u8(&eb, 0xC4); }
+                        else { eb_u8(&eb, 0x3A); eb_u8(&eb, di->sub == 5u ? 0x20u : 0x22u); }
+                        eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)di->imm);
+                        em_movdqu_st(&eb, HR_RBP, xoff_d, 0);
+                        dyn_emit_mark_xmm_dirty(&eb);
+                    } else { /* PEXTRW(C5), PEXTRB(3A14), PEXTRW(3A15), PEXTRD/Q(3A16) */
+                        int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
+                        em_movdqu_ld(&eb, 0, HR_RBP, xoff_s);
+                        eb_u8(&eb, 0x66);
+                        if (di->sub == 4u && w == 8) eb_u8(&eb, 0x48);
+                        eb_u8(&eb, 0x0F);
+                        if (di->sub == 1u) { eb_u8(&eb, 0xC5); }
+                        else { eb_u8(&eb, 0x3A); eb_u8(&eb, di->sub == 2u ? 0x14u : (di->sub == 3u ? 0x15u : 0x16u)); }
+                        eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)di->imm);
+                        if (is_mem) {
+                            int ww = (di->sub == 2u) ? 1 : (di->sub == 3u) ? 2 : w;
+                            em_mov64_rr(&eb, HR_R9, HR_RAX);
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_write(&eb, colds, &ncold, ww, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
+                        } else {
+                            int gw = (di->sub == 4u) ? w : 8;
+                            em_put_gr(&eb, di->dst, HR_RAX, gw, 0);
+                        }
+                    }
+                    break;
+                }
+                case DOP_SSE_CMPFP: {
+                    if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                    dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (di->sub <= 1u) {
+                            if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        } else {
+                            if (!dyn_emit_read(&eb, colds, &ncold, di->sub == 3u ? 8 : 4, ins_va, idx)) goto fail_emit;
+                            eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                        }
+                    } else {
+                        em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
+                    if (di->sub == 1u) eb_u8(&eb, 0x66);
+                    else if (di->sub == 2u) eb_u8(&eb, 0xF3);
+                    else if (di->sub == 3u) eb_u8(&eb, 0xF2);
+                    eb_u8(&eb, 0x0F); eb_u8(&eb, 0xC2); eb_u8(&eb, 0xC8); eb_u8(&eb, (uint8_t)di->imm);
+                    em_movdqu_st(&eb, HR_RBP, xoff_d, 1);
+                    dyn_emit_mark_xmm_dirty(&eb);
+                    break;
+                }
+                case DOP_SSE_CVT2: {
+                    if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                    dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    int is_m8 = (di->sub == 0u || di->sub == 7u);
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (is_m8) {
+                            if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
+                            eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                        } else {
+                            if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        }
+                    } else {
+                        em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    if (di->sub == 1u || di->sub == 3u || di->sub == 5u) eb_u8(&eb, 0x66);
+                    else if (di->sub == 4u || di->sub == 7u) eb_u8(&eb, 0xF3);
+                    else if (di->sub == 6u) eb_u8(&eb, 0xF2);
+                    eb_u8(&eb, 0x0F);
+                    eb_u8(&eb, (di->sub <= 1u) ? 0x5Au : (di->sub <= 4u) ? 0x5Bu : 0xE6u);
+                    eb_u8(&eb, 0xC0);
+                    em_movdqu_st(&eb, HR_RBP, xoff_d, 0);
+                    dyn_emit_mark_xmm_dirty(&eb);
+                    break;
+                }
+                case DOP_SSE_ROUND: {
+                    if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                    dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (di->sub <= 1u) {
+                            if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        } else {
+                            if (!dyn_emit_read(&eb, colds, &ncold, di->sub == 3u ? 8 : 4, ins_va, idx)) goto fail_emit;
+                            eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                        }
+                    } else {
+                        em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
+                    eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, (uint8_t)(0x08u + di->sub)); eb_u8(&eb, 0xC8); eb_u8(&eb, (uint8_t)di->imm);
+                    em_movdqu_st(&eb, HR_RBP, xoff_d, 1);
+                    dyn_emit_mark_xmm_dirty(&eb);
+                    break;
+                }
+                case DOP_SSE_PMOVX: {
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    uint8_t s3 = (uint8_t)di->sub;
+                    int nb = (s3 == 0x20u || s3 == 0x30u || s3 == 0x23u || s3 == 0x33u || s3 == 0x25u || s3 == 0x35u) ? 8
+                           : (s3 == 0x21u || s3 == 0x31u || s3 == 0x24u || s3 == 0x34u) ? 4 : 2;
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_read(&eb, colds, &ncold, nb, ins_va, idx)) goto fail_emit;
+                        eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                    } else {
+                        em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x38); eb_u8(&eb, s3); eb_u8(&eb, 0xC0);
+                    em_movdqu_st(&eb, HR_RBP, xoff_d, 0);
+                    dyn_emit_mark_xmm_dirty(&eb);
+                    break;
+                }
+                case DOP_SSE_BLENDV: {
+                    int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
+                    if (di->flags & DF_MEM) {
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
+                        eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6F); eb_u8(&eb, 0xD0); /* movdqa xmm2, xmm0 */
+                    } else {
+                        em_movdqu_ld(&eb, 2, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u));
+                    }
+                    em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)offsetof(AotState, xmm));
+                    em_movdqu_ld(&eb, 1, HR_RBP, xoff_d);
+                    eb_u8(&eb, 0x66); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x38); eb_u8(&eb, (uint8_t)di->sub); eb_u8(&eb, 0xCA);
+                    em_movdqu_st(&eb, HR_RBP, xoff_d, 1);
+                    dyn_emit_mark_xmm_dirty(&eb);
                     break;
                 }
                 case DOP_SSE_PACKED: {
@@ -5090,7 +6422,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else if (di->sub & 0x200u) { /* 66/F2/F3 0F 70 xmm, xmm/m128, imm8 */
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->dst)) goto fail_emit;
                         } else {
                             int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
@@ -5104,7 +6436,7 @@ retry_emit:
                         dyn_emit_mark_xmm_dirty(&eb);
                     } else {
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->src)) goto fail_emit;
                         } else {
                             int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
@@ -5136,7 +6468,7 @@ retry_emit:
                     }
                     int32_t xoff_d = (int32_t)(offsetof(AotState, xmm) + (size_t)di->dst * 16u);
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
+                        dyn_emit_ea(&eb, di, HR_R8);
                         if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 1, di->src)) goto fail_emit;
                     } else {
                         int32_t xoff_s = (int32_t)(offsetof(AotState, xmm) + (size_t)di->src * 16u);
@@ -5152,7 +6484,7 @@ retry_emit:
                 }
                 case DOP_VZERO: {
                     if (!v3_on) {
-                        dyn_emit_exit_const(&eb, ins_va, idx, AOT_EXIT_FALLBACK);
+                        dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
                         break;
                     }
                     /* Zero ymmh (256B = 8 ymm) and optionally xmm (256B = 8 ymm) via AVX2 (preserves pinned HR_RDI!) */
@@ -5174,7 +6506,7 @@ retry_emit:
                 }
                 case DOP_VEX: {
                     if (!v3_on) {
-                        dyn_emit_exit_const(&eb, ins_va, idx, AOT_EXIT_FALLBACK);
+                        dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
                         break;
                     }
                     uint64_t desc = (uint64_t)di->imm;
@@ -5187,51 +6519,128 @@ retry_emit:
                     uint32_t vvvv = (uint32_t)((desc >> 20) & 15u);
                     uint32_t vrm  = (uint32_t)((desc >> 24) & 15u);
                     uint32_t vim8 = (uint32_t)((desc >> 28) & 0xFFu);
-                    /* Fast inline BMI2 SHLX/SARX/SHRX, RORX & BMI1 ANDN (zero C call!) */
+                    /* Fast inline BMI1/BMI2: SHLX/SARX/SHRX, RORX, ANDN, BLSR/BLSMSK/BLSI, BZHI/PEXT/PDEP, MULX, BEXTR (zero C call!) */
+                    uint32_t vsub3 = (uint32_t)((desc >> 36) & 7u);
                     if (!vL && map == 2u && vop == 0xF7u && (pp == 1u || pp == 2u || pp == 3u)) {
                         int bw = vW ? 8 : 4;
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
-                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R10)) goto fail_emit;
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
                         } else {
-                            em_get_gr(&eb, HR_R10, (int)vrm, bw, 0);
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
                         }
                         em_get_gr(&eb, HR_RCX, (int)vvvv, bw, 0);
-                        /* VEX.LZ.pp.0F38.W F7 /r -> shlx/sarx/shrx rdx/edx, r10/r10d, rcx/ecx */
+                        /* VEX.LZ.pp.0F38.W F7 /r -> shlx/sarx/shrx rdx/edx, r9/r9d, rcx/ecx */
                         eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
                         eb_u8(&eb, (uint8_t)((vW << 7) | 0x70u | pp));
-                        eb_u8(&eb, 0xF7); eb_u8(&eb, 0xD2);
+                        eb_u8(&eb, 0xF7); eb_u8(&eb, 0xD1);
                         em_put_gr(&eb, (int)vreg, HR_RDX, bw, 0);
+                        break;
+                    }
+                    if (!vL && map == 2u && vop == 0xF7u && pp == 0u) { /* BMI1 BEXTR */
+                        int bw = vW ? 8 : 4;
+                        if (di->flags & DF_MEM) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
+                        } else {
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
+                        }
+                        em_get_gr(&eb, HR_RCX, (int)vvvv, bw, 0);
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
+                        eb_u8(&eb, (uint8_t)((vW << 7) | 0x70u));
+                        eb_u8(&eb, 0xF7); eb_u8(&eb, 0xD1);
+                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0x94); eb_u8(&eb, 0xC0); /* setz al */
+                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC0);
+                        em_shift_ri(&eb, 0, 4, HR_RAX, 6);
+                        em_update_rflags(&eb, 0x8D5u, HR_RAX);
+                        em_put_gr(&eb, (int)vreg, HR_RDX, bw, 0);
+                        break;
+                    }
+                    if (!vL && map == 2u && vop == 0xF3u && pp == 0u && vsub3 >= 1u && vsub3 <= 3u) { /* BMI1 BLSR/BLSMSK/BLSI */
+                        int bw = vW ? 8 : 4;
+                        if (di->flags & DF_MEM) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
+                        } else {
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
+                        }
+                        /* VEX.LZ.0F38.W F3 /sub3 -> blsr/blsmsk/blsi rdx/edx, r9/r9d (vvvv=rdx=2 -> ~2=1101 -> 0x68) */
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
+                        eb_u8(&eb, (uint8_t)((vW << 7) | 0x68u));
+                        eb_u8(&eb, 0xF3); eb_u8(&eb, (uint8_t)(0xC1u | (vsub3 << 3)));
+                        eb_u8(&eb, 0x9F); /* lahf -> captures SF|ZF|CF! */
+                        eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xCC);
+                        em_alu_ri(&eb, 0, 4, HR_RCX, 0xC1); /* SF|ZF|CF (clears OF/AF/PF) */
+                        em_update_rflags(&eb, 0x8D5u, HR_RCX);
+                        em_put_gr(&eb, (int)vvvv, HR_RDX, bw, 0);
+                        break;
+                    }
+                    if (!vL && map == 2u && vop == 0xF5u && (pp == 0u || pp == 2u || pp == 3u)) { /* BMI2 BZHI / PEXT / PDEP */
+                        int bw = vW ? 8 : 4;
+                        if (di->flags & DF_MEM) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
+                        } else {
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
+                        }
+                        em_get_gr(&eb, HR_RCX, (int)vvvv, bw, 0);
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
+                        eb_u8(&eb, (uint8_t)((vW << 7) | 0x70u | pp));
+                        eb_u8(&eb, 0xF5); eb_u8(&eb, 0xD1);
+                        if (pp == 0u) {
+                            eb_u8(&eb, 0x9F);
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xCC);
+                            em_alu_ri(&eb, 0, 4, HR_RCX, 0xC1);
+                            em_update_rflags(&eb, 0x8D5u, HR_RCX);
+                        }
+                        em_put_gr(&eb, (int)vreg, HR_RDX, bw, 0);
+                        break;
+                    }
+                    if (!vL && map == 2u && vop == 0xF6u && pp == 3u) { /* BMI2 MULX */
+                        int bw = vW ? 8 : 4;
+                        if (di->flags & DF_MEM) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
+                        } else {
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
+                        }
+                        em_get_gr(&eb, HR_RDX, 2, bw, 0);
+                        /* mulx rax/eax, rcx/ecx, r9/r9d (reg=rax=0, vvvv=rcx=1 -> ~1=1110 -> 0x70|3=0x73) */
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
+                        eb_u8(&eb, (uint8_t)((vW << 7) | 0x73u));
+                        eb_u8(&eb, 0xF6); eb_u8(&eb, 0xC1);
+                        em_put_gr(&eb, (int)vvvv, HR_RCX, bw, 0);
+                        em_put_gr(&eb, (int)vreg, HR_RAX, bw, 0);
                         break;
                     }
                     if (!vL && map == 3u && pp == 3u && vop == 0xF0u) { /* BMI2 RORX */
                         int bw = vW ? 8 : 4;
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
-                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R10)) goto fail_emit;
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
                         } else {
-                            em_get_gr(&eb, HR_R10, (int)vrm, bw, 0);
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
                         }
-                        /* VEX.LZ.F2.0F3A.W F0 /r ib -> rorx rdx/edx, r10/r10d, imm8 */
+                        /* VEX.LZ.F2.0F3A.W F0 /r ib -> rorx rdx/edx, r9/r9d, imm8 */
                         eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC3);
                         eb_u8(&eb, (uint8_t)((vW << 7) | 0x7Bu));
-                        eb_u8(&eb, 0xF0); eb_u8(&eb, 0xD2); eb_u8(&eb, (uint8_t)vim8);
+                        eb_u8(&eb, 0xF0); eb_u8(&eb, 0xD1); eb_u8(&eb, (uint8_t)vim8);
                         em_put_gr(&eb, (int)vreg, HR_RDX, bw, 0);
                         break;
                     }
                     if (!vL && map == 2u && pp == 0u && vop == 0xF2u) { /* BMI1 ANDN */
                         int bw = vW ? 8 : 4;
                         if (di->flags & DF_MEM) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
-                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R10)) goto fail_emit;
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read_to(&eb, colds, &ncold, bw, ins_va, idx, HR_R9)) goto fail_emit;
                         } else {
-                            em_get_gr(&eb, HR_R10, (int)vrm, bw, 0);
+                            em_get_gr(&eb, HR_R9, (int)vrm, bw, 0);
                         }
                         em_get_gr(&eb, HR_RCX, (int)vvvv, bw, 0);
-                        /* VEX.LZ.0F38.W F2 /r -> andn rdx/edx, rcx/ecx, r10/r10d */
+                        /* VEX.LZ.0F38.W F2 /r -> andn rdx/edx, rcx/ecx, r9/r9d */
                         eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC2);
                         eb_u8(&eb, (uint8_t)((vW << 7) | 0x70u));
-                        eb_u8(&eb, 0xF2); eb_u8(&eb, 0xD2);
+                        eb_u8(&eb, 0xF2); eb_u8(&eb, 0xD1);
                         /* Exact SF|ZF (clears CF/PF/AF/OF matching dyn_vex_helper) */
                         eb_u8(&eb, 0x0F); eb_u8(&eb, 0x98); eb_u8(&eb, 0xC0); /* sets al */
                         eb_u8(&eb, 0x0F); eb_u8(&eb, 0x94); eb_u8(&eb, 0xC4); /* setz ah */
@@ -5240,8 +6649,7 @@ retry_emit:
                         em_shift_ri(&eb, 0, 4, HR_RAX, 7);
                         em_shift_ri(&eb, 0, 4, HR_RCX, 6);
                         em_alu_rr(&eb, 4, 1, HR_RAX, HR_RCX);
-                        em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                        em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                        em_update_rflags(&eb, 0x8D5u, HR_RAX);
                         em_put_gr(&eb, (int)vreg, HR_RDX, bw, 0);
                         break;
                     }
@@ -5255,7 +6663,7 @@ retry_emit:
                             int32_t xoff_reg = (int32_t)(offsetof(AotState, xmm)  + (size_t)vreg * 16u);
                             int32_t yoff_reg = (int32_t)(offsetof(AotState, ymmh) + (size_t)vreg * 16u);
                             if (!is_st && is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read(&eb, colds, &ncold, is_d ? 8 : 4, ins_va, idx)) goto fail_emit;
                                 em_st64(&eb, HR_RBP, xoff_reg, HR_RAX);
                                 em_mov_ri32(&eb, HR_RCX, 0u);
@@ -5264,7 +6672,7 @@ retry_emit:
                                 em_st64(&eb, HR_RBP, yoff_reg + 8, HR_RCX);
                                 dyn_emit_mark_ymm_dirty(&eb);
                             } else if (is_st && is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (is_d) em_ld64(&eb, HR_R9, HR_RBP, xoff_reg);
                                 else      em_ld32(&eb, HR_R9, HR_RBP, xoff_reg);
                                 if (!dyn_emit_write(&eb, colds, &ncold, is_d ? 8 : 4, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
@@ -5297,7 +6705,7 @@ retry_emit:
                         if (!is_st) {
                             if (vL) {
                                 if (is_vmem) {
-                                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                    dyn_emit_ea(&eb, di, HR_R8);
                                     if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, aligned)) goto fail_emit;
                                 } else {
                                     em_ymm_ld(&eb, 0, (int)vrm);
@@ -5306,7 +6714,7 @@ retry_emit:
                                 em_vzeroupper(&eb);
                             } else {
                                 if (is_vmem) {
-                                    dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                    dyn_emit_ea(&eb, di, HR_R8);
                                     if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, aligned, (int)vreg)) goto fail_emit;
                                 } else {
                                     em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
@@ -5315,13 +6723,13 @@ retry_emit:
                             }
                         } else if (is_vmem) {
                             if (vL) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 em_ymm_ld(&eb, 0, (int)vreg);
                                 if (!dyn_emit_write32(&eb, colds, &ncold, ins_va, next_va, idx, aligned)) goto fail_emit;
                                 em_vzeroupper(&eb);
                             } else {
                                 em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vreg * 16u));
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_write16(&eb, colds, &ncold, ins_va, next_va, idx, aligned, (int)vreg)) goto fail_emit;
                             }
                         } else {
@@ -5336,7 +6744,7 @@ retry_emit:
                         int32_t yoff_reg = (int32_t)(offsetof(AotState, ymmh) + (size_t)vreg * 16u);
                         if (vop == 0x6Eu) {
                             int bw = vW ? 8 : 4;
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, bw, ins_va, idx)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, bw, ins_va, idx)) goto fail_emit; }
                             else em_get_gr(&eb, HR_RAX, (int)vrm, bw, 0);
                             em_st64(&eb, HR_RBP, xoff_reg, HR_RAX);
                             em_mov_ri32(&eb, HR_RCX, 0u);
@@ -5347,7 +6755,7 @@ retry_emit:
                         } else if (vop == 0x7Eu && pp == 1u) {
                             int bw = vW ? 8 : 4;
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (bw == 8) em_ld64(&eb, HR_R9, HR_RBP, xoff_reg); else em_ld32(&eb, HR_R9, HR_RBP, xoff_reg);
                                 if (!dyn_emit_write(&eb, colds, &ncold, bw, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                             } else {
@@ -5355,7 +6763,7 @@ retry_emit:
                                 em_put_gr(&eb, (int)vrm, HR_RAX, bw, 0);
                             }
                         } else if (vop == 0x7Eu && pp == 2u) {
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit; }
                             else em_ld64(&eb, HR_RAX, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             em_st64(&eb, HR_RBP, xoff_reg, HR_RAX);
                             em_mov_ri32(&eb, HR_RCX, 0u);
@@ -5365,7 +6773,7 @@ retry_emit:
                             dyn_emit_mark_ymm_dirty(&eb);
                         } else { /* 0xD6 pp=1 */
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 em_ld64(&eb, HR_R9, HR_RBP, xoff_reg);
                                 if (!dyn_emit_write(&eb, colds, &ncold, 8, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
                             } else {
@@ -5399,7 +6807,7 @@ retry_emit:
                         dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
                         int is_sd = (pp == 1u);
                         if (is_vmem) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, is_sd ? 8 : 4, ins_va, idx)) goto fail_emit;
                             eb_u8(&eb, 0x66); eb_u8(&eb, 0x48); eb_u8(&eb, 0x0F); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
                         } else {
@@ -5411,12 +6819,126 @@ retry_emit:
                         eb_u8(&eb, 0x9F);
                         eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC4);
                         em_alu_ri(&eb, 0, 4, HR_RAX, 0x45);
-                        em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                        em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                        em_update_rflags(&eb, 0x8D5u, HR_RAX);
+                        break;
+                    }
+                    if (map == 1u && !vL && (pp == 2u || pp == 3u) &&
+                        (vop == 0x51u || vop == 0x58u || vop == 0x59u || vop == 0x5Cu || vop == 0x5Du || vop == 0x5Eu || vop == 0x5Fu ||
+                         vop == 0x2Au || vop == 0x2Cu || vop == 0x2Du || vop == 0x5Au || vop == 0xC2u)) {
+                        /* Fast inline VEX Scalar FP & Converts (eliminates millions of V8 JS double dyn_vex_helper calls!) */
+                        if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                        dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                        int is_d = (pp == 3u);
+                        if (vop == 0x2Au) { /* VCVTSI2SS/SD */
+                            int bw = vW ? 8 : 4;
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, bw, ins_va, idx)) goto fail_emit; }
+                            else em_get_gr(&eb, HR_RAX, (int)vrm, bw, 0);
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, (uint8_t)((vW << 7) | 0x70u | pp)); eb_u8(&eb, 0x2A); eb_u8(&eb, 0xC0);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        } else if (vop == 0x2Cu || vop == 0x2Du) { /* VCVTT/CVT SS/SD -> SI */
+                            int bw = vW ? 8 : 4;
+                            if (is_vmem) {
+                                dyn_emit_ea(&eb, di, HR_R8);
+                                if (!dyn_emit_read(&eb, colds, &ncold, is_d ? 8 : 4, ins_va, idx)) goto fail_emit;
+                                eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                            } else {
+                                em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            }
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, (uint8_t)((vW << 7) | 0x78u | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            em_put_gr(&eb, (int)vreg, HR_RAX, bw, 0);
+                        } else { /* 51/58/59/5C/5D/5E/5F/5A/C2: v<op>ss/sd xmm0, xmm1, xmm0 [, imm8] */
+                            if (is_vmem) {
+                                dyn_emit_ea(&eb, di, HR_R8);
+                                if (!dyn_emit_read(&eb, colds, &ncold, is_d ? 8 : 4, ins_va, idx)) goto fail_emit;
+                                eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                            } else {
+                                em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            }
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xF0u | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            if (vop == 0xC2u) eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        }
+                        break;
+                    }
+                    if (map == 1u && !vL && pp == 1u && (vop == 0xC4u || (vop == 0xC5u && !is_vmem))) { /* VPINSRW / VPEXTRW */
+                        if (vop == 0xC4u) {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, 2, ins_va, idx)) goto fail_emit; }
+                            else em_get_gr(&eb, HR_RAX, (int)vrm, 4, 0);
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, 0xF1); eb_u8(&eb, 0xC4); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        } else {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, 0xF9); eb_u8(&eb, 0xC5); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_put_gr(&eb, (int)vreg, HR_RAX, 8, 0);
+                        }
+                        break;
+                    }
+                    if (map == 1u && ((vop == 0x5Au && pp <= 1u) || (vop == 0x5Bu && pp <= 2u) || (vop == 0xE6u && pp >= 1u))) {
+                        /* Fast inline VEX packed/half FP<->INT converts (VCVTPS2PD/PD2PS/DQ2PS/PS2DQ/TTPS2DQ/TTPD2DQ/PD2DQ/DQ2PD) */
+                        if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                        dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                        int half_in = (vop == 0x5Au && pp == 0u) || (vop == 0xE6u && pp == 2u);
+                        int xmm_out = !vL || (vop == 0x5Au && pp == 1u) || (vop == 0xE6u && (pp == 1u || pp == 3u));
+                        if (half_in) {
+                            if (vL) {
+                                if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                                else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            } else {
+                                if (is_vmem) {
+                                    dyn_emit_ea(&eb, di, HR_R8);
+                                    if (!dyn_emit_read(&eb, colds, &ncold, 8, ins_va, idx)) goto fail_emit;
+                                    eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                                } else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            }
+                        } else if (vL) {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
+                            else em_ymm_ld(&eb, 0, (int)vrm);
+                        } else {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                        }
+                        eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xF8u | (vL << 2) | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                        if (xmm_out) {
+                            if (vL) em_vzeroupper(&eb);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        } else {
+                            em_ymm_st(&eb, (int)vreg, 0);
+                            em_vzeroupper(&eb);
+                        }
+                        break;
+                    }
+                    if (map == 1u && vop == 0x70u && pp >= 1u) { /* VPSHUFD / VPSHUFLW / VPSHUFHW */
+                        if (vL) {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
+                            else em_ymm_ld(&eb, 0, (int)vrm);
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xFCu | pp)); eb_u8(&eb, 0x70); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb);
+                        } else {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xF8u | pp)); eb_u8(&eb, 0x70); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        }
+                        break;
+                    }
+                    if (map == 1u && pp == 1u && (vop == 0x71u || vop == 0x72u || vop == 0x73u) && !is_vmem) { /* VPSRL/A/L imm8 */
+                        if (vL) {
+                            em_ymm_ld(&eb, 0, (int)vrm);
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, 0xFD); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, (uint8_t)(0xC0u | (vsub3 << 3))); eb_u8(&eb, (uint8_t)vim8);
+                            em_ymm_st(&eb, (int)vvvv, 0); em_vzeroupper(&eb);
+                        } else {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, 0xF9); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, (uint8_t)(0xC0u | (vsub3 << 3))); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vvvv, 0);
+                        }
                         break;
                     }
                     if (map == 1u &&
-                        ((pp <= 1u && (vop == 0x54u || vop == 0x55u || vop == 0x56u || vop == 0x57u)) ||
+                        ((pp <= 1u && (vop == 0x14u || vop == 0x15u || vop == 0x51u || (vop >= 0x54u && vop <= 0x59u) ||
+                                       (vop >= 0x5Cu && vop <= 0x5Fu) || vop == 0xC2u || vop == 0xC6u)) ||
                          (pp == 1u && (vop == 0xDBu || vop == 0xDFu || vop == 0xEBu || vop == 0xEFu ||
                           (vop >= 0x60u && vop <= 0x6Du) || vop == 0x74u || vop == 0x75u || vop == 0x76u ||
                           vop == 0xD4u || vop == 0xDAu || vop == 0xDEu || vop == 0xEAu || vop == 0xEEu ||
@@ -5431,27 +6953,154 @@ retry_emit:
                             dyn_emit_mark_ymm_dirty(&eb);
                             break;
                         }
+                        int need_mx = (pp <= 1u) && (vop == 0x51u || vop == 0x58u || vop == 0x59u || vop == 0x5Cu || vop == 0x5Du || vop == 0x5Eu || vop == 0x5Fu || vop == 0xC2u);
+                        if (need_mx) {
+                            if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                            dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                        }
+                        int is_unary = (vop == 0x51u);
+                        int has_vi = (vop == 0xC2u || vop == 0xC6u);
                         if (vL) {
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit;
                             } else {
                                 em_ymm_ld(&eb, 0, (int)vrm);
                             }
-                            em_ymm_ld(&eb, 1, (int)vvvv);
-                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xF4u | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            if (!is_unary) em_ymm_ld(&eb, 1, (int)vvvv);
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)((is_unary ? 0xFCu : 0xF4u) | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            if (has_vi) eb_u8(&eb, (uint8_t)vim8);
                             em_ymm_st(&eb, (int)vreg, 0);
                             em_vzeroupper(&eb);
                         } else {
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit;
                             } else {
                                 em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             }
-                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
-                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)(0xF0u | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            if (!is_unary) em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC5); eb_u8(&eb, (uint8_t)((is_unary ? 0xF8u : 0xF0u) | pp)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            if (has_vi) eb_u8(&eb, (uint8_t)vim8);
                             em_xmm_vex_st(&eb, (int)vreg, 0);
+                        }
+                        break;
+                    }
+                    if (map == 2u && !vL && pp == 1u && vop >= 0x99u && vop <= 0xBFu &&
+                        ((vop & 0x0Fu) == 9u || (vop & 0x0Fu) == 0xBu || (vop & 0x0Fu) == 0xDu || (vop & 0x0Fu) == 0xFu)) {
+                        /* Fast inline Scalar FMA3 (VFMADD/SUB/NMADD/NMSUB 132/213/231 SS/SD) */
+                        if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                        dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                        if (is_vmem) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_read(&eb, colds, &ncold, vW ? 8 : 4, ins_va, idx)) goto fail_emit;
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                        } else {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                        }
+                        em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                        em_movdqu_ld(&eb, 2, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vreg * 16u));
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, (uint8_t)((vW << 7) | 0x71u)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xD0);
+                        em_xmm_vex_st(&eb, (int)vreg, 2);
+                        break;
+                    }
+                    if (map == 2u && pp == 1u && ((vop >= 0x20u && vop <= 0x25u) || (vop >= 0x30u && vop <= 0x35u))) { /* VPMOVSX/ZX */
+                        uint32_t nb = (vop == 0x20u || vop == 0x30u || vop == 0x23u || vop == 0x33u || vop == 0x25u || vop == 0x35u) ? (vL ? 16u : 8u)
+                                    : (vop == 0x21u || vop == 0x31u || vop == 0x24u || vop == 0x34u) ? (vL ? 8u : 4u) : (vL ? 4u : 2u);
+                        if (is_vmem) {
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (nb == 16u) {
+                                if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit;
+                            } else {
+                                if (!dyn_emit_read(&eb, colds, &ncold, (int)nb, ins_va, idx)) goto fail_emit;
+                                eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                            }
+                        } else {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                        }
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, (uint8_t)(0x79u | (vL << 2))); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                        if (vL) { em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb); }
+                        else em_xmm_vex_st(&eb, (int)vreg, 0);
+                        break;
+                    }
+                    if (map == 2u && pp == 1u &&
+                        (vop == 0x29u || vop == 0x37u || (vop >= 0x38u && vop <= 0x40u) || vop == 0x45u || vop == 0x46u || vop == 0x47u)) {
+                        /* Fast inline AVX2 0F38 packed integer ALU (VPCMPEQQ/GTQ, VPMIN/MAX, VPMULLD, VPSRLV/RAV/LLV) */
+                        uint8_t wbit = (vop >= 0x45u && vop <= 0x47u) ? (uint8_t)(vW << 7) : 0u;
+                        if (vL) {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
+                            else em_ymm_ld(&eb, 0, (int)vrm);
+                            em_ymm_ld(&eb, 1, (int)vvvv);
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, (uint8_t)(wbit | 0x75u)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb);
+                        } else {
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, (uint8_t)(wbit | 0x71u)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        }
+                        break;
+                    }
+                    if (map == 3u && pp == 1u && !vL && (vop == 0x14u || vop == 0x15u || vop == 0x16u || vop == 0x20u || vop == 0x22u || vop == 0x44u || vop == 0x0Au || vop == 0x0Bu)) {
+                        if (vop == 0x14u || vop == 0x15u || vop == 0x16u) { /* VPEXTRB/W/D/Q */
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vreg * 16u));
+                            uint8_t wbit = (vop == 0x16u && vW) ? 0x80u : 0u;
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, (uint8_t)(wbit | 0x79u)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            if (is_vmem) {
+                                int ww = (vop == 0x14u) ? 1 : (vop == 0x15u) ? 2 : (vW ? 8 : 4);
+                                em_mov64_rr(&eb, HR_R9, HR_RAX);
+                                dyn_emit_ea(&eb, di, HR_R8);
+                                if (!dyn_emit_write(&eb, colds, &ncold, ww, ins_va, next_va, idx, 0, next_va)) goto fail_emit;
+                            } else {
+                                int gw = (vop == 0x16u) ? (vW ? 8 : 4) : 8;
+                                em_put_gr(&eb, (int)vrm, HR_RAX, gw, 0);
+                            }
+                        } else if (vop == 0x20u || vop == 0x22u) { /* VPINSRB/D/Q */
+                            int rw = (vop == 0x20u) ? (is_vmem ? 1 : 4) : (vW ? 8 : 4);
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read(&eb, colds, &ncold, rw, ins_va, idx)) goto fail_emit; }
+                            else em_get_gr(&eb, HR_RAX, (int)vrm, rw, 0);
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            uint8_t wbit = (vop == 0x22u && vW) ? 0x80u : 0u;
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, (uint8_t)(wbit | 0x71u)); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        } else if (vop == 0x44u) { /* VPCLMULQDQ */
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, 0x71); eb_u8(&eb, 0x44); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        } else { /* VROUNDSS / VROUNDSD */
+                            if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
+                            dyn_emit_mxcsr_guard(&eb, colds, &ncold, ins_va, idx);
+                            if (is_vmem) {
+                                dyn_emit_ea(&eb, di, HR_R8);
+                                if (!dyn_emit_read(&eb, colds, &ncold, vop == 0x0Bu ? 8 : 4, ins_va, idx)) goto fail_emit;
+                                eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0);
+                            } else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
+                            eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, 0x71); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
+                            em_xmm_vex_st(&eb, (int)vreg, 0);
+                        }
+                        break;
+                    }
+                    if (map == 3u && pp == 1u && vL && (vop == 0x18u || vop == 0x38u)) { /* VINSERTF128/I128 */
+                        if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                        else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
+                        em_ymm_ld(&eb, 1, (int)vvvv);
+                        eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, 0x75); eb_u8(&eb, (uint8_t)vop); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)(vim8 & 1u));
+                        em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb);
+                        break;
+                    }
+                    if (map == 3u && pp == 1u && vL && (vop == 0x19u || vop == 0x39u) && (!is_vmem || (vim8 & 1u) == 0u)) { /* VEXTRACTF128/I128 */
+                        if (is_vmem) {
+                            em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vreg * 16u));
+                            dyn_emit_ea(&eb, di, HR_R8);
+                            if (!dyn_emit_write16(&eb, colds, &ncold, ins_va, next_va, idx, 0, (int)vreg)) goto fail_emit;
+                        } else {
+                            int32_t src_off = (int32_t)(((vim8 & 1u) ? offsetof(AotState, ymmh) : offsetof(AotState, xmm)) + (size_t)vreg * 16u);
+                            em_movdqu_ld(&eb, 0, HR_RBP, src_off);
+                            em_xmm_vex_st(&eb, (int)vrm, 0);
                         }
                         break;
                     }
@@ -5460,7 +7109,7 @@ retry_emit:
                         int bsz = (vop == 0x78u) ? 1 : (vop == 0x79u) ? 2 : (vop == 0x18u || vop == 0x58u) ? 4 : 8;
                         uint8_t bop = (vop == 0x78u) ? 0x78u : (vop == 0x79u) ? 0x79u : (vop == 0x18u || vop == 0x58u) ? 0x58u : 0x59u;
                         if (is_vmem) {
-                            dyn_emit_ea(&eb, di, page_va, HR_R8);
+                            dyn_emit_ea(&eb, di, HR_R8);
                             if (!dyn_emit_read(&eb, colds, &ncold, bsz, ins_va, idx)) goto fail_emit;
                             eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE1); eb_u8(&eb, 0xF9); eb_u8(&eb, 0x6E); eb_u8(&eb, 0xC0); /* vmovq xmm0, rax */
                         } else {
@@ -5474,7 +7123,7 @@ retry_emit:
                     if (map == 2u && pp == 1u && vop == 0x17u) { /* VPTEST */
                         if (vL) {
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit;
                             } else em_ymm_ld(&eb, 0, (int)vrm);
                             em_ymm_ld(&eb, 1, (int)vreg);
@@ -5482,7 +7131,7 @@ retry_emit:
                             em_vzeroupper(&eb);
                         } else {
                             if (is_vmem) {
-                                dyn_emit_ea(&eb, di, page_va, HR_R8);
+                                dyn_emit_ea(&eb, di, HR_R8);
                                 if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit;
                             } else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vreg * 16u));
@@ -5491,19 +7140,18 @@ retry_emit:
                         eb_u8(&eb, 0x9F);
                         eb_u8(&eb, 0x0F); eb_u8(&eb, 0xB6); eb_u8(&eb, 0xC4);
                         em_alu_ri(&eb, 0, 4, HR_RAX, 0x41); /* ZF | CF */
-                        em_alu_ri(&eb, 0, 4, HR_R15, ~(int32_t)0x8D5);
-                        em_alu_rr(&eb, 4, 1, HR_R15, HR_RAX);
+                        em_update_rflags(&eb, 0x8D5u, HR_RAX);
                         break;
                     }
                     if (map == 2u && pp == 1u && vop == 0x00u) { /* VPSHUFB */
                         if (vL) {
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
                             else em_ymm_ld(&eb, 0, (int)vrm);
                             em_ymm_ld(&eb, 1, (int)vvvv);
                             eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, 0x75); eb_u8(&eb, 0x00); eb_u8(&eb, 0xC0);
                             em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb);
                         } else {
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
                             else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
                             eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE2); eb_u8(&eb, 0x71); eb_u8(&eb, 0x00); eb_u8(&eb, 0xC0);
@@ -5513,13 +7161,13 @@ retry_emit:
                     }
                     if (map == 3u && pp == 1u && vop == 0x0Fu) { /* VPALIGNR */
                         if (vL) {
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read32(&eb, colds, &ncold, ins_va, idx, 0)) goto fail_emit; }
                             else em_ymm_ld(&eb, 0, (int)vrm);
                             em_ymm_ld(&eb, 1, (int)vvvv);
                             eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, 0x75); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
                             em_ymm_st(&eb, (int)vreg, 0); em_vzeroupper(&eb);
                         } else {
-                            if (is_vmem) { dyn_emit_ea(&eb, di, page_va, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
+                            if (is_vmem) { dyn_emit_ea(&eb, di, HR_R8); if (!dyn_emit_read16(&eb, colds, &ncold, ins_va, idx, 0, (int)vreg)) goto fail_emit; }
                             else em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vrm * 16u));
                             em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)vvvv * 16u));
                             eb_u8(&eb, 0xC4); eb_u8(&eb, 0xE3); eb_u8(&eb, 0x71); eb_u8(&eb, 0x0F); eb_u8(&eb, 0xC0); eb_u8(&eb, (uint8_t)vim8);
@@ -5527,16 +7175,14 @@ retry_emit:
                         }
                         break;
                     }
-                    if (di->flags & DF_MEM) dyn_emit_ea(&eb, di, page_va, HR_R9);
+                    if (di->flags & DF_MEM) dyn_emit_ea(&eb, di, HR_R9);
                     else em_mov_ri32(&eb, HR_R9, 0u);
                     em_flush_pinned(&eb);
-                    if (di->sub) em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, rflags), HR_R15);
                     em_mov64_rr(&eb, HR_RCX, HR_RBP);
                     em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
                     em_mov_ri64(&eb, HR_R8, (uint64_t)di->imm);
                     em_call_helper(&eb, DYN_H_AUX2);
                     em_reload_pinned(&eb);
-                    if (di->sub) em_ld32(&eb, HR_R15, HR_RBP, (int32_t)offsetof(AotState, rflags));
                     em_test_rr(&eb, 4, HR_RAX, HR_RAX);
                     uint32_t jvex = em_jcc_rel32(&eb, 5); /* jne cold_vex_exit */
                     if (ncold >= DYN_MAX_COLD) goto fail_emit;
@@ -5549,7 +7195,6 @@ retry_emit:
 
                 /* ---------- Control Flow ---------- */
                 case DOP_JMP: {
-                    uint64_t tgt_va = (uint64_t)((int64_t)next_va + di->imm);
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     if (tbb >= 0) {
@@ -5559,7 +7204,7 @@ retry_emit:
                             if (ncold >= DYN_MAX_COLD) goto fail_emit;
                             DynColdFixup *bf = &colds[ncold++];
                             __builtin_memset(bf, 0, sizeof(*bf));
-                            bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = tgt_va;
+                            bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)rel_off;
                         }
                         if (tbb <= bi) {
                             uint32_t at = em_jmp_rel32(&eb);
@@ -5568,12 +7213,11 @@ retry_emit:
                             brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)tbb };
                         }
                     } else {
-                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, tgt_va, (uint16_t)(idx + 1u))) goto fail_emit;
+                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, rel_off, (uint16_t)(idx + 1u), DYN_IS_RO_TGT(rel_off))) goto fail_emit;
                     }
                     break;
                 }
                 case DOP_JCC: {
-                    uint64_t tgt_va = (uint64_t)((int64_t)next_va + di->imm);
                     int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     int fbb = (di->end < 4096u) ? FIND_BB(di->end) : -1;
@@ -5582,20 +7226,16 @@ retry_emit:
                         const DynInsn *pr = &insns[s + fused_jcc[bi]];
                         int pw = pr->w;
                         int pdhi = (pr->flags & DF_DHI8) != 0, pshi = (pr->flags & DF_SHI8) != 0;
-                        uint64_t pr_va = page_va + pr->off;
+                        uint64_t pr_va = (uint64_t)pr->off;
                         if (pr->op >= DOP_ALU_RR && pr->op <= DOP_ALU_MI) {
                             int psub = pr->sub;
                             if (pr->op == DOP_ALU_MR || pr->op == DOP_ALU_MI) {
                                 /* CMP [mem], reg/imm */
-                                dyn_emit_ea(&eb, pr, page_va, HR_R8);
-                                if (pw == 8 && dyn_is_stack_ea(pr)) {
-                                    if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, pr_va, (uint16_t)(idx - 1u), HR_RAX)) goto fail_emit;
-                                } else {
-                                    if (!dyn_emit_read(&eb, colds, &ncold, pw, pr_va, (uint16_t)(idx - 1u))) goto fail_emit;
-                                }
-                                if (pr->op == DOP_ALU_MR) em_get_gr(&eb, HR_R10, pr->src, pw, pshi);
-                                else em_mov_ri64(&eb, HR_R10, (uint64_t)pr->imm);
-                                em_alu_rr(&eb, pw, 7, HR_RAX, HR_R10);
+                                dyn_emit_ea(&eb, pr, HR_R8);
+                                if (!dyn_emit_fast_read_to(&eb, colds, &ncold, pr, pw, pr_va, (uint16_t)(idx - 1u), HR_RAX)) goto fail_emit;
+                                if (pr->op == DOP_ALU_MR) em_get_gr(&eb, HR_R9, pr->src, pw, pshi);
+                                else em_mov_ri64(&eb, HR_R9, (uint64_t)pr->imm);
+                                em_alu_rr(&eb, pw, 7, HR_RAX, HR_R9);
                             } else {
                                 /* CMP or ADD/OR/AND/SUB/XOR reg, reg/imm/mem */
                                 int pdh = (!pdhi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->dst) : -1;
@@ -5605,20 +7245,16 @@ retry_emit:
                                     em_alu_rr(&eb, pw, psub, pdh, dyn_pin_hr(pr->src));
                                 } else {
                                     if (pr->op == DOP_ALU_RM) {
-                                        dyn_emit_ea(&eb, pr, page_va, HR_R8);
-                                        if (pw == 8 && dyn_is_stack_ea(pr)) {
-                                            if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, pr_va, (uint16_t)(idx - 1u), HR_R10)) goto fail_emit;
-                                        } else {
-                                            if (!dyn_emit_read_to(&eb, colds, &ncold, pw, pr_va, (uint16_t)(idx - 1u), HR_R10)) goto fail_emit;
-                                        }
+                                        dyn_emit_ea(&eb, pr, HR_R8);
+                                        if (!dyn_emit_fast_read_to(&eb, colds, &ncold, pr, pw, pr_va, (uint16_t)(idx - 1u), HR_R9)) goto fail_emit;
                                     } else if (pr->op == DOP_ALU_RR) {
-                                        em_get_gr(&eb, HR_R10, pr->src, pw, pshi);
+                                        em_get_gr(&eb, HR_R9, pr->src, pw, pshi);
                                     } else {
-                                        em_mov_ri64(&eb, HR_R10, (uint64_t)pr->imm);
+                                        em_mov_ri64(&eb, HR_R9, (uint64_t)pr->imm);
                                     }
                                     int lhs = (pdh >= 0) ? pdh : HR_RDX;
                                     if (pdh < 0) em_get_gr(&eb, HR_RDX, pr->dst, pw, pdhi);
-                                    em_alu_rr(&eb, pw, psub, lhs, HR_R10);
+                                    em_alu_rr(&eb, pw, psub, lhs, HR_R9);
                                     /* em_put_gr with is_hi8==0 emits ONLY mov instructions (preserves hardware flags!) */
                                     if (psub != 7 && pdh < 0) em_put_gr(&eb, pr->dst, HR_RDX, pw, 0);
                                 }
@@ -5632,18 +7268,31 @@ retry_emit:
                             eb_u8(&eb, pw == 1 ? 0xFE : 0xFF);
                             eb_u8(&eb, (uint8_t)(0xC0 | ((pr->sub & 1u) << 3) | (reg & 7)));
                             if (pdh < 0) em_put_gr(&eb, pr->dst, HR_RDX, pw, 0);
+                        } else if (pr->op == DOP_SSE_PCMPSTR) {
+                            if (pr->flags & DF_MEM) {
+                                dyn_emit_ea(&eb, pr, HR_R8);
+                                if (!dyn_emit_read16(&eb, colds, &ncold, pr_va, (uint16_t)(idx - 1u), 1, pr->dst)) goto fail_emit;
+                            } else {
+                                em_movdqu_ld(&eb, 0, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)pr->src * 16u));
+                            }
+                            em_movdqu_ld(&eb, 1, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)pr->dst * 16u));
+                            if (pr->sub <= 1u) {
+                                em_get_gr(&eb, HR_RAX, 0, pw, 0);
+                                em_get_gr(&eb, HR_RDX, 2, pw, 0);
+                            }
+                            eb_u8(&eb, 0x66);
+                            if (pr->sub <= 1u && pw == 8) eb_u8(&eb, 0x48);
+                            eb_u8(&eb, 0x0F); eb_u8(&eb, 0x3A); eb_u8(&eb, (uint8_t)(0x60u + pr->sub)); eb_u8(&eb, 0xC8); eb_u8(&eb, (uint8_t)pr->imm);
+                            /* em_put_gr emits pure MOV -> preserves hardware SSE4.2 flags directly for Jcc! */
+                            em_put_gr(&eb, 1, HR_RCX, 8, 0);
                         } else {
                             /* TEST */
                             if (pr->op == DOP_TEST_MR || pr->op == DOP_TEST_MI) {
-                                dyn_emit_ea(&eb, pr, page_va, HR_R8);
-                                if (pw == 8 && dyn_is_stack_ea(pr)) {
-                                    if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, pr_va, (uint16_t)(idx - 1u), HR_RAX)) goto fail_emit;
-                                } else {
-                                    if (!dyn_emit_read(&eb, colds, &ncold, pw, pr_va, (uint16_t)(idx - 1u))) goto fail_emit;
-                                }
-                                if (pr->op == DOP_TEST_MR) em_get_gr(&eb, HR_R10, pr->src, pw, pshi);
-                                else em_mov_ri64(&eb, HR_R10, (uint64_t)pr->imm);
-                                em_test_rr(&eb, pw, HR_RAX, HR_R10);
+                                dyn_emit_ea(&eb, pr, HR_R8);
+                                if (!dyn_emit_fast_read_to(&eb, colds, &ncold, pr, pw, pr_va, (uint16_t)(idx - 1u), HR_RAX)) goto fail_emit;
+                                if (pr->op == DOP_TEST_MR) em_get_gr(&eb, HR_R9, pr->src, pw, pshi);
+                                else em_mov_ri64(&eb, HR_R9, (uint64_t)pr->imm);
+                                em_test_rr(&eb, pw, HR_RAX, HR_R9);
                             } else {
                                 int pdh = (!pdhi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->dst) : -1;
                                 int lhs = (pdh >= 0) ? pdh : HR_RDX;
@@ -5651,16 +7300,16 @@ retry_emit:
                                 if (pr->op == DOP_TEST_RR) {
                                     int psh = (!pshi && (pw == 8 || pw == 4)) ? dyn_pin_hr(pr->src) : -1;
                                     if (psh >= 0) em_test_rr(&eb, pw, lhs, psh);
-                                    else { em_get_gr(&eb, HR_R10, pr->src, pw, pshi); em_test_rr(&eb, pw, lhs, HR_R10); }
+                                    else { em_get_gr(&eb, HR_R9, pr->src, pw, pshi); em_test_rr(&eb, pw, lhs, HR_R9); }
                                 } else {
-                                    em_mov_ri64(&eb, HR_R10, (uint64_t)pr->imm);
-                                    em_test_rr(&eb, pw, lhs, HR_R10);
+                                    em_mov_ri64(&eb, HR_R9, (uint64_t)pr->imm);
+                                    em_test_rr(&eb, pw, lhs, HR_R9);
                                 }
                             }
                         }
                         hcc = (int)di->sub; /* Native hardware host Jcc directly! */
                     } else {
-                        hcc = em_test_cond_r15(&eb, di->sub);
+                        hcc = em_test_cond_rflags(&eb, di->sub);
                     }
                     uint32_t jnot = em_jcc_rel32(&eb, hcc ^ 1);
                     /* Taken path */
@@ -5671,7 +7320,7 @@ retry_emit:
                             if (ncold >= DYN_MAX_COLD) goto fail_emit;
                             DynColdFixup *bf = &colds[ncold++];
                             __builtin_memset(bf, 0, sizeof(*bf));
-                            bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = tgt_va;
+                            bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)rel_off;
                         }
                         if (tbb <= bi) {
                             uint32_t at = em_jmp_rel32(&eb);
@@ -5680,7 +7329,7 @@ retry_emit:
                             brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)tbb };
                         }
                     } else {
-                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, tgt_va, (uint16_t)(idx + 1u))) goto fail_emit;
+                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, rel_off, (uint16_t)(idx + 1u), DYN_IS_RO_TGT(rel_off))) goto fail_emit;
                     }
                     /* Fallthrough path */
                     eb_patch_rel_here(&eb, jnot);
@@ -5698,28 +7347,26 @@ retry_emit:
                             brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)fbb };
                         }
                     } else {
-                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, next_va, (uint16_t)(idx + 1u))) goto fail_emit;
+                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, (int64_t)di->end, (uint16_t)(idx + 1u), DYN_IS_RO_TGT((int64_t)di->end))) goto fail_emit;
                     }
                     break;
                 }
                 case DOP_CALL_REL: {
-                    uint64_t tgt_va = (uint64_t)((int64_t)next_va + di->imm);
-                    em_mov_ri64(&eb, HR_R9, next_va);
+                    int64_t rel_off = (int64_t)di->end + di->imm;
+                    em_load_cur_va(&eb, HR_R9, (int64_t)di->end);
                     em_lea64(&eb, HR_R8, HR_R13, -8);
-                    if (!dyn_emit_stk_write8_from(&eb, colds, &ncold, ins_va, next_va, idx, 1, tgt_va, HR_R9)) goto fail_emit;
+                    if (!dyn_emit_stk_write8_from(&eb, colds, &ncold, ins_va, next_va, idx, 1, (uint64_t)rel_off, HR_R9)) goto fail_emit;
                     em_alu_ri(&eb, 1, 5, HR_R13, 8);
-                    /* Push {next_va, ret_code} to L1d 16-entry CET-safe software RSB */
+                    /* Push {cur_page_va + di->end, ret_code} to L1d 64-entry CET-safe software RSB */
                     int ret_bb = (di->end < 4096u) ? FIND_BB(di->end) : -1;
-                    void *ret_code = (ret_bb < 0 && di->end < 4096u) ? dyn_tab_lookup(dv, next_va, frame, fg) : NULL;
-                    if (next_va != 0ULL && (ret_bb >= 0 || ret_code != NULL)) {
-                        em_ld64(&eb, HR_RAX, HR_RBX, AOT_OFF_RSB_IDX);
-                        em_mov32_rr(&eb, HR_RCX, HR_RAX);
-                        em_alu_ri(&eb, 1, 0, HR_RAX, 1);
-                        em_alu_ri(&eb, 0, 4, HR_RCX, (int32_t)AOT_RSB_MASK);
-                        em_st64(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RAX);
-                        em_shift_ri(&eb, 0, 4, HR_RCX, 4);
-                        em_mov_ri64(&eb, HR_RDX, next_va);
-                        em_rex(&eb, 1, HR_RDX, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
+                    void *ret_code = (ret_bb < 0 && di->end < 4096u) ? dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) : NULL;
+                    if (ret_bb >= 0 || ret_code != NULL) {
+                        /* Pre-scaled rsb_idx (0..1008, step 16) + r9 ALREADY holds cur_page_va + di->end! */
+                        em_ld32(&eb, HR_RCX, HR_RBX, AOT_OFF_RSB_IDX);
+                        em_lea64(&eb, HR_RAX, HR_RCX, 16);
+                        em_alu_ri(&eb, 0, 4, HR_RAX, (int32_t)(AOT_RSB_MASK << 4));
+                        em_st32(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RAX);
+                        em_rex(&eb, 1, HR_R9, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_R9, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
                         /* movabs rdx, ret_code (fixed 10B so rsbfix patches imm64 cleanly) */
                         eb_u8(&eb, 0x48); eb_u8(&eb, 0xBA);
                         uint32_t rc_off = eb.pos;
@@ -5729,7 +7376,6 @@ retry_emit:
                         }
                         em_rex(&eb, 1, HR_RDX, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE + 8);
                     }
-                    int64_t rel_off = (int64_t)di->end + di->imm;
                     int tbb = (rel_off >= 0 && rel_off < 4096) ? FIND_BB((uint16_t)rel_off) : -1;
                     if (tbb >= 0) {
                         em_sub_rem(&eb, (int32_t)(idx + 1u));
@@ -5737,7 +7383,7 @@ retry_emit:
                         if (ncold >= DYN_MAX_COLD) goto fail_emit;
                         DynColdFixup *bf = &colds[ncold++];
                         __builtin_memset(bf, 0, sizeof(*bf));
-                        bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = tgt_va;
+                        bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)rel_off;
                         if (tbb <= bi) {
                             uint32_t at = em_jmp_rel32(&eb);
                             eb_patch32(&eb, at, (int32_t)(bb_code_off[tbb] - (at + 4u)));
@@ -5745,33 +7391,30 @@ retry_emit:
                             brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)tbb };
                         }
                     } else {
-                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, tgt_va, (uint16_t)(idx + 1u))) goto fail_emit;
+                        if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, rel_off, (uint16_t)(idx + 1u), DYN_IS_RO_TGT(rel_off))) goto fail_emit;
                     }
                     break;
                 }
                 case DOP_CALL_IND: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R10)) goto fail_emit;
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R8)) goto fail_emit;
                     } else {
-                        em_get_gr(&eb, HR_R10, di->src, 8, 0);
+                        em_get_gr(&eb, HR_R8, di->src, 8, 0);
                     }
-                    em_st64(&eb, HR_RSP, 0x28, HR_R10); /* preserve call target across cold stk_write8_slow */
-                    em_mov_ri64(&eb, HR_R9, next_va);
+                    em_st64(&eb, HR_RSP, 0x28, HR_R8); /* preserve call target across cold stk_write8_slow */
+                    em_load_cur_va(&eb, HR_R9, (int64_t)di->end);
                     em_lea64(&eb, HR_R8, HR_R13, -8);
                     if (!dyn_emit_stk_write8_from(&eb, colds, &ncold, ins_va, next_va, idx, 3 /* sub_r13 + smc_rip_in_rsp28 */, 0, HR_R9)) goto fail_emit;
                     em_alu_ri(&eb, 1, 5, HR_R13, 8);
                     int ret_bb = (di->end < 4096u) ? FIND_BB(di->end) : -1;
-                    void *ret_code = (ret_bb < 0 && di->end < 4096u) ? dyn_tab_lookup(dv, next_va, frame, fg) : NULL;
-                    if (next_va != 0ULL && (ret_bb >= 0 || ret_code != NULL)) {
-                        em_ld64(&eb, HR_RAX, HR_RBX, AOT_OFF_RSB_IDX);
-                        em_mov32_rr(&eb, HR_RCX, HR_RAX);
-                        em_alu_ri(&eb, 1, 0, HR_RAX, 1);
-                        em_alu_ri(&eb, 0, 4, HR_RCX, (int32_t)AOT_RSB_MASK);
-                        em_st64(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RAX);
-                        em_shift_ri(&eb, 0, 4, HR_RCX, 4);
-                        em_mov_ri64(&eb, HR_RDX, next_va);
-                        em_rex(&eb, 1, HR_RDX, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
+                    void *ret_code = (ret_bb < 0 && di->end < 4096u) ? dyn_tab_lookup(dv, frame | (uint32_t)di->end, fg) : NULL;
+                    if (ret_bb >= 0 || ret_code != NULL) {
+                        em_ld32(&eb, HR_RCX, HR_RBX, AOT_OFF_RSB_IDX);
+                        em_lea64(&eb, HR_RAX, HR_RCX, 16);
+                        em_alu_ri(&eb, 0, 4, HR_RAX, (int32_t)(AOT_RSB_MASK << 4));
+                        em_st32(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RAX);
+                        em_rex(&eb, 1, HR_R9, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_R9, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
                         eb_u8(&eb, 0x48); eb_u8(&eb, 0xBA);
                         uint32_t rc_off = eb.pos;
                         eb_u64(&eb, (uint64_t)(uintptr_t)ret_code);
@@ -5780,37 +7423,39 @@ retry_emit:
                         }
                         em_rex(&eb, 1, HR_RDX, HR_RCX, HR_RBX); eb_u8(&eb, 0x89); em_mem_sib(&eb, HR_RDX, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE + 8);
                     }
-                    em_ld64(&eb, HR_R10, HR_RSP, 0x28);
-                    dyn_emit_dispatch_r10(&eb, (uint16_t)(idx + 1u));
+                    em_ld64(&eb, HR_R8, HR_RSP, 0x28);
+                    dyn_emit_dispatch_r8(&eb, dv, (uint16_t)(idx + 1u));
                     break;
                 }
                 case DOP_JMP_IND: {
                     if (di->flags & DF_MEM) {
-                        dyn_emit_ea(&eb, di, page_va, HR_R8);
-                        if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R10)) goto fail_emit;
+                        dyn_emit_ea(&eb, di, HR_R8);
+                        if (!dyn_emit_read_to(&eb, colds, &ncold, 8, ins_va, idx, HR_R8)) goto fail_emit;
                     } else {
-                        em_get_gr(&eb, HR_R10, di->src, 8, 0);
+                        em_get_gr(&eb, HR_R8, di->src, 8, 0);
                     }
-                    dyn_emit_dispatch_r10(&eb, (uint16_t)(idx + 1u));
+                    dyn_emit_dispatch_r8(&eb, dv, (uint16_t)(idx + 1u));
                     break;
                 }
                 case DOP_RET: {
                     if (ncold + 3 >= DYN_MAX_COLD) goto fail_emit;
                     em_mov64_rr(&eb, HR_R8, HR_R13);
-                    if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_R10)) goto fail_emit;
+                    if (!dyn_emit_stk_read8_to(&eb, colds, &ncold, ins_va, idx, HR_R8)) goto fail_emit;
                     em_alu_ri(&eb, 1, 0, HR_R13, (int32_t)(8 + di->imm));
                     em_sub_rem(&eb, (int32_t)(idx + 1u));
                     uint32_t jbud = em_jcc_rel32(&eb, 14); /* jle -> dispatch_stub handles budget! */
-                    /* 16-entry L1d software RSB check (100% CET-safe flat jump, zero pc_cache!) */
-                    em_ld64(&eb, HR_RAX, HR_RBX, AOT_OFF_RSB_IDX);
-                    em_alu_ri(&eb, 1, 5, HR_RAX, 1);
-                    em_mov32_rr(&eb, HR_RCX, HR_RAX);
-                    em_alu_ri(&eb, 0, 4, HR_RCX, (int32_t)AOT_RSB_MASK);
-                    em_shift_ri(&eb, 0, 4, HR_RCX, 4);
-                    /* cmp [rbx + rcx + AOT_OFF_RSB_BASE], r10 */
-                    em_rex(&eb, 1, HR_R10, HR_RCX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_R10, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
+                    /* 64-entry L1d software RSB check (pre-scaled rsb_idx, 100% CET-safe flat jump!) */
+                    em_ld32(&eb, HR_RCX, HR_RBX, AOT_OFF_RSB_IDX);
+                    em_alu_ri(&eb, 0, 5, HR_RCX, 16);
+                    em_alu_ri(&eb, 0, 4, HR_RCX, (int32_t)(AOT_RSB_MASK << 4));
+                    /* cmp [rbx + rcx + AOT_OFF_RSB_BASE], r8 */
+                    em_rex(&eb, 1, HR_R8, HR_RCX, HR_RBX); eb_u8(&eb, 0x39); em_mem_sib(&eb, HR_R8, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE);
                     uint32_t jmiss = em_jcc_rel32(&eb, 5); /* jne cold_rsb_miss */
-                    em_st64(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RAX);
+                    em_st32(&eb, HR_RBX, AOT_OFF_RSB_IDX, HR_RCX);
+                    /* Update cur_page_va = r8 & ~4095 for ASLR-immune PIC target! */
+                    em_mov64_rr(&eb, HR_RDX, HR_R8);
+                    em_alu_ri(&eb, 1, 4, HR_RDX, -4096);
+                    em_st64(&eb, HR_RBX, AOT_OFF_CUR_PAGE_VA, HR_RDX);
                     /* jmp qword ptr [rbx + rcx + AOT_OFF_RSB_BASE + 8] */
                     em_rex(&eb, 0, 0, HR_RCX, HR_RBX); eb_u8(&eb, 0xFF); em_mem_sib(&eb, 4, HR_RBX, HR_RCX, 0, AOT_OFF_RSB_BASE + 8);
                     DynColdFixup *rf1 = &colds[ncold++]; __builtin_memset(rf1, 0, sizeof(*rf1));
@@ -5820,14 +7465,16 @@ retry_emit:
                     break;
                 }
                 case DOP_SYSCALL:
-                    em_mov_ri64(&eb, HR_RAX, next_va);
-                    em_st64(&eb, HR_RBP, 1 * 8, HR_RAX);  /* RCX = next_va */
-                    em_mov32_rr(&eb, HR_RAX, HR_R15);
-                    em_st64(&eb, HR_RBP, 11 * 8, HR_RAX); /* R11 = rflags */
-                    dyn_emit_exit_const(&eb, next_va, (uint16_t)(idx + 1u), AOT_EXIT_SYSCALL);
+                    em_load_cur_va(&eb, HR_R11, (int64_t)di->end); /* guest RCX (pinned R11) = cur_page_va + di->end */
+                    em_ld32(&eb, HR_RAX, HR_RBP, AOT_OFF_ST_RFLAGS);
+                    em_st64(&eb, HR_RBP, 11 * 8, HR_RAX);          /* guest R11 = rflags */
+                    em_sub_rem(&eb, (int32_t)(idx + 1u));
+                    em_mov64_rr(&eb, HR_R8, HR_R11);
+                    em_mov_ri32(&eb, HR_RAX, AOT_EXIT_SYSCALL);
+                    em_jmp_slab0(&eb, dv->exit_stub);
                     break;
                 default:
-                    dyn_emit_exit_const(&eb, ins_va, idx, AOT_EXIT_FALLBACK);
+                    dyn_emit_exit_rel(&eb, dv, (int64_t)ins_va, idx, AOT_EXIT_FALLBACK);
                     break;
             }
         }
@@ -5842,14 +7489,14 @@ retry_emit:
                     if (ncold >= DYN_MAX_COLD) goto fail_emit;
                     DynColdFixup *bf = &colds[ncold++];
                     __builtin_memset(bf, 0, sizeof(*bf));
-                    bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = page_va + end_off;
+                    bf->kind = 4; bf->w = AOT_EXIT_BUDGET; bf->steps_pre = 0; bf->jcc_off = jb; bf->ins_va = (uint64_t)end_off;
                     uint32_t at = em_jmp_rel32(&eb);
                     eb_patch32(&eb, at, (int32_t)(bb_code_off[fbb] - (at + 4u)));
                 } else if (fbb != bi + 1) {
                     brfix[nbrfix++] = (DynBranchFixup){ em_jmp_rel32(&eb), (uint16_t)fbb };
                 }
             } else {
-                if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, page_va + end_off, len)) goto fail_emit;
+                if (!dyn_emit_link_chain(&eb, dv, colds, &ncold, (int64_t)end_off, len, DYN_IS_RO_TGT((int64_t)end_off))) goto fail_emit;
             }
         }
     }
@@ -5868,8 +7515,9 @@ retry_emit:
         }
     }
 
-    /* Phase 4: Shared per-trace exit tail + Cold Slow-Path Tail Stubs (keeps hot path 100% linear & L1i dense!) */
+    /* Phase 4: Shared per-trace exit tail + Ultra-Compact Slab-0 Cold Slow-Path Tail Stubs! */
     uint32_t off_exit_fault = 0u, off_exit_smc = 0u, off_exit_budget = 0u;
+    uint32_t off_exit_wr_err = 0u, off_exit_push_wr_err = 0u;
     if (ncold > 0 && !eb.oom) {
         off_exit_fault = eb.pos;
         em_mov_ri32(&eb, HR_RAX, AOT_EXIT_FAULT);
@@ -5881,13 +7529,38 @@ retry_emit:
         em_mov_ri32(&eb, HR_RAX, AOT_EXIT_BUDGET);
         eb_patch_rel8_here(&eb, j_ef);
         eb_patch_rel8_here(&eb, j_es);
-        em_mov32_rr(&eb, HR_RCX, HR_R10);
+        em_mov32_rr(&eb, HR_RCX, HR_R8);
         em_shift_ri(&eb, 0, 5, HR_RCX, 16);
         em_rex(&eb, 1, HR_RCX, 0, HR_RBX); eb_u8(&eb, 0x29); em_mem_disp(&eb, HR_RCX, HR_RBX, AOT_OFF_REM);
-        em_alu_ri(&eb, 0, 4, HR_R10, 0xFFFF);
-        em_mov_ri64(&eb, HR_RCX, page_va);
-        em_alu_rr(&eb, 8, 0, HR_R10, HR_RCX);
-        em_jmp_mem(&eb, HR_RBX, AOT_OFF_EXIT_STUB);
+        em_alu_ri(&eb, 0, 4, HR_R8, 0xFFFF);
+        /* add r8, qword ptr [rbx + AOT_OFF_CUR_PAGE_VA] (4B PIC VA reconstruction!) */
+        em_rex(&eb, 1, HR_R8, 0, HR_RBX); eb_u8(&eb, 0x03); em_mem_disp(&eb, HR_R8, HR_RBX, AOT_OFF_CUR_PAGE_VA);
+        em_jmp_slab0(&eb, dv->exit_stub);
+
+        /* Shared write-error exit tail: eax = AOT_WR_FAULT(2) or AOT_WR_SMC(1),
+         * r8d = (steps_pre << 16) | (ins_len << 12) | ins_off. Saves ~22B on EVERY write stub! */
+        off_exit_push_wr_err = eb.pos;
+        em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
+        uint32_t j_pf = em_jcc_rel8(&eb, 4); /* je wr_fault */
+        em_alu_ri(&eb, 1, 5, HR_R13, 8);     /* commit PUSH RSP-=8 on SMC */
+        uint32_t j_ps = em_jmp_rel8(&eb);    /* jmp wr_smc */
+        off_exit_wr_err = eb.pos;
+        em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
+        uint32_t j_wf = em_jcc_rel8(&eb, 5); /* jne wr_smc */
+        eb_patch_rel8_here(&eb, j_pf);
+        em_alu_ri(&eb, 0, 4, HR_R8, (int32_t)0xFFFF0FFFu);
+        uint32_t j_to_flt = em_jmp_rel32(&eb);
+        eb_patch32(&eb, j_to_flt, (int32_t)(off_exit_fault - (j_to_flt + 4u)));
+        eb_patch_rel8_here(&eb, j_ps);
+        eb_patch_rel8_here(&eb, j_wf);
+        em_mov32_rr(&eb, HR_RCX, HR_R8);
+        em_shift_ri(&eb, 0, 5, HR_RCX, 12);
+        em_alu_ri(&eb, 0, 4, HR_RCX, 15);
+        em_alu_ri(&eb, 0, 4, HR_R8, (int32_t)0xFFFF0FFFu);
+        em_alu_rr(&eb, 4, 0, HR_R8, HR_RCX);
+        em_alu_ri(&eb, 0, 0, HR_R8, 0x10000);
+        uint32_t j_to_smc = em_jmp_rel32(&eb);
+        eb_patch32(&eb, j_to_smc, (int32_t)(off_exit_smc - (j_to_smc + 4u)));
     }
     uint32_t last_cross_stub = 0u;
     for (int i = 0; i < ncold && !eb.oom; i++) {
@@ -5898,78 +7571,76 @@ retry_emit:
         }
         eb_patch_rel_here(&eb, cf->jcc_off);
         if (cf->kind == 0) {
-            /* Cold read1/2/4/8 or stk_read8: r8 = ea -> loads slow_val directly into cf->dst_reg */
-            int hi = (cf->flags & 8u) ? DYN_H_STK_READ8_SLOW
-                   : (cf->w == 1) ? DYN_H_READ1_SLOW
-                   : (cf->w == 2) ? DYN_H_READ2_SLOW
-                   : (cf->w == 4) ? DYN_H_READ4_SLOW : DYN_H_READ8_SLOW;
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_call_helper(&eb, hi);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            /* Cold read1/2/4/8, stk_read8, or bp_read8 via 5B Slab-0 trampoline: r8=ea -> rax=val, ZF=1 iff fault */
+            int tk = (cf->flags & 16u) ? 5 : (cf->flags & 8u) ? 4 : (cf->w == 1) ? 0 : (cf->w == 2) ? 1 : (cf->w == 4) ? 2 : 3;
+            em_call_slab0(&eb, dv->cold_rd_tramp[tk]);
             uint32_t jflt = em_jcc_rel8(&eb, 4); /* jz fault */
-            em_ld64(&eb, (int)cf->dst_reg, HR_RBX, AOT_OFF_SLOW_VAL);
+            if (cf->dst_reg != HR_RAX) em_mov64_rr(&eb, (int)cf->dst_reg, HR_RAX);
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
             eb_patch_rel8_here(&eb, jflt);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 1) {
-            /* Cold write1/2/4/8 or stk_write8: r8 = ea, val in cf->dst_reg (move to r9 if needed) */
+            /* Cold write1/2/4/8, stk_write8, or bp_write8 via 5B Slab-0 trampoline: r8=ea, r9=val -> ZF=1 iff OK */
             if (cf->dst_reg != HR_R9) em_mov64_rr(&eb, HR_R9, (int)cf->dst_reg);
-            int hi = (cf->flags & 8u) ? DYN_H_STK_WRITE8_SLOW
-                   : (cf->w == 1) ? DYN_H_WRITE1_SLOW
-                   : (cf->w == 2) ? DYN_H_WRITE2_SLOW
-                   : (cf->w == 4) ? DYN_H_WRITE4_SLOW : DYN_H_WRITE8_SLOW;
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_call_helper(&eb, hi);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            int tk = (cf->flags & 16u) ? 5 : (cf->flags & 8u) ? 4 : (cf->w == 1) ? 0 : (cf->w == 2) ? 1 : (cf->w == 4) ? 2 : 3;
+            em_call_slab0(&eb, dv->cold_wr_tramp[tk]);
             uint32_t jok = em_jcc_rel32(&eb, 4);
             eb_patch32(&eb, jok, (int32_t)(cf->resume_off - (jok + 4u)));
-            em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
-            uint32_t jsmc = em_jcc_rel8(&eb, 5);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
-            eb_patch_rel8_here(&eb, jsmc);
-            if (cf->flags & 1u) em_alu_ri(&eb, 1, 5, HR_R13, 8); /* commit PUSH/CALL RSP-=8 */
-            if (cf->flags & 4u) em_alu_ri(&eb, 1, 0, HR_R13, 8); /* commit POP_MEM RSP+=8 */
-            if (cf->flags & 2u) {
-                if (cf->steps_post) em_sub_rem(&eb, (int32_t)cf->steps_post);
-                em_ld64(&eb, HR_R10, HR_RSP, 0x28);
-                em_mov_ri32(&eb, HR_RAX, AOT_EXIT_SMC);
-                em_jmp_mem(&eb, HR_RBX, AOT_OFF_EXIT_STUB);
+            uint8_t pf = cf->flags & 7u;
+            if ((pf == 0u || pf == 1u) && cf->smc_va == cf->next_va &&
+                cf->ins_va < 4096ULL && cf->next_va > cf->ins_va && cf->next_va - cf->ins_va <= 15ULL) {
+                uint32_t ins_off = (uint32_t)cf->ins_va;
+                uint32_t ins_len = (uint32_t)(cf->next_va - cf->ins_va);
+                em_mov_ri32(&eb, HR_R8, ((uint32_t)cf->steps_pre << 16) | (ins_len << 12) | ins_off);
+                uint32_t jwe = em_jmp_rel32(&eb);
+                eb_patch32(&eb, jwe, (int32_t)(((pf == 1u) ? off_exit_push_wr_err : off_exit_wr_err) - (jwe + 4u)));
             } else {
-                dyn_emit_trace_exit(&eb, page_va, cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+                em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
+                uint32_t jsmc = em_jcc_rel8(&eb, 5);
+                dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+                eb_patch_rel8_here(&eb, jsmc);
+                if (cf->flags & 1u) em_alu_ri(&eb, 1, 5, HR_R13, 8); /* commit PUSH/CALL RSP-=8 */
+                if (cf->flags & 4u) em_alu_ri(&eb, 1, 0, HR_R13, 8); /* commit POP_MEM RSP+=8 */
+                if (cf->flags & 2u) {
+                    if (cf->steps_post) em_sub_rem(&eb, (int32_t)cf->steps_post);
+                    em_ld64(&eb, HR_R8, HR_RSP, 0x28);
+                    em_mov_ri32(&eb, HR_RAX, AOT_EXIT_SMC);
+                    em_jmp_slab0(&eb, dv->exit_stub);
+                } else {
+                    dyn_emit_trace_exit(&eb, dv, (int64_t)cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+                }
             }
         } else if (cf->kind == 2) {
-            /* Cold read16: r8 = ea -> read into [rsp+0x20] then load xmm0 */
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_lea64(&eb, HR_R9, HR_RSP, 0x20);
-            em_call_helper(&eb, DYN_H_READ16_SLOW);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            /* Cold read16 via 5B Slab-0 trampoline: r8=ea -> xmm0 loaded, ZF=1 iff fault */
+            em_call_slab0(&eb, dv->cold_rd16_tramp);
             uint32_t jflt = em_jcc_rel8(&eb, 4);
-            em_movdqu_ld(&eb, 0, HR_RSP, 0x20);
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
             eb_patch_rel8_here(&eb, jflt);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 3) {
-            /* Cold write16: r8 = ea, src = &st->xmm[dst_reg] */
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            /* Cold write16 via 5B Slab-0 trampoline: r8=ea, r9=&st->xmm[dst_reg] */
             em_lea64(&eb, HR_R9, HR_RBP, (int32_t)(offsetof(AotState, xmm) + (size_t)cf->dst_reg * 16u));
-            em_call_helper(&eb, DYN_H_WRITE16_SLOW);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            em_call_slab0(&eb, dv->cold_wr16_tramp);
             uint32_t jok = em_jcc_rel32(&eb, 4);
             eb_patch32(&eb, jok, (int32_t)(cf->resume_off - (jok + 4u)));
-            em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
-            uint32_t jsmc = em_jcc_rel8(&eb, 5);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
-            eb_patch_rel8_here(&eb, jsmc);
-            dyn_emit_trace_exit(&eb, page_va, cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            if (cf->ins_va < 4096ULL && cf->next_va > cf->ins_va && cf->next_va - cf->ins_va <= 15ULL) {
+                uint32_t ins_off = (uint32_t)cf->ins_va;
+                uint32_t ins_len = (uint32_t)(cf->next_va - cf->ins_va);
+                em_mov_ri32(&eb, HR_R8, ((uint32_t)cf->steps_pre << 16) | (ins_len << 12) | ins_off);
+                uint32_t jwe = em_jmp_rel32(&eb);
+                eb_patch32(&eb, jwe, (int32_t)(off_exit_wr_err - (jwe + 4u)));
+            } else {
+                em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
+                uint32_t jsmc = em_jcc_rel8(&eb, 5);
+                dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+                eb_patch_rel8_here(&eb, jsmc);
+                dyn_emit_trace_exit(&eb, dv, (int64_t)cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            }
         } else if (cf->kind == 4) {
             /* Direct exit with code = cf->w */
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, cf->w, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, cf->w, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 5) {
             /* Alignment fault (#GP): st->fault_va = r8, fault_access = (flags&4)?1:0, misaligned = 1 */
             em_st64(&eb, HR_RBP, (int32_t)offsetof(AotState, fault_va), HR_R8);
@@ -5977,87 +7648,180 @@ retry_emit:
             em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, fault_access), HR_RAX);
             em_mov_ri32(&eb, HR_RAX, 1u);
             em_st32(&eb, HR_RBP, (int32_t)offsetof(AotState, misaligned), HR_RAX);
-            dyn_emit_exit_const(&eb, cf->ins_va, cf->steps_pre, AOT_EXIT_ALIGN);
+            dyn_emit_exit_rel(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_ALIGN);
         } else if (cf->kind == 6) {
-            /* Cold probe_write(st, ctx, [rsp+0x28], w) for RMW */
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
+            /* Cold probe_write(st, ctx, [rsp+0x28], w) via 5B Slab-0 trampoline */
             em_ld64(&eb, HR_R8, HR_RSP, 0x28);
             em_mov_ri32(&eb, HR_R9, cf->w);
-            em_call_helper(&eb, DYN_H_PROBE_WRITE);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            em_call_slab0(&eb, dv->cold_probe_tramp);
             uint32_t jflt = em_jcc_rel8(&eb, 4);
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
             eb_patch_rel8_here(&eb, jflt);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 7) {
             /* Atomic helper non-zero write return: eax == AOT_WR_FAULT or AOT_WR_SMC */
             em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
             uint32_t jsmc = em_jcc_rel8(&eb, 5);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
             eb_patch_rel8_here(&eb, jsmc);
-            dyn_emit_trace_exit(&eb, page_va, cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 8) {
-            /* VEX helper non-zero exit: eax = FAULT/ALIGN/FALLBACK (ins_va, steps_pre) or SMC (smc_va, steps_post) */
+            /* VEX/SHA helper non-zero exit: eax = FAULT/ALIGN/FALLBACK (ins_va, steps_pre) or SMC (smc_va, steps_post) */
             em_alu_ri(&eb, 0, 7, HR_RAX, AOT_EXIT_SMC);
             uint32_t jsmc = em_jcc_rel8(&eb, 4); /* je smc */
             if (cf->steps_pre) em_sub_rem(&eb, (int32_t)cf->steps_pre);
-            em_mov_ri64(&eb, HR_R10, cf->ins_va);
-            em_jmp_mem(&eb, HR_RBX, AOT_OFF_EXIT_STUB);
+            em_load_cur_va(&eb, HR_R8, (int64_t)cf->ins_va);
+            em_jmp_slab0(&eb, dv->exit_stub);
             eb_patch_rel8_here(&eb, jsmc);
-            dyn_emit_trace_exit(&eb, page_va, cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 9) {
-            /* Cross-page exec_tlb miss slow verify: refills exec_tlb and resumes in DynJIT if mapping unchanged! */
+            /* Cross-page exec_tlb miss slow verify via 5B Slab-0 trampoline */
             last_cross_stub = eb.pos;
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_mov_ri64(&eb, HR_R8, cf->next_va);
+            em_load_cur_va(&eb, HR_R8, 4096);
             em_mov_ri64(&eb, HR_R9, cf->smc_va);
-            em_call_helper(&eb, DYN_H_CROSS_CHECK);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            em_call_slab0(&eb, dv->cold_cross_tramp);
             uint32_t jfail = em_jcc_rel8(&eb, 4); /* jz fallback */
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
             eb_patch_rel8_here(&eb, jfail);
-            dyn_emit_exit_const(&eb, cf->ins_va, cf->steps_pre, AOT_EXIT_FALLBACK);
+            dyn_emit_exit_rel(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FALLBACK);
         } else if (cf->kind == 11) {
-            /* Shared Slab-0 lazy RW-slot direct-chaining resolver (23 B vs 55 B -> dense L1i/L2i!) */
-            em_mov_ri64(&eb, HR_R8, cf->smc_va);  /* DynLinkSlot* */
-            em_mov_ri64(&eb, HR_R9, cf->ins_va);  /* target_pc */
-            em_jmp_mem(&eb, HR_RBX, AOT_OFF_LINK_STUB);
+            /* Shared Slab-0 lazy RW-slot direct-chaining resolver: rax ALREADY holds slot! */
+            last_cross_stub = eb.pos;
+            em_load_cur_va(&eb, HR_R9, (int64_t)cf->ins_va);  /* target_pc = cur_page_va + tgt_rel */
+            em_jmp_slab0(&eb, (cf->flags & 1u) ? dv->link_ro_stub : dv->link_stub);
         } else if (cf->kind == 12) {
-            /* RSB miss or budget <= 0 on RET: r10 already holds return VA, ctx->rem already updated */
-            em_jmp_mem(&eb, HR_RBX, AOT_OFF_DISPATCH_STUB);
+            /* RSB miss or budget <= 0 on RET: r8 already holds return VA, ctx->rem already updated */
+            em_jmp_slab0(&eb, dv->dispatch_stub);
         } else if (cf->kind == 13) {
-            /* Cold read32: r8 = ea -> read into [rsp+0x20] then load ymm0 */
-            em_mov64_rr(&eb, HR_RCX, HR_RBP);
-            em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_lea64(&eb, HR_R9, HR_RSP, 0x20);
-            em_call_helper(&eb, DYN_H_READ32_SLOW);
-            em_test_rr(&eb, 4, HR_RAX, HR_RAX);
+            /* Cold read32 via 5B Slab-0 trampoline: r8=ea -> ymm0 loaded, ZF=1 iff fault */
+            em_call_slab0(&eb, dv->cold_rd32_tramp);
             uint32_t jflt = em_jcc_rel8(&eb, 4);
-            em_vmovdqu_ld256(&eb, 0, HR_RSP, 0x20);
             uint32_t jres = em_jmp_rel32(&eb);
             eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
             eb_patch_rel8_here(&eb, jflt);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
         } else if (cf->kind == 14) {
-            /* Cold write32: r8 = ea, ymm0 holds value -> spill to [rsp+0x20], vzeroupper, call write32_slow */
-            em_vmovdqu_st256(&eb, HR_RSP, 0x20, 0);
-            em_vzeroupper(&eb);
+            /* Cold write32 via 5B Slab-0 trampoline: r8=ea, ymm0=val -> ZF=1 iff OK */
+            em_call_slab0(&eb, dv->cold_wr32_tramp);
+            uint32_t jok = em_jcc_rel32(&eb, 4);
+            eb_patch32(&eb, jok, (int32_t)(cf->resume_off - (jok + 4u)));
+            if (cf->ins_va < 4096ULL && cf->next_va > cf->ins_va && cf->next_va - cf->ins_va <= 15ULL) {
+                uint32_t ins_off = (uint32_t)cf->ins_va;
+                uint32_t ins_len = (uint32_t)(cf->next_va - cf->ins_va);
+                em_mov_ri32(&eb, HR_R8, ((uint32_t)cf->steps_pre << 16) | (ins_len << 12) | ins_off);
+                uint32_t jwe = em_jmp_rel32(&eb);
+                eb_patch32(&eb, jwe, (int32_t)(off_exit_wr_err - (jwe + 4u)));
+            } else {
+                em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
+                uint32_t jsmc = em_jcc_rel8(&eb, 5);
+                dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+                eb_patch_rel8_here(&eb, jsmc);
+                dyn_emit_trace_exit(&eb, dv, (int64_t)cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            }
+        } else if (cf->kind == 15) {
+            /* Shared Slab-0 per-site RW indirect inline cache miss resolver: r8=slot, r9=target_pc */
+            last_cross_stub = eb.pos;
+            em_mov64_rr(&eb, HR_R9, HR_R8);
+            em_mov_ri64(&eb, HR_R8, cf->smc_va);
+            em_jmp_slab0(&eb, dv->ind_stub);
+        } else if (cf->kind == 16) {
+            /* Cold atomic slow path (out-of-line from hot L1i!): r8=ea */
+            last_cross_stub = eb.pos;
+            uint8_t aop = cf->flags & 0x7Fu;
+            uint8_t is_imm = (cf->flags & 0x80u) ? 255u : 0u;
+            uint8_t asub = cf->dst_reg & 15u;
+            uint8_t asrc = (cf->dst_reg >> 4) & 15u;
+            em_mov64_rr(&eb, HR_R9, HR_R8);
+            if (aop == DYN_AUX_LOCK_RMW && is_imm) {
+                em_mov_ri64(&eb, HR_RAX, cf->smc_va);
+                em_st64(&eb, HR_RBX, AOT_OFF_SLOW_VAL, HR_RAX);
+            }
+            em_flush_pinned(&eb);
             em_mov64_rr(&eb, HR_RCX, HR_RBP);
             em_lea64(&eb, HR_RDX, HR_RBX, -AOT_CTX_RBX_BIAS);
-            em_lea64(&eb, HR_R9, HR_RSP, 0x20);
-            em_call_helper(&eb, DYN_H_WRITE32_SLOW);
+            uint64_t pk = (uint64_t)aop | ((uint64_t)asub << 8) | ((uint64_t)cf->w << 16) |
+                          ((uint64_t)is_imm << 24) | ((uint64_t)asrc << 32);
+            em_mov_ri64(&eb, HR_R8, pk);
+            em_call_helper(&eb, DYN_H_AUX);
+            em_reload_pinned(&eb);
             em_test_rr(&eb, 4, HR_RAX, HR_RAX);
             uint32_t jok = em_jcc_rel32(&eb, 4);
             eb_patch32(&eb, jok, (int32_t)(cf->resume_off - (jok + 4u)));
             em_alu_ri(&eb, 0, 7, HR_RAX, AOT_WR_FAULT);
             uint32_t jsmc = em_jcc_rel8(&eb, 5);
-            dyn_emit_trace_exit(&eb, page_va, cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->ins_va, cf->steps_pre, AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
             eb_patch_rel8_here(&eb, jsmc);
-            dyn_emit_trace_exit(&eb, page_va, cf->smc_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+            dyn_emit_trace_exit(&eb, dv, (int64_t)cf->next_va, cf->steps_post, AOT_EXIT_SMC, off_exit_fault, off_exit_smc, off_exit_budget);
+        } else if (cf->kind == 17) {
+            /* Cold burst DOP_PUSH replay (exact per-op fault & SMC semantics!) */
+            last_cross_stub = eb.pos;
+            for (uint8_t j = 0; j < cf->w; j++) {
+                const DynInsn *dj = &insns[cf->steps_post + j];
+                int sh = dyn_pin_hr(dj->src);
+                if (sh >= 0) em_mov64_rr(&eb, HR_R9, sh);
+                else em_ld64(&eb, HR_R9, HR_RBP, dj->src * 8);
+                em_lea64(&eb, HR_R8, HR_R13, -8);
+                em_call_slab0(&eb, dv->cold_wr_tramp[4]);
+                uint32_t jok = em_jcc_rel8(&eb, 4); /* jz ok */
+                uint32_t ins_len = (uint32_t)(dj->end - dj->off);
+                em_mov_ri32(&eb, HR_R8, (((uint32_t)(cf->steps_pre + j)) << 16) | (ins_len << 12) | (uint32_t)dj->off);
+                uint32_t jwe = em_jmp_rel32(&eb);
+                eb_patch32(&eb, jwe, (int32_t)(off_exit_push_wr_err - (jwe + 4u)));
+                eb_patch_rel8_here(&eb, jok);
+                em_alu_ri(&eb, 1, 5, HR_R13, 8);
+            }
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
+        } else if (cf->kind == 18) {
+            /* Cold burst DOP_POP replay (exact per-op fault semantics!) */
+            last_cross_stub = eb.pos;
+            for (uint8_t j = 0; j < cf->w; j++) {
+                const DynInsn *dj = &insns[cf->steps_post + j];
+                em_mov64_rr(&eb, HR_R8, HR_R13);
+                em_call_slab0(&eb, dv->cold_rd_tramp[4]);
+                uint32_t jok = em_jcc_rel8(&eb, 5); /* jnz ok */
+                dyn_emit_trace_exit(&eb, dv, (int64_t)dj->off, (uint16_t)(cf->steps_pre + j), AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+                eb_patch_rel8_here(&eb, jok);
+                em_alu_ri(&eb, 1, 0, HR_R13, 8);
+                em_put_gr(&eb, dj->dst, HR_RAX, 8, 0);
+            }
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
+        } else if (cf->kind == 19) {
+            /* Cold burst DOP_LOAD / DOP_MOVZX replay (exact per-op fault semantics!) */
+            for (uint8_t j = 0; j < cf->w; j++) {
+                const DynInsn *dj = &insns[cf->steps_post + j];
+                int rw = (dj->op == DOP_MOVZX) ? (int)dj->sub : (int)dj->w;
+                dyn_emit_ea(&eb, dj, HR_R8);
+                int tk = (rw == 1) ? 0 : (rw == 2) ? 1 : (rw == 4) ? 2 : 3;
+                em_call_slab0(&eb, dv->cold_rd_tramp[tk]);
+                uint32_t jok = em_jcc_rel8(&eb, 5); /* jnz ok */
+                dyn_emit_trace_exit(&eb, dv, (int64_t)dj->off, (uint16_t)(cf->steps_pre + j), AOT_EXIT_FAULT, off_exit_fault, off_exit_smc, off_exit_budget);
+                eb_patch_rel8_here(&eb, jok);
+                em_put_gr(&eb, dj->dst, HR_RAX, dj->w, 0);
+            }
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
+        } else if (cf->kind == 20) {
+            /* Cold burst DOP_STORE / DOP_STORE_IMM replay (exact per-op fault & SMC semantics!) */
+            for (uint8_t j = 0; j < cf->w; j++) {
+                const DynInsn *dj = &insns[cf->steps_post + j];
+                dyn_emit_ea(&eb, dj, HR_R8);
+                if (dj->op == DOP_STORE) em_get_gr(&eb, HR_R9, dj->src, dj->w, 0);
+                else em_mov_ri64(&eb, HR_R9, (uint64_t)dj->imm);
+                int tk = (dj->w == 1) ? 0 : (dj->w == 2) ? 1 : (dj->w == 4) ? 2 : 3;
+                em_call_slab0(&eb, dv->cold_wr_tramp[tk]);
+                uint32_t jok = em_jcc_rel8(&eb, 4); /* jz ok */
+                uint32_t ins_len = (uint32_t)(dj->end - dj->off);
+                em_mov_ri32(&eb, HR_R8, (((uint32_t)(cf->steps_pre + j)) << 16) | (ins_len << 12) | (uint32_t)dj->off);
+                uint32_t jwe = em_jmp_rel32(&eb);
+                eb_patch32(&eb, jwe, (int32_t)(off_exit_wr_err - (jwe + 4u)));
+                eb_patch_rel8_here(&eb, jok);
+            }
+            uint32_t jres = em_jmp_rel32(&eb);
+            eb_patch32(&eb, jres, (int32_t)(cf->resume_off - (jres + 4u)));
         }
     }
 
@@ -6072,22 +7836,20 @@ retry_emit:
     dv->pos = code_start + eb.pos;
     if (!dyn_seal_range_rx(dv, code_start, dv->pos)) return NULL;
     dv->stat_compiles++;
-    /* Register ALL decoded basic blocks in this trace into both dv->tab AND ctx->pc_cache! */
+    if (page_is_ro) aot_set_ro_code_frame(frame);
+    /* Register ALL decoded basic blocks in this trace into both ASLR-immune dv->tab AND 2-way ctx->pc_cache! */
     for (int bi = n_bb - 1; bi >= 0; bi--) {
         if (bb_len[bi] > 0u) {
-            uint64_t bpc = page_va + bb_off[bi];
+            uint32_t bpa = frame | (uint32_t)bb_off[bi];
+            uint64_t bpc = init_page_va + bb_off[bi];
             void *bptr = (void *)(dv->base + code_start + bb_code_off[bi]);
-            dyn_tab_put(dv, bpc, frame, fg, bptr);
-            uint32_t bh = (uint32_t)((bpc * 0x9e3779b1u) >> 16) & AOT_PC_CACHE_MK;
-            ctx->pc_cache[bh].pc = bpc;
-            ctx->pc_cache[bh].base_va = (uint64_t)(uintptr_t)bptr;
-            ctx->pc_cache[bh].fn = aot_dynjit_run_trampoline;
-            ctx->pc_cache[bh].gen = (uint32_t)ctx->exec_gen;
-            ctx->pc_cache[bh].entry_id = AOT_DYNJIT_ENTRY_ID;
+            dyn_tab_put(dv, bpa, fg, bptr);
+            aot_pc_put_dyn(ctx, bpc, bptr, frame, fg, page_is_ro);
             dv->stat_blocks++;
         }
     }
     #undef FIND_BB
+    #undef DYN_IS_RO_TGT
     return (void *)(dv->base + code_start);
 
 fail_emit:
@@ -6102,6 +7864,7 @@ static int aot_dynjit_run_trampoline(AotState *st, AotCtx *ctx, uint64_t code_ad
     uint32_t vid = st->vcpu_id < AOT_MAX_VCPUS ? st->vcpu_id : 0u;
     DynVcpuState *dv = &g_dyn_vcpus[vid];
     if (__builtin_expect(!dv->inited || code_addr == 0, 0)) return AOT_EXIT_FALLBACK;
+    ctx->cur_page_va = st->rip & ~4095ULL;
     uint64_t before = st->steps_done;
     int rc = dv->enter_fn(st, ctx, (void *)(uintptr_t)code_addr);
     dv->stat_steps += (st->steps_done - before);
@@ -6120,10 +7883,21 @@ static void *aot_dynjit_get_or_compile_ex(AotState *st, AotCtx *ctx, uint64_t pc
     }
     uint32_t pg = frame >> 12;
     if (pg >= AOT_MAX_PAGES) return NULL;
-    uint32_t fg = (__atomic_load_n(&g_frame_gen[pg], __ATOMIC_ACQUIRE) << 1) | (st->v3_active & 1u);
+    uint32_t tidx = (uint32_t)((pc >> 12) & AOT_TLB_MASK);
+    uint8_t ro = 0u;
+    if (ctx->exec_tag[tidx] == ((pc >> 12) | ctx->gen_shift)) {
+        ro = ctx->exec_ro[tidx];
+    } else {
+        uint32_t ftmp = 0u;
+        if (aot_translate_exec_ro(st, ctx, pc, &ftmp, &ro) && ftmp != frame) ro = 0u;
+    }
+    uint32_t fg = dyn_make_fg(pg, st->v3_active, ro);
+    uint32_t pa = frame | (uint32_t)(pc & 4095u);
 
-    void *hit = dyn_tab_lookup(dv, pc, frame, fg);
+    void *hit = dyn_tab_lookup(dv, pa, fg);
     if (hit != NULL) return hit;
+    if (__builtin_expect(__atomic_load_n(&g_frame_hash_fg[pg], __ATOMIC_ACQUIRE) != aot_hash_tag(fg >> 2), 0))
+        aot_record_code_frame_hash(st, frame);
     AOT_PROF_START(_ct);
     void *res = dynjit_compile_trace(st, ctx, dv, pc, frame, fg, allow_flush);
     AOT_PROF_END(_ct, 1, -1);

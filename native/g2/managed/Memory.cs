@@ -23,6 +23,24 @@ internal sealed class Physical
     internal readonly long[] SharedCodeFrames;
     internal readonly int[] SharedFrameGen;
     internal long GlobalSmcEpoch;
+    internal long DmaWriteEpoch;
+    internal Action<uint>? OnDmaInvalidateCodeFrame{get;set;}
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void InvalidateCodeRange(uint p,int len){
+        if(len<=0)return;
+        Interlocked.Increment(ref DmaWriteEpoch);
+        uint end=(uint)(((ulong)p+(uint)len-1UL)&~4095UL);
+        for(uint f=p&~4095U;;f+=4096U){
+            uint pg=f>>12;long mask=1L<<(int)(pg&63);
+            if((uint)(pg>>6)<(uint)SharedCodeFrames.Length&&(Volatile.Read(ref SharedCodeFrames[pg>>6])&mask)!=0){
+                Interlocked.And(ref SharedCodeFrames[pg>>6],~mask);
+                Interlocked.Increment(ref SharedFrameGen[pg]);
+                Interlocked.Increment(ref GlobalSmcEpoch);
+                OnDmaInvalidateCodeFrame?.Invoke(f);
+            }
+            if(f>=end)break;
+        }
+    }
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_cmpxchg(uint paddr,uint width,ulong expected,ulong desired,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xadd(uint paddr,uint width,ulong add,out ulong oldOut);
     [DllImport("chrix-device-shim",ExactSpelling=true)]static extern int g3_ram_xchg(uint paddr,uint width,ulong val,out ulong oldOut);

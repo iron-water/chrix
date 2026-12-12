@@ -45,6 +45,7 @@ internal static class Program
     }
     static int RunActivated(string digest,string cmdline,uint mib,string mode,Guid session,uint machine,bool machineSelected,string rspHandle,string reqHandle,nint ramSec,Stream cinStream,Stream coutStream,nint initrdHandle){
         if(ramSec!=0)g3_set_ram_section(ramSec);
+        Task<int>? preloadTask=!machineSelected?Task.Run(()=>{int ok=g3_select_machine(machine);if(ok==1&&machine==62)_=Chrix.X64.Cpu.PreloadAot();return ok;}):null;
         byte[] b;
         if(initrdHandle!=0){
             using var ifs=new FileStream(new SafeFileHandle(initrdHandle,ownsHandle:true),FileAccess.Read);
@@ -58,7 +59,7 @@ internal static class Program
             b=File.ReadAllBytes(path);
         }
         if(!Convert.ToHexString(SHA256.HashData(b)).Equals(digest,StringComparison.OrdinalIgnoreCase))return 3;
-        if(!machineSelected&&g3_select_machine(machine)!=1)return 252;
+        if(preloadTask!=null&&preloadTask.GetAwaiter().GetResult()!=1)return 252;
         using var client=new ResourceClient(rspHandle,reqHandle,session);var limits=client.Call(1);if(limits.Length!=24)return 252;long lo=BinaryPrimitives.ReadInt64LittleEndian(limits),hi=BinaryPrimitives.ReadInt64LittleEndian(limits.AsSpan(8));
         if(lo<0||hi<0||lo%512!=0||hi%512!=0)return 252;
         uint cpus=limits[21] is >=1 and <=8?limits[21]:1U;
@@ -77,7 +78,6 @@ internal static class Program
         // Pre-warm runtime primitives, JSON/device types & optional read-only AOT image while zero-capability sandbox is idle.
         _ = SHA256.HashData(ReadOnlySpan<byte>.Empty);
         using (JsonDocument.Parse("{\"digest\":\"\",\"cmdline\":\"\",\"ram\":64,\"mode\":\"jit\",\"epoch\":\"\",\"cin\":0,\"cout\":0,\"req\":0,\"rsp\":0,\"initrd\":0,\"ramSection\":0}")) { }
-        _ = JsonSerializer.Serialize(new { rc = 0, machine = 62u, cpus = 1u, mode = "jit", largePages = false, retired = 0UL, compiled = 0UL, aot = true, aotSteps = 0UL, hostMath = true, mathSteps = 0UL, handoffs = 0UL, mmio = 0UL, devices = Array.Empty<object>() }, new JsonSerializerOptions { IncludeFields = true });
         _ = new DeviceBus(Array.Empty<Virtio?>());
         if (machine == 62)
         {
@@ -177,13 +177,13 @@ internal static class Program
         };
         int RunVcpuLoop(uint vcpuId,int rc){
             Engine? cpu=null;Chrix.X64.Cpu? x64=null;
-            nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong epoch=0,localHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true;
+            nint box=g2_packet(),io=g3_io_packet();uint tid=GetCurrentThreadId();ulong epoch=0,localHandoffs=0,prevRsp=ulong.MaxValue;bool needCodeBump=true,aotBumpKe=true,aotForceRecheck=false;long lastDmaEpoch=0;
             ulong Field(int off)=>(ulong)Marshal.ReadInt64(box,off); uint IO(int off)=>(uint)Marshal.ReadInt32(io,off);
             while(rc is 256 or 257){if(tid!=GetCurrentThreadId())throw new InvalidDataException("rendezvous thread");
                 if(rc==257){if(IO(0)!=1||IO(4)!=56||(ulong)Marshal.ReadInt64(io,48)!=(mib<<20))throw new InvalidDataException("device packet");
                     long ti=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;
                     uint v,irq;
-                    lock(busLock){if(sharedDma==null){sharedDma=new Dma(Marshal.ReadIntPtr(io,32),(ulong)Marshal.ReadInt64(io,40),(ulong)Marshal.ReadInt64(io,48));var r=Volatile.Read(ref sharedRam);if(r!=null)sharedDma.SetZeroPage(r.Zero);}(v,irq)=bus.Access(sharedDma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));}
+                    lock(busLock){if(sharedDma==null){sharedDma=new Dma(Marshal.ReadIntPtr(io,32),(ulong)Marshal.ReadInt64(io,40),(ulong)Marshal.ReadInt64(io,48)){OnWrite=(p,n)=>Volatile.Read(ref sharedRam)?.InvalidateCodeRange(p,n)};var r=Volatile.Read(ref sharedRam);if(r!=null)sharedDma.SetZeroPage(r.Zero);}(v,irq)=bus.Access(sharedDma,IO(8),IO(12),(int)IO(16),IO(20)!=0,IO(24));}
                     long tr=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(stats&&vcpuId==0)ioTicks+=tr-ti;
                     rc=g3_io_resume(IO(28),v,irq);if(stats&&vcpuId==0)kernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tr;continue;}
                 int pktSize=Marshal.ReadInt32(box,4);
@@ -200,18 +200,28 @@ internal static class Program
                     x64.IrqWordPtr=g2_irq_ptr();
                     ulong curRsp=(ulong)Marshal.ReadInt64(box,120+248);
                     bool bumpSlice=needCodeBump||cpus>1||(curRsp!=prevRsp&&x64.M.RangeTouchesCodeFrame(curRsp,2048));
+                    long curDma=Volatile.Read(ref x64.M.Ram.DmaWriteEpoch);
+                    if(curDma!=lastDmaEpoch){lastDmaEpoch=curDma;aotBumpKe=true;}
+                    x64.AotBumpKernelEpoch=aotBumpKe||cpus>1;
+                    x64.AotForceExecRecheck=aotForceRecheck||cpus>1;
                     long tr0=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;var trap=x64.RunNative(box+120,Field(24),Field(32),Field(48)!=0,Field(88),bumpSlice);
                     long tk0=stats&&vcpuId==0?System.Diagnostics.Stopwatch.GetTimestamp():0;if(stats&&vcpuId==0)runTicks+=tk0-tr0;
                     prevRsp=(ulong)Marshal.ReadInt64(box,120+248);
-                    if(cpus>1)needCodeBump=true;
-                    else if(trap is Kind.Interrupt or Kind.Budget or Kind.Fault)needCodeBump=false;
+                    if(cpus>1){needCodeBump=true;aotBumpKe=true;aotForceRecheck=true;}
+                    else if(trap is Kind.Interrupt or Kind.Budget){needCodeBump=false;aotBumpKe=false;aotForceRecheck=false;}
+                    else if(trap==Kind.Fault){needCodeBump=false;aotBumpKe=x64.Direction==2U;aotForceRecheck=false;}
                     else if(trap==Kind.Syscall){
                         long snr=Marshal.ReadInt64(box,120+64);
                         ulong sa0=(ulong)Marshal.ReadInt64(box,120+0),sa1=(ulong)Marshal.ReadInt64(box,120+8),sa2=(ulong)Marshal.ReadInt64(box,120+16),sa3=(ulong)Marshal.ReadInt64(box,120+24),sa4=(ulong)Marshal.ReadInt64(box,120+32);
                         needCodeBump=SyscallMayTouchCode(x64.M,snr,sa0,sa1,sa2,sa3,sa4);
                         if(needCodeBump&&snr is 0 or 17 or 89 or 217)x64.M.InvalidateCodeRange(sa1,sa2);
+                        if(snr is 59 or 322){aotBumpKe=true;aotForceRecheck=false;}
+                        else if(snr==9){aotBumpKe=(sa3&0x8000UL)!=0;aotForceRecheck=false;}
+                        else if(snr is 10 or 11 or 12 or 25 or 28 or 56 or 57 or 58 or 60 or 231 or 435){aotBumpKe=false;aotForceRecheck=false;}
+                        else if(snr is 19 or 78 or 101 or 267 or 295 or 311 or 327){aotBumpKe=true;aotForceRecheck=true;}
+                        else{aotBumpKe=needCodeBump;aotForceRecheck=needCodeBump;}
                     }
-                    else needCodeBump=true;
+                    else{needCodeBump=true;aotBumpKe=true;aotForceRecheck=true;}
                     localHandoffs++;if(observe!=null)Sample(trap);
                     rc=g2_resume(trap,x64.Direction,x64.Address,x64.Instruction,x64.Left,x64.Count);
                     if(stats&&vcpuId==0)kernelTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-tk0;continue;
@@ -241,11 +251,49 @@ internal static class Program
             int rc=RunVcpuLoop(0U,rc0);
             foreach(var th in secThreads)th.Join(5000);
             if(secError!=null)Console.Error.WriteLine("[chrix-smp] secondary error: "+secError.Message);
-            Console.Error.WriteLine("[devices] "+JsonSerializer.Serialize(new{rc,machine,cpus,mode=jit?"jit":"interp",largePages=g3_large_pages_active()!=0,retired=(ulong)totalRetired,compiled=(ulong)totalCompiled,aot=anyAot,aotSteps=(ulong)totalAotSteps,hostMath=anyHostMath,mathSteps=(ulong)totalMathSteps,handoffs=(ulong)totalHandoffs,mmio=bus.Accesses,devices=ds.OfType<Virtio>().Select(v=>new{v.Id,v.Status,v.Completions,v.Rejects,v.Resets,tx=(v as ConsoleDevice)?.Tx,rx=(v as ConsoleDevice)?.Rx,reads=(v as BlockDevice)?.Reads,writes=(v as BlockDevice)?.Writes,flush=(v as BlockDevice)?.Flushes})},new JsonSerializerOptions{IncludeFields=true}));
+            Console.Error.WriteLine("[devices] "+FormatDevicesJson(rc,machine,cpus,jit,g3_large_pages_active()!=0,(ulong)totalRetired,(ulong)totalCompiled,anyAot,(ulong)totalAotSteps,anyHostMath,(ulong)totalMathSteps,(ulong)totalHandoffs,bus.Accesses,ds));
             if(stats){double ms(long t)=>Math.Round(t*1000.0/System.Diagnostics.Stopwatch.Frequency,1);Console.Error.WriteLine($"[worker-stats] totalMs={ms(System.Diagnostics.Stopwatch.GetTimestamp()-tBoot)} runMs={ms(runTicks)} kernelMs={ms(kernelTicks)} ioMs={ms(ioTicks)} copyMs={ms(copyTicks)} handoffs={totalHandoffs}");}
             if(cpu0X64!=null&&stats)Console.Error.WriteLine("[x64-stats] "+cpu0X64.StatsLine());
             if(cpu0X64!=null&&hotPages)cpu0X64.DumpHotPages(Console.Error);
             return rc;
         }finally{pin.Free();}
+    }
+    static string FormatDevicesJson(int rc,uint machine,uint cpus,bool jit,bool largePages,ulong retired,ulong compiled,bool aot,ulong aotSteps,bool hostMath,ulong mathSteps,ulong handoffs,long mmio,Virtio?[] ds){
+        var ic=System.Globalization.CultureInfo.InvariantCulture;
+        var sb=new System.Text.StringBuilder(384);
+        sb.Append("{\"rc\":").Append(rc.ToString(ic))
+          .Append(",\"machine\":").Append(machine.ToString(ic))
+          .Append(",\"cpus\":").Append(cpus.ToString(ic))
+          .Append(",\"mode\":\"").Append(jit?"jit":"interp")
+          .Append("\",\"largePages\":").Append(largePages?"true":"false")
+          .Append(",\"retired\":").Append(retired.ToString(ic))
+          .Append(",\"compiled\":").Append(compiled.ToString(ic))
+          .Append(",\"aot\":").Append(aot?"true":"false")
+          .Append(",\"aotSteps\":").Append(aotSteps.ToString(ic))
+          .Append(",\"hostMath\":").Append(hostMath?"true":"false")
+          .Append(",\"mathSteps\":").Append(mathSteps.ToString(ic))
+          .Append(",\"handoffs\":").Append(handoffs.ToString(ic))
+          .Append(",\"mmio\":").Append(mmio.ToString(ic))
+          .Append(",\"devices\":[");
+        bool first=true;
+        foreach(var v in ds){
+            if(v==null)continue;
+            if(!first)sb.Append(',');
+            first=false;
+            var con=v as ConsoleDevice;var blk=v as BlockDevice;
+            sb.Append("{\"Id\":").Append(v.Id.ToString(ic))
+              .Append(",\"Status\":").Append(v.Status.ToString(ic))
+              .Append(",\"Completions\":").Append(v.Completions.ToString(ic))
+              .Append(",\"Rejects\":").Append(v.Rejects.ToString(ic))
+              .Append(",\"Resets\":").Append(v.Resets.ToString(ic))
+              .Append(",\"tx\":").Append(con!=null?con.Tx.ToString(ic):"null")
+              .Append(",\"rx\":").Append(con!=null?con.Rx.ToString(ic):"null")
+              .Append(",\"reads\":").Append(blk!=null?blk.Reads.ToString(ic):"null")
+              .Append(",\"writes\":").Append(blk!=null?blk.Writes.ToString(ic):"null")
+              .Append(",\"flush\":").Append(blk!=null?blk.Flushes.ToString(ic):"null")
+              .Append('}');
+        }
+        sb.Append("]}");
+        return sb.ToString();
     }
 }

@@ -608,6 +608,18 @@ internal static class HostCapabilities
 
     static bool ProbeSignedWinTun() => TryFindSignedWinTunPath() != null;
 
+    internal static string? ReadAdminPrepStageRoot()
+    {
+        try
+        {
+            string p = AdminPrepReceiptPath;
+            if (!File.Exists(p)) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(p));
+            return doc.RootElement.TryGetProperty("StageRoot", out var sr) && sr.ValueKind == JsonValueKind.String ? sr.GetString() : null;
+        }
+        catch { return null; }
+    }
+
     internal static AdminPrepReceipt? ReadAdminPrepReceipt()
     {
         try

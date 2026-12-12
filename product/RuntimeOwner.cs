@@ -2,7 +2,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 namespace Chrix.Product;
 
@@ -60,10 +60,31 @@ internal sealed class RuntimeOwner(Process child, Guid id, nuint jobHandle) : ID
             if (parent == 0) throw new IOException("broker lifetime Job assignment refused");
             p.StandardInput.WriteLine(parent.ToString(CultureInfo.InvariantCulture)); p.StandardInput.Flush();
             if (!Guid.TryParseExact(Read(p, 90), "D", out var session)) throw new IOException("runtime owner could not prepare stage/profile");
-            Console.Error.WriteLine("[runtime-owner] " + JsonSerializer.Serialize(new { session, instance, broker = Environment.ProcessId, guardian = p.Id, sharedAot = !string.IsNullOrEmpty(aotOverride) }));
+            Console.Error.WriteLine("[runtime-owner] " + FormatReceipt(session, instance, Environment.ProcessId, p.Id, !string.IsNullOrEmpty(aotOverride)));
             return new(p, session, job);
         }
         catch { p.StandardInput.Close(); p.Dispose(); throw; }
+    }
+    static string FormatReceipt(Guid session, string? instance, int broker, int guardian, bool sharedAot)
+    {
+        var sb = new StringBuilder(160);
+        sb.Append("{\"session\":\"").Append(session.ToString("D")).Append("\",\"instance\":");
+        if (instance == null) sb.Append("null");
+        else
+        {
+            sb.Append('"');
+            foreach (char c in instance)
+            {
+                if (c is '"' or '\\') sb.Append('\\').Append(c);
+                else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append(c);
+            }
+            sb.Append('"');
+        }
+        sb.Append(",\"broker\":").Append(broker.ToString(CultureInfo.InvariantCulture))
+          .Append(",\"guardian\":").Append(guardian.ToString(CultureInfo.InvariantCulture))
+          .Append(",\"sharedAot\":").Append(sharedAot ? "true}" : "false}");
+        return sb.ToString();
     }
     public void Dispose()
     {

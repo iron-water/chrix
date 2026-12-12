@@ -564,9 +564,9 @@ internal static class SharedCacheService
         string curTemp = Path.GetFullPath(Path.GetTempPath().TrimEnd('\\', '/'));
         if (!string.Equals(curTemp, defaultTemp, StringComparison.OrdinalIgnoreCase))
             return null;
-        var prep = HostCapabilities.ReadAdminPrepReceipt();
-        if (!string.IsNullOrWhiteSpace(prep?.StageRoot) && Directory.Exists(prep.StageRoot))
-            return Path.GetFullPath(prep.StageRoot);
+        string? stage = HostCapabilities.ReadAdminPrepStageRoot();
+        if (!string.IsNullOrWhiteSpace(stage) && Directory.Exists(stage))
+            return Path.GetFullPath(stage);
         return null;
     }
 

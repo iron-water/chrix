@@ -60,8 +60,6 @@ internal sealed partial class Cpu(Physical ram)
         fs=Field(280);gs=Field(27*8);vecSynced=true;vecDirty=false;
     }
     void Store(){
-        if(aotXmmPending)PullAotXmm();
-        if(aotYmmPending)PullAotYmm();
         nint nb=nativeBox;
         if(nb!=IntPtr.Zero){
             Marshal.WriteInt64(nb,0,(long)r[0]);
@@ -72,20 +70,37 @@ internal sealed partial class Cpu(Physical ram)
             Marshal.WriteInt64(nb,160,(long)r[11]);Marshal.WriteInt64(nb,168,(long)r[12]);Marshal.WriteInt64(nb,176,(long)r[13]);
             Marshal.WriteInt64(nb,184,(long)r[14]);Marshal.WriteInt64(nb,192,(long)r[15]);
             Marshal.WriteInt64(nb,256,(long)rip);Marshal.WriteInt32(nb,264,(int)flags);
-            if(vecDirty){
-                Marshal.WriteInt32(nb,268,(int)mxcsr);
-                if(vecSynced){
-                    if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
-                    Marshal.Copy(Packet,288,IntPtr.Add(nb,288),512);
+            if(aotXmmPending&&!xmmDirty&&!vecDirty){
+                for(int i=0;i<32;i++)Marshal.WriteInt64(nb,288+i*8,(long)r[21+i]);
+                aotXmmPending=false;
+            }else{
+                if(aotXmmPending)PullAotXmm();
+                if(vecDirty){
+                    Marshal.WriteInt32(nb,268,(int)mxcsr);
+                    if(vecSynced){
+                        if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
+                        Marshal.Copy(Packet,288,IntPtr.Add(nb,288),512);
+                    }else if(xmmLoaded&&xmmDirty){
+                        FlushXmmToNative(nb);
+                    }
                 }else if(xmmLoaded&&xmmDirty){
                     FlushXmmToNative(nb);
                 }
-            }else if(xmmLoaded&&xmmDirty){
-                FlushXmmToNative(nb);
             }
-            if(ymmDirty)FlushYmmToNative(nb);
+            if(aotYmmPending&&!ymmDirty){
+                if(trapAbi==XsaveTrapAbi){
+                    Marshal.WriteInt64(nb,800,(long)Xcr0);
+                    for(int i=0;i<32;i++)Marshal.WriteInt64(nb,808+i*8,(long)r[53+i]);
+                }
+                aotYmmPending=false;
+            }else{
+                if(aotYmmPending)PullAotYmm();
+                if(ymmDirty)FlushYmmToNative(nb);
+            }
             return;
         }
+        if(aotXmmPending)PullAotXmm();
+        if(aotYmmPending)PullAotYmm();
         if(xmmLoaded&&xmmDirty)FlushXmmToPacket();
         for(int i=0;i<16;i++)Put(i switch{0=>0,4=>248,_=>(9+i)*8},r[i]);Put(256,rip);BinaryPrimitives.WriteUInt32LittleEndian(Packet.AsSpan(264),flags);
         BinaryPrimitives.WriteUInt32LittleEndian(Packet.AsSpan(268),mxcsr);
@@ -1526,13 +1541,13 @@ internal sealed partial class Cpu(Physical ram)
     }
     internal Kind RunNative(nint regBox,ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice=true){nativeBox=regBox;try{return RunCore(budget,count,irq,deadline,bumpCodeSlice);}finally{nativeBox=IntPtr.Zero;}}
     internal Kind Run(ulong budget,ulong count,bool irq,ulong deadline){nativeBox=IntPtr.Zero;return RunCore(budget,count,irq,deadline,true);}
-    Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;Load();Left=budget;Count=count;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice(bumpCodeSlice);if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
+    Kind RunCore(ulong budget,ulong count,bool irq,ulong deadline,bool bumpCodeSlice){long ts=diagnoseStats?Stopwatch.GetTimestamp():0;Load();Left=budget;Count=count;ulong startSteps=Steps;sliceDeadline=deadline;Address=Instruction=0;Direction=0;M.BeginSlice(bumpCodeSlice);if(diagnoseStats)sliceSetupTicks+=Stopwatch.GetTimestamp()-ts;
         bool hasIrqPtr=M.Ram.IsSmp&&IrqWordPtr!=IntPtr.Zero;
         pollAt=(deadline==ulong.MaxValue&&!hasIrqPtr)?0:budget;try{
-        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?(aotLib!=null?65536UL:4096UL):(aotLib!=null?262144UL:4096UL);while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
+        if(irq||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;ulong pollStep=hasIrqPtr?(aotLib!=null?65536UL:4096UL):(aotLib!=null?524288UL:4096UL);bool aotFreshKernel=AotBumpKernelEpoch,aotForceRecheck=AotForceExecRecheck;AotBumpKernelEpoch=true;AotForceExecRecheck=false;while(Left!=0){if(Left<=pollAt){if((deadline!=ulong.MaxValue&&(ulong)Stopwatch.GetTimestamp()>=deadline)||(hasIrqPtr&&Marshal.ReadInt32(IrqWordPtr)!=0))return Kind.Interrupt;pollAt=Left>pollStep?Left-pollStep:0;}
             if(EnableBlocks){
-                if(aotLib!=null){bool fromY=aotYield;aotYield=false;int ar=TryRunAot(fromY,out var aotKind);if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt)continue;}
-                RunBlocks();if(Left==0)return Kind.Budget;if((Left<=pollAt||aotYield)&&!M.Faulted)continue;
+                if(aotLib!=null){bool fromY=aotYield;aotYield=false;int ar=TryRunAot(fromY,aotFreshKernel,aotForceRecheck,out var aotKind);aotFreshKernel=false;aotForceRecheck=false;if(ar!=0)return aotKind;if(Left==0)return Kind.Budget;if(Left<=pollAt||aotYield)continue;if(nativeBox!=IntPtr.Zero&&aotLib.HasDynJit&&aotLib.Pages==0&&Left<=DynJitMinBudget&&Steps>startSteps)return Kind.Interrupt;}
+                if(aotLib==null||!aotLib.HasDynJit){RunBlocks();if(Left==0)return Kind.Budget;if((Left<=pollAt||aotYield)&&!M.Faulted)continue;}
             }
             if(M.Faulted){bool mis=M.Misaligned;M.Faulted=false;M.Misaligned=false;if(diagnoseStats){faultCaught++;faultCatchTicks+=Stopwatch.GetTimestamp()-M.LastFaultTick;}Address=M.FaultVa;Direction=(uint)M.FaultAccess;return mis?Kind.Misaligned:Kind.Fault;}
             long to=diagnoseStats?Stopwatch.GetTimestamp():0;var ev=One();if(diagnoseStats)oneTicks+=Stopwatch.GetTimestamp()-to;Count++;Steps++;Left--;if(ev!=Kind.Budget)return ev;}return Kind.Budget;

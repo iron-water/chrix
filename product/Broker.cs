@@ -148,6 +148,7 @@ internal static class Broker
                 sharedAotPath = SharedCacheService.TryResolveReadOnlyArtifact("aot", "default", "amd64");
         }
 
+        uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
         using var admission = Admission.Take(p.Ram);
         bool fastVerifyAny = false;
         using var init = File.OpenRead(p.Initrd);
@@ -155,6 +156,50 @@ internal static class Broker
             throw new InvalidDataException("initramfs digest mismatch");
         fastVerifyAny |= initFast;
         init.Position = 0;
+
+        if (p.KernelPath != null)
+        {
+            if (p.KernelSha256 == null || p.KernelSha256.Length != 64)
+                throw new InvalidDataException("staged kernel digest mismatch");
+            using var kf = File.OpenRead(p.KernelPath);
+            if (!VerifyImmutableDigest(p.KernelPath, kf, p.KernelSha256, out bool kFast))
+                throw new InvalidDataException("staged kernel digest mismatch");
+            fastVerifyAny |= kFast;
+        }
+
+        // Optional Broker-owned 2 MiB large-page section: Worker gets ONLY this anonymous RAM handle, zero SeLockMemoryPrivilege.
+        bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
+        bool wantLargePages = p.LargePages || hasLpPriv;
+        using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
+        bool largePageBacked = ramSection != null;
+        if (p.LargePages && !largePageBacked)
+            Console.Error.WriteLine("[memory] large-pages requested but SeLockMemoryPrivilege unavailable; falling back to 4 KiB pages (Tier 0 baseline)");
+
+        bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
+        bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
+        bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
+        bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated;
+        if (p.GcLargePages && !gcLargePages)
+            Console.Error.WriteLine("[memory] gc-large-pages skipped (requires non-elevated SeLockMemoryPrivilege on Worker token; falling back to 4 KiB GC pages)");
+
+        uint launchFlags =
+            ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
+            | (gcLargePages ? 2u : 0u)
+            | (hasPrioPriv ? 4u : 0u)
+            | (boostWs ? 8u : 0u);
+
+        string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
+        string pipeName = Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
+        bool warmPipeUp = p.KernelPath == null && !gcLargePages &&
+            !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal) &&
+            HostCapabilities.IsNamedPipeReachable(pipeName);
+
+        // On cold launch with verified initrd/kernel, overlap RuntimeOwner staging with lower/upper disk verification.
+        // RuntimeOwner still completes BEFORE chrix-net.exe or any inheritable pipes are created, and is cleanly
+        // retired in finally if disk validation throws.
+        Task<RuntimeOwner>? coldOwnerTask = (!warmPipeUp && (p.Lower != null || p.Upper != null || p.Share != null))
+            ? Task.Run(() => RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot))
+            : null;
 
         IBlock? roBlock = null; RangeBlock? rangeBlock = null;
         try
@@ -191,39 +236,6 @@ internal static class Broker
                     throw new InvalidDataException("not a Chrix ext4 upper");
             }
 
-            uint machine = p.Arch switch { "arm64" => 183u, "amd64" => 62u, _ => throw new ArgumentException("unsupported guest ISA / CPU mode") };
-            if (p.KernelPath != null)
-            {
-                if (p.KernelSha256 == null || p.KernelSha256.Length != 64)
-                    throw new InvalidDataException("staged kernel digest mismatch");
-                using var kf = File.OpenRead(p.KernelPath);
-                if (!VerifyImmutableDigest(p.KernelPath, kf, p.KernelSha256, out bool kFast))
-                    throw new InvalidDataException("staged kernel digest mismatch");
-                fastVerifyAny |= kFast;
-            }
-
-            // Optional Broker-owned 2 MiB large-page section: Worker gets ONLY this anonymous RAM handle, zero SeLockMemoryPrivilege.
-            bool hasLpPriv = HostCapabilities.HasPrivilege("SeLockMemoryPrivilege");
-            bool wantLargePages = p.LargePages || hasLpPriv;
-            using var ramSection = wantLargePages ? TryCreateLargePageSection(p.Ram) : null;
-            bool largePageBacked = ramSection != null;
-            if (p.LargePages && !largePageBacked)
-                Console.Error.WriteLine("[memory] large-pages requested but SeLockMemoryPrivilege unavailable; falling back to 4 KiB pages (Tier 0 baseline)");
-
-            bool hasPrioPriv = HostCapabilities.HasPrivilege("SeIncreaseBasePriorityPrivilege") && HostCapabilities.TryEnablePrivilege("SeIncreaseBasePriorityPrivilege");
-            bool wsPriv = HostCapabilities.TryEnablePrivilege("SeIncreaseWorkingSetPrivilege");
-            bool boostWs = wsPriv || hasLpPriv || (brokerElevated && p.AdminOptIn);
-            bool gcLargePages = p.GcLargePages && hasLpPriv && !brokerElevated;
-            if (p.GcLargePages && !gcLargePages)
-                Console.Error.WriteLine("[memory] gc-large-pages skipped (requires non-elevated SeLockMemoryPrivilege on Worker token; falling back to 4 KiB GC pages)");
-
-            uint launchFlags =
-                ((brokerElevated && p.AdminOptIn) ? 1u : 0u)
-                | (gcLargePages ? 2u : 0u)
-                | (hasPrioPriv ? 4u : 0u)
-                | (boostWs ? 8u : 0u);
-
-            string? stageRoot = SharedCacheService.ResolveConfiguredStageRoot();
             using var share = p.Share == null ? null : new NinePShare(p.Share, p.ShareWrite);
 
             Guid epoch = Guid.NewGuid();
@@ -233,38 +245,46 @@ internal static class Broker
             // so the guardian never inherits the worker's pipe ends.
             AnonymousPipeServerStream? warmCin = null, warmCout = null, warmReq = null, warmRsp = null;
             WarmClaimResult? warmClaim = null;
-            if (p.KernelPath == null && !gcLargePages && !string.Equals(Environment.GetEnvironmentVariable("CHRIX_NO_WARM_POOL"), "1", StringComparison.Ordinal))
+            if (warmPipeUp)
             {
-                string pipeName = Environment.GetEnvironmentVariable("CHRIX_CACHE_PIPE") ?? HostCapabilities.DefaultCachePipeName;
-                if (HostCapabilities.IsNamedPipeReachable(pipeName))
+                warmCin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+                warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+                warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+                warmClaim = SharedCacheService.TryClaimWarmWorker(
+                    p.Runtime, sharedAotPath, machine, p.Ram,
+                    p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
+                    warmCin.ClientSafePipeHandle.DangerousGetHandle(),
+                    warmCout.ClientSafePipeHandle.DangerousGetHandle(),
+                    warmReq.ClientSafePipeHandle.DangerousGetHandle(),
+                    warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
+                    init.SafeFileHandle.DangerousGetHandle(),
+                    ramSection != null ? ramSection.DangerousGetHandle() : 0,
+                    sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName);
+                if (warmClaim == null)
                 {
-                    warmCin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
-                    warmCout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-                    warmReq = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
-                    warmRsp = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
-                    warmClaim = SharedCacheService.TryClaimWarmWorker(
-                        p.Runtime, sharedAotPath, machine, p.Ram,
-                        p.Digest, p.Cmdline, p.Mode, epoch.ToString("N"),
-                        warmCin.ClientSafePipeHandle.DangerousGetHandle(),
-                        warmCout.ClientSafePipeHandle.DangerousGetHandle(),
-                        warmReq.ClientSafePipeHandle.DangerousGetHandle(),
-                        warmRsp.ClientSafePipeHandle.DangerousGetHandle(),
-                        init.SafeFileHandle.DangerousGetHandle(),
-                        ramSection != null ? ramSection.DangerousGetHandle() : 0,
-                        sched.AffinityMask, sched.PriorityClass, sched.CpuRateCapPct, sched.IoPriority, sched.MemPriority, launchFlags, pipeName);
-                    if (warmClaim == null)
-                    {
-                        warmCin.Dispose(); warmCout.Dispose(); warmReq.Dispose(); warmRsp.Dispose();
-                        warmCin = warmCout = warmReq = warmRsp = null;
-                    }
+                    warmCin.Dispose(); warmCout.Dispose(); warmReq.Dispose(); warmRsp.Dispose();
+                    warmCin = warmCout = warmReq = warmRsp = null;
                 }
             }
 
-            // On cold launch, start RuntimeOwner BEFORE spawning chrix-net.exe and BEFORE creating inheritable
+            // On cold launch, ensure RuntimeOwner completes BEFORE spawning chrix-net.exe and BEFORE creating inheritable
             // pipes so broker + helper + worker share the guardian's lifetime Job without leaking pipe ends.
-            using var owner = warmClaim != null
-                ? null
-                : RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot);
+            RuntimeOwner? adoptedOwner = null;
+            if (warmClaim == null)
+            {
+                if (coldOwnerTask != null)
+                {
+                    var t = coldOwnerTask;
+                    coldOwnerTask = null;
+                    adoptedOwner = t.GetAwaiter().GetResult();
+                }
+                else
+                {
+                    adoptedOwner = RuntimeOwner.Start(p.Runtime, p.Initrd, machine, p.InstanceId, p.KernelPath, sharedAotPath, brokerElevated && p.AdminOptIn, zeroCopyInitrd: true, standbyStage: false, stageRoot: stageRoot);
+                }
+            }
+            using var owner = adoptedOwner;
 
             string netExe = Path.Combine(p.Runtime, "chrix-net.exe");
             Guid netSessionId = owner?.Id ?? Guid.NewGuid();
@@ -424,6 +444,13 @@ internal static class Broker
                 }
             }
         }
-        finally { roBlock?.Dispose(); }
+        finally
+        {
+            roBlock?.Dispose();
+            if (coldOwnerTask != null)
+            {
+                try { coldOwnerTask.GetAwaiter().GetResult().Dispose(); } catch { }
+            }
+        }
     }
 }

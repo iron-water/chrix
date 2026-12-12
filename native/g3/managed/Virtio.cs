@@ -6,6 +6,7 @@ namespace Chrix.Devices;
 internal sealed class Dma
 {
     readonly nint origin;readonly byte[]? test;readonly ulong first,end;ulong zero=ulong.MaxValue;
+    internal Action<uint,int>? OnWrite{get;set;}
     internal Dma(nint origin,ulong first,ulong end,ulong zero=ulong.MaxValue){if(origin==0||first>=end||first%4096!=0||end%4096!=0||end>1536UL<<20)throw new InvalidDataException("DMA aperture");this.origin=origin;this.first=first;this.end=end;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
     internal Dma(byte[] bytes,ulong first=0,ulong zero=ulong.MaxValue){test=bytes;this.first=first;end=(ulong)bytes.Length;if(zero!=ulong.MaxValue)SetZeroPage(zero);}
     internal void SetZeroPage(ulong z){if(z%4096!=0||z>=first)throw new InvalidDataException("DMA zero page");zero=z;}
@@ -17,7 +18,7 @@ internal sealed class Dma
     internal ulong U64(ulong p){Range(p,8);return test!=null?BinaryPrimitives.ReadUInt64LittleEndian(test.AsSpan((int)p)):(ulong)Marshal.ReadInt64(origin,(int)p);}
     internal void W16(ulong p,ushort v){Range(p,2);if(test!=null)BinaryPrimitives.WriteUInt16LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt16(origin,(int)p,(short)v);}
     internal void W32(ulong p,uint v){Range(p,4);if(test!=null)BinaryPrimitives.WriteUInt32LittleEndian(test.AsSpan((int)p),v);else Marshal.WriteInt32(origin,(int)p,(int)v);}
-    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);}
+    internal void Copy(ulong p,byte[] b,int off,int n,bool toGuest){if(!toGuest&&IsZeroRead(p,(uint)n)){Array.Clear(b,off,n);return;}Range(p,(uint)n);if(test!=null){if(toGuest)Buffer.BlockCopy(b,off,test,(int)p,n);else Buffer.BlockCopy(test,(int)p,b,off,n);}else if(toGuest)Marshal.Copy(b,off,origin+(int)p,n);else Marshal.Copy(origin+(int)p,b,off,n);if(toGuest&&n>0)OnWrite?.Invoke((uint)p,n);}
 }
 internal readonly record struct Segment(ulong Address,int Size,bool Write);
 internal sealed class Chain(Dma ram,List<Segment> segments,ushort head)
