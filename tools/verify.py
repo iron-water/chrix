@@ -110,10 +110,65 @@ def smoke(package, ubuntu):
     print(f"PASS upstream release: {release['tag']} (not the native Chrix kernel)")
 
 
+_CODE_NOISE = re.compile(
+    r'"""[\s\S]*?"""|@"(?:""|[^"])*"|//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+)
+_SKIP_PARTS = {'bin', 'obj', 'generated', '.work', 'unkernel', 'node_modules'}
+
+
+def _iter_code(base_dirs, exts):
+    for rel in base_dirs:
+        base = ROOT / rel
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob('*')):
+            if path.is_file() and path.suffix.lower() in exts and not (_SKIP_PARTS & set(path.parts)):
+                yield path
+
+
+def fast(build=False):
+    """Run sub-second static boundary checks, and optionally build the two main Release projects."""
+    csprojs = list(_iter_code(('product', 'native', 'tools'), {'.csproj'}))
+    for proj in csprojs:
+        text = proj.read_text(encoding='utf-8')
+        require('<AllowUnsafeBlocks>true</AllowUnsafeBlocks>' not in text,
+                f'{proj.relative_to(ROOT)}: AllowUnsafeBlocks=true is forbidden')
+    for rel in ('product/Chrix.csproj', 'native/g3/managed/Chrix.Worker.csproj', 'native/g2/managed/Chrix.G2.csproj'):
+        text = (ROOT / rel).read_text(encoding='utf-8')
+        require('<AllowUnsafeBlocks>false</AllowUnsafeBlocks>' in text,
+                f'{rel}: must explicitly keep AllowUnsafeBlocks=false')
+
+    cs_files = list(_iter_code(('product', 'native'), {'.cs'}))
+    for path in cs_files:
+        stripped = _CODE_NOISE.sub(' ', path.read_text(encoding='utf-8'))
+        for pat in (r'\bunsafe\b', r'\bSuppressUnmanagedCodeSecurity\b'):
+            require(not re.search(pat, stripped),
+                    f'{path.relative_to(ROOT)}: forbidden managed boundary pattern {pat}')
+
+    native_files = list(_iter_code(('native', 'tools/aot'), {'.c', '.cpp', '.h', '.hpp'}))
+    for path in native_files:
+        stripped = _CODE_NOISE.sub(' ', path.read_text(encoding='utf-8'))
+        for pat in (
+            r'\b(?:DYN_)?PAGE_EXECUTE_READWRITE\b',
+            r'\b(?:VirtualProtect(?:Ex)?|VirtualAlloc(?:Ex)?|g_dyn_vprotect)\s*\([^;)]*\b0x0*40\b',
+        ):
+            require(not re.search(pat, stripped),
+                    f'{path.relative_to(ROOT)}: forbidden RWX allocation pattern {pat}')
+
+    if build:
+        for rel in ('product/Chrix.csproj', 'native/g3/managed/Chrix.Worker.csproj'):
+            subprocess.run(['dotnet', 'build', str(ROOT / rel), '-c', 'Release', '--nologo'],
+                           cwd=ROOT, check=True)
+    mode = ' + 2 main Release builds' if build else ''
+    print(f'PASS fast: {len(csprojs)} csprojs, {len(cs_files)} C# files, {len(native_files)} C/C++ files clean{mode}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     jobs = parser.add_subparsers(dest='job', required=True)
     jobs.add_parser('docs', help='check local Markdown file links, archive digest, module/gate coverage')
+    f = jobs.add_parser('fast', help='sub-second static redline scan (plus optional --build of 2 main Release projects)')
+    f.add_argument('--build', action='store_true', help='also build Chrix.csproj and Chrix.Worker.csproj in Release')
     jobs.add_parser('source', help='check the pinned source checkout and ABI/build inputs')
     g = jobs.add_parser('g01', help='verify G0.1 artifacts and archived results offline, without rebuilding or booting')
     g.add_argument('artifacts', nargs='?', type=Path, default=ROOT/'.work/g01/artifacts', help='directory containing unkernel.wasm and base-test.cpio')
@@ -123,6 +178,8 @@ def main():
     args = parser.parse_args()
     if args.job == 'docs':
         docs()
+    elif args.job == 'fast':
+        fast(build=args.build)
     elif args.job == 'source':
         source()
     elif args.job == 'g01':
